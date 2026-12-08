@@ -1,0 +1,412 @@
+---
+title: "Трасування: OpenTelemetry"
+description: "Ти підключаєш OpenTelemetry до API, дивишся трейс запиту в Jaeger і знаходиш, де саме він гальмує чи ламається."
+sidebar:
+  order: 7
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Метрики: Prometheus і Grafana](/track/t12-architecture/06-metrics/) · [Логування](/track/t12-architecture/05-logging/) · [Черги: BullMQ](/track/t12-architecture/03-queues-bullmq/).
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Метрики показали: p95 `POST /votes` виріс до 2 секунд. Логи API кажуть, що обробка зайняла 40 мс. Куди поділись
+решта 1960? Може, запит до БД, може, виклик Redis, може, мережевий виклик у сусідній сервіс. Без трасування — гадання.
+
+**Трасування (tracing)** показує життя одного запиту як дерево кроків із тривалістю кожного:
+
+```text
+POST /votes                    2010 ms
+├─ SELECT member (Postgres)       12 ms
+├─ INSERT vote (Postgres)         18 ms
+└─ HTTP GET members-service     1950 ms   <- ось де час
+```
+
+Для QA трейс — найкращий дослідник збоїв у розподіленій системі: він показує, **який саме крок** повернув
+помилку й що йому передувало.
+
+## Концепція
+
+### Терміни
+
+| Термін | Що це |
+|---|---|
+| **Trace** | Уся історія одного запиту; має `traceId` |
+| **Span** | Один крок усередині трейса: назва, початок, тривалість, атрибути, статус |
+| **Parent/child** | Span може мати батька: так утворюється дерево |
+| **Attributes** | Пари «ключ-значення» до span (`http.method`, `vote.choice`) |
+| **Context propagation** | Передача `traceId` між процесами, щоб spans з різних сервісів склалися в один трейс |
+
+**OpenTelemetry (OTel)** — відкритий стандарт і набір бібліотек для збору телеметрії (трейсів, метрик, логів).
+Він не зберігає дані, а лише збирає й відправляє їх у бекенд (Jaeger, Grafana Tempo та ін.) за протоколом **OTLP**.
+
+### Як traceId їде між сервісами
+
+Стандарт W3C Trace Context визначає HTTP-заголовок `traceparent`:
+
+```text
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             │  └─────── traceId (32 hex) ────────┘ └─ spanId (16 hex) ─┘ └ прапорці
+             └ версія
+```
+
+Клієнтська бібліотека HTTP додає цей заголовок до вихідного запиту, а сервер-отримувач читає його й створює
+свій span як **дочірній**. Саме тому трейс не «рветься» на межі сервісів. Той самий `traceId` можна покласти в логи —
+і ти переходиш від рядка логу до трейса одним копіюванням.
+
+### Автоінструментація: мінімальний шлях
+
+Для Node.js є пакети, що автоматично створюють spans для HTTP, Express/NestJS, `pg`, `ioredis` та ін.
+
+```sh
+npm install @opentelemetry/api @opentelemetry/sdk-node \
+  @opentelemetry/auto-instrumentations-node @opentelemetry/exporter-trace-otlp-http
+```
+
+Файл `src/tracing.ts` (приклад; **перевір актуальний синтаксис для своєї версії пакетів**, API SDK еволюціонує):
+
+```ts
+import { NodeSDK } from '@opentelemetry/sdk-node';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
+import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
+
+const sdk = new NodeSDK({
+  traceExporter: new OTLPTraceExporter({
+    url: process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ?? 'http://localhost:4318/v1/traces',
+  }),
+  instrumentations: [getNodeAutoInstrumentations()],
+});
+
+sdk.start();
+
+process.on('SIGTERM', () => {
+  sdk.shutdown().finally(() => process.exit(0));   // дозволяє відправити останні spans
+});
+```
+
+Ім'я сервісу задають змінною середовища `OTEL_SERVICE_NAME=api` — так воно з'явиться в Jaeger.
+
+**Важливо:** цей файл має завантажитись **до** решти коду, інакше бібліотеки (HTTP, `pg`) не встигнуть
+інструментуватись. Типовий спосіб — прапорець запуску: `node --require ./dist/tracing.js dist/main.js`
+(або імпорт першим рядком точки входу). Деталі — в документації OTel для Node.js.
+
+### Jaeger у docker-compose
+
+**Jaeger** — інтерфейс для перегляду трейсів. Режим all-in-one зручний для локальної роботи:
+
+```yaml
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    ports:
+      - "16686:16686"   # UI
+      - "4318:4318"     # OTLP через HTTP
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+```
+
+А сервісу `api` додай змінні:
+
+```yaml
+  api:
+    environment:
+      OTEL_SERVICE_NAME: api
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://jaeger:4318/v1/traces
+```
+
+Відкрий `http://localhost:16686`, зроби кілька запитів до API й знайди сервіс `api` у випадному списку **Service**.
+Натисни Find Traces: кожен рядок — окремий трейс. Усередині бачиш дерево spans з тривалістю.
+
+<Aside type="note" title="Якщо трейсів немає">
+Перевір по черзі: чи завантажується `tracing` першим; чи правильний URL експортера (усередині compose це
+`jaeger`, а не `localhost`); чи відкритий порт `4318`; чи є помилки в логах `api`. Конфігурація Jaeger змінюється
+між версіями: звір із документацією Jaeger.
+</Aside>
+
+### Свої spans і атрибути
+
+Автоінструментація не знає вашої бізнес-логіки. Додай span вручну там, де це корисно:
+
+```ts
+import { trace, SpanStatusCode } from '@opentelemetry/api';
+
+const tracer = trace.getTracer('votes');
+
+export async function castVote(memberId: string, movieId: string, choice: 'yes' | 'no') {
+  return tracer.startActiveSpan('votes.cast', async (span) => {
+    try {
+      span.setAttribute('vote.choice', choice);        // не персональні дані
+      span.setAttribute('movie.id', movieId);
+      return await votesRepo.insert({ memberId, movieId, choice });
+    } catch (err) {
+      span.recordException(err as Error);
+      span.setStatus({ code: SpanStatusCode.ERROR });
+      throw err;
+    } finally {
+      span.end();                                      // без end() span не відправиться
+    }
+  });
+}
+```
+
+Що відбувається: `startActiveSpan` створює span і робить його «активним», тож вкладені виклики автоматично
+стають дочірніми. `finally { span.end() }` гарантує завершення навіть при помилці.
+
+Не клади в атрибути секрети й персональні дані (email, токени): трейси — теж телеметрія з широким доступом.
+
+### Зв'язок логів і трейсів
+
+Додай `traceId` до логів, і ти зможеш перейти від рядка логу до трейсу:
+
+```ts
+import { trace } from '@opentelemetry/api';
+
+export function traceIdForLog(): string | undefined {
+  return trace.getActiveSpan()?.spanContext().traceId;
+}
+
+// log().info({ traceId: traceIdForLog() }, 'vote saved');
+```
+
+Чи потрібен `correlationId`, якщо є `traceId`? Часто один можна використати замість іншого. У навчальному
+проєкті лишаємо обидва: `correlationId` приходить від клієнта, `traceId` — від системи трасування.
+
+### Трасування через чергу
+
+HTTP-заголовки переносять контекст автоматично, а **черга — ні**: ти самостійно кладеш контекст у payload
+і відновлюєш у воркері.
+
+```ts
+import { context, propagation, trace } from '@opentelemetry/api';
+
+// продюсер
+const carrier: Record<string, string> = {};
+propagation.inject(context.active(), carrier);          // заповнює carrier.traceparent
+await notificationsQueue.add('vote-cast', { ...payload, trace: carrier });
+
+// воркер
+const worker = new Worker('notifications', async (job) => {
+  const parentCtx = propagation.extract(context.active(), job.data.trace ?? {});
+  await context.with(parentCtx, () =>
+    tracer.startActiveSpan('notifications.process', async (span) => {
+      try { await send(job.data); } finally { span.end(); }
+    }),
+  );
+}, { connection });
+```
+
+Результат: у Jaeger запит API і робота воркера — **один трейс**, хоч між ними минуло пів секунди й
+два процеси. Є й готові інструментації для BullMQ (перевір пакети OpenTelemetry для своєї версії) — але
+ручний варіант допомагає зрозуміти механіку.
+
+### Як QA читає трейс
+
+1. Знайди трейс: за `traceId` із логу або за тегом/сервісом/тривалістю в Jaeger.
+2. Подивись на **найдовший span** і на **spans із помилкою** (позначені червоним).
+3. Порівняй «ширину» дітей і батька: якщо батько довгий, а діти короткі — час пішов у код між ними (чекання, CPU).
+4. Подивись на **кількість** однакових spans: 50 однакових `SELECT` у запиті — класична проблема N+1.
+5. Перевір, що ланцюжок **повний**: API -> черга -> воркер. Обрив означає, що контекст не передається.
+
+### Тестування трасування
+
+Телеметрію теж можна тестувати:
+
+- **API повертає/приймає `traceparent`:** запит із відомим `traceparent` має породити spans із тим самим `traceId`.
+- **Воркер продовжує трейс:** `traceId` у логах воркера збігається з `traceId` запиту.
+- **У spans немає секретів:** тест на атрибути.
+
+Для автоматичних перевірок використовують in-memory exporter у тесті (пакет `@opentelemetry/sdk-trace-base`,
+`InMemorySpanExporter`) — дивись документацію за поточною версією API. Для портфоліо достатньо
+ручної перевірки в Jaeger й тесту, що `traceId` проходить у лог воркера.
+
+## Типові помилки
+
+1. **`tracing` підключено після інших імпортів.** Spans не створюються. Правильно: завантажувати першим (`--require`).
+2. **Експортер дивиться на `localhost` у контейнері.** Усередині compose `localhost` — це сам контейнер. Правильно:
+   ім'я сервісу `jaeger`.
+3. **Забули `span.end()`.** Span не експортується або «висить». Правильно: `finally`.
+4. **Контекст не передано в чергу.** Трейс обривається. Правильно: `inject`/`extract` у payload.
+5. **Персональні дані в атрибутах.** Правильно: тільки технічні ідентифікатори й несекретні значення.
+6. **Семплінг 100 % у проді без потреби.** Дорого. Правильно: налаштувати семплінг; у навчальному середовищі
+   зручно 100 %.
+7. **Шукати збій у трейсі, не знаючи нормальної форми.** Правильно: знати, як виглядає «здоровий» трейс.
+
+## Документація та ресурси
+
+- [OpenTelemetry: Documentation](https://opentelemetry.io/docs/) — розділи «Concepts» (traces, spans, context propagation) і «Languages -> JavaScript».
+- [W3C Trace Context](https://www.w3.org/TR/trace-context/) — довідка про формат `traceparent` (читай лише вступ).
+- [Jaeger: документація](https://www.jaegertracing.io/docs/) — запуск all-in-one і робота з UI.
+- [OpenTelemetry JS (GitHub)](https://github.com/open-telemetry/opentelemetry-js) — README пакетів; перевір актуальні API.
+- [Grafana Tempo](https://grafana.com/docs/tempo/latest/) — альтернативний бекенд для трейсів (для огляду).
+
+## Практика
+
+### 🟢 Розминка: перший трейс
+
+Додай Jaeger у `docker-compose.yml`, підключи автоінструментацію до `apps/api`, зроби `GET /events`.
+
+**Критерій готовності:** у Jaeger (`localhost:16686`) знайдено трейс сервісу `api` для `GET /events` із деревом
+span, у якому видно HTTP-span і (за наявності БД) span запиту до PostgreSQL.
+
+<details>
+<summary>Підказки</summary>
+
+1. До чи після основного коду має завантажуватись `tracing`?
+2. Подивись у документації OTel для JavaScript розділ Getting Started для Node.js.
+3. `node --require ./dist/tracing.js dist/main.js` та змінна `OTEL_SERVICE_NAME`.
+
+</details>
+
+### 🟡 Основне 1: власний span
+
+Додай ручний span для `castVote` з атрибутами `vote.choice` і `movie.id`; при помилці записуй виняток і статус ERROR.
+
+**Критерій готовності:** у Jaeger видно span `votes.cast` як дитину HTTP-span; навмисна помилка (наприклад,
+неіснуючий фільм) показує span із позначкою помилки й подією exception.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод робить span активним, щоб діти під'єднались автоматично?
+2. Подивись `recordException` і `setStatus` у документації `@opentelemetry/api`.
+3. Каркас `try/catch/finally` з уроку.
+
+</details>
+
+### 🟡 Основне 2: наскрізний трейс через чергу
+
+Передай trace-контекст у payload задачі й відновлюй у воркері.
+
+**Критерій готовності:** у Jaeger один трейс містить і HTTP-span голосування, і span `notifications.process`;
+`traceId` у логах воркера збігається з `traceId` запиту.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому контекст не їде з черги сам?
+2. `propagation.inject` / `extract` та `context.with`.
+3. Перевір, що `payload.trace` потрапляє в `job.data` (виведи його в лог).
+
+</details>
+
+### 🔴 Виклик: знайди вузьке місце
+
+Внеси в код штучну проблему: цикл із 30 окремих запитів до БД (N+1) або `await sleep(500)` у воркері. **Не дивлячись
+у код**, знайди її лише за трейсом і метриками й опиши: який span довгий, що показують метрики, який висновок.
+Потім виправ і порівняй до/після.
+
+**Критерій готовності:** нотатка в `docs/` з двома скріншотами/описами трейса (до й після) і висновком, де були
+втрачені мілісекунди; кількість spans чи загальна тривалість зменшились.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як у трейсі виглядає N+1: один довгий span чи багато однакових коротких?
+2. Порівняй суму дітей із тривалістю батька.
+3. У Jaeger зручно сортувати трейси за тривалістю (Sort: Longest First).
+
+</details>
+
+### У портфоліо
+
+- `src/tracing.ts`, Jaeger у `docker-compose.yml`, ручні spans для голосування й воркера.
+- Інтеграція `traceId` в логи.
+- У `docs/architecture.md` — розділ «Трасування» з прикладом трейса («API -> Redis -> Worker») і поясненням, як ним користуватись.
+
+## Самоперевірка
+
+<details>
+<summary>Що таке trace і span?</summary>
+
+Trace — історія одного запиту; span — один крок усередині, з тривалістю й атрибутами.
+
+</details>
+
+<details>
+<summary>Як traceId переходить між сервісами?</summary>
+
+Через заголовок `traceparent` (W3C Trace Context): отримувач створює дочірній span.
+
+</details>
+
+<details>
+<summary>Чому трейс обривається на черзі?</summary>
+
+Контекст не передається автоматично; потрібно покласти його в payload і відновити у воркері.
+
+</details>
+
+<details>
+<summary>Навіщо `span.end()` у `finally`?</summary>
+
+Щоб span завершувався й експортувався навіть при помилці.
+
+</details>
+
+<details>
+<summary>Як трейс допомагає знайти N+1?</summary>
+
+Показує багато однакових коротких spans замість одного запиту.
+
+</details>
+
+<details>
+<summary>Що не можна класти в атрибути span?</summary>
+
+Секрети й персональні дані.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке distributed tracing?** Відстеження одного запиту через усі сервіси як дерева spans із тривалістю,
+   пов'язаних спільним `traceId`.
+2. **Чим трейс відрізняється від логу?** Лог — окрема подія; трейс — структура причинно-наслідкових кроків
+   і часу в межах одного запиту.
+3. **Як передається контекст між сервісами?** Заголовком `traceparent`; для черг — вручну в payload.
+4. **Що таке OTLP і Jaeger?** OTLP — протокол передачі телеметрії; Jaeger — бекенд і UI для перегляду трейсів.
+5. **Як ти знайдеш причину повільного запиту?** Знайду трейс, найдовший span і spans із помилками, порівняю
+   батьків і дітей, пошукаю N+1.
+6. **З пасткою: «Достатньо додати автоінструментацію, і трасування готове».** Ні: треба перевірити порядок
+   завантаження, передачу контексту через черги, бізнес-spans і відсутність чутливих даних.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is distributed tracing?** Following one request across services as a tree of timed spans linked by a shared `traceId`.
+2. **How does a trace differ from a log?** A log is a single event; a trace is the structure of causally related
+   steps and timings within one request.
+3. **How is context passed between services?** Via the `traceparent` header; across queues you carry it in the payload yourself.
+4. **What are OTLP and Jaeger?** OTLP is the telemetry transport protocol; Jaeger is a backend and UI to explore traces.
+5. **How do you find why a request is slow?** Locate the trace, the longest span and error spans, compare parent
+   and child durations, look for N+1 patterns.
+6. **Trap: "Auto-instrumentation is on, so tracing is done."** No: check load order, context propagation across
+   queues, business spans and that no sensitive data leaks into attributes.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Ім'я сервісу | env | `OTEL_SERVICE_NAME=api` |
+| Підключити SDK | `--require` | `node --require ./dist/tracing.js dist/main.js` |
+| Свій span | `startActiveSpan` | `tracer.startActiveSpan('votes.cast', fn)` |
+| Атрибут | `setAttribute` | `span.setAttribute('vote.choice', 'yes')` |
+| Помилка | `recordException` + `setStatus` | `span.recordException(err)` |
+| Через чергу | `inject` / `extract` | `propagation.inject(context.active(), carrier)` |
+| traceId в лог | `spanContext` | `trace.getActiveSpan()?.spanContext().traceId` |
+
+Золоті правила:
+
+1. Трасування вмикається до всього іншого коду; перевір, що spans з'являються.
+2. Контекст не перетинає чергу сам: кладемо в payload.
+3. Атрибути — без секретів і персональних даних.
+
+<LessonProgress module="t12-architecture" lesson="07-tracing-otel" />

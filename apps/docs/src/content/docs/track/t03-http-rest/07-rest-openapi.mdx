@@ -1,0 +1,412 @@
+---
+title: "Дизайн REST і контракт OpenAPI"
+description: "Ти оцінюєш дизайн REST API, читаєш специфікацію OpenAPI й знаходиш розбіжності між контрактом і реальною поведінкою."
+sidebar:
+  order: 7
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Автентифікація: Basic, Bearer, JWT, OAuth 2.0](/track/t03-http-rest/06-auth-jwt-oauth/) · [REST і JSON](/modules/04-web/)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+Фронтенд-розробник пише клієнт за документацією, бекенд-розробник реалізує «як зручно», а на інтеграції виявляється,
+що поле називається `seats` в одному місці й `capacity` в іншому, а 404 у специфікації взагалі не згаданий.
+Така розбіжність між **контрактом** і **реальністю** — одне з головних джерел дефектів.
+
+SDET, що вміє читати специфікацію OpenAPI, ловить такі розбіжності ще до написання UI-тестів — і може згенерувати з неї
+типи й перевірки. А ще оцінка дизайну API («чому цей ендпоінт `POST /getEvents`?») — це якість на ранньому етапі,
+де баги найдешевші.
+
+## Концепція
+
+### Що таке REST (на практиці)
+
+**REST** — стиль проєктування API навколо **ресурсів** (resources). Ресурс — «річ» предметної області: подія, учасник,
+голос. Над ресурсом виконують стандартні операції методами HTTP.
+
+Практичні правила, за якими ти оцінюєш дизайн:
+
+1. **Іменники у множині в шляхах, дії — у методах.**
+   `GET /events`, `POST /events`, `GET /events/42`, `DELETE /events/42`. А не `GET /getEvents` чи `POST /deleteEvent`.
+2. **Ієрархія для зв'язків:** `GET /events/42/votes` — голоси події 42.
+3. **Правильні методи й коди** (уроки 2 і 3): `POST` → 201, `DELETE` → 204, помилки → 4xx.
+4. **Колекції:** фільтри, сортування, пагінація — через query: `GET /events?status=open&sort=date&limit=20&offset=40`.
+5. **Узгоджені формати:** однакові назви полів і дат (ISO 8601: `2026-03-01T19:00:00Z`), однакова структура помилок.
+6. **Stateless:** кожен запит самодостатній (автентифікація в кожному запиті).
+7. **Версіонування** для несумісних змін: `/v1/events` або заголовок.
+
+### Пагінація: чому вона обов'язкова
+
+Колекція без обмеження — це «бомба»: коли подій стане 100 000, один запит «покладе» сервер і клієнт. Дві поширені
+схеми:
+
+| Схема | Запит | Плюси / мінуси |
+|---|---|---|
+| Offset | `?limit=20&offset=40` | Просто; «стрибає» при вставках, повільна на великих зсувах |
+| Cursor | `?limit=20&cursor=abc` | Стабільна, швидка; не можна «перейти на сторінку 7» |
+
+Тести пагінації: перша/остання сторінка, порожній результат, `limit=0`, `limit` завеликий, відсутність дублікатів між
+сторінками.
+
+### Модель зрілості (коротко)
+
+Часто чуєш про «рівні REST»: від одного ендпоінта для всього (RPC через HTTP) до ресурсів + методи + посилання
+між ресурсами (HATEOAS). У реальній роботі **більшість API — «REST-подібні»** (рівень ресурсів і методів). Твоє завдання
+не сперечатись про чистоту, а перевіряти **послідовність** і **відповідність власному контракту**.
+
+### OpenAPI: контракт у файлі
+
+**OpenAPI Specification (OAS)** — формат (YAML або JSON), що описує HTTP API: шляхи, методи, параметри, тіла,
+відповіді, схеми, автентифікацію. З нього генерують документацію (Swagger UI), клієнтів, моки й тести.
+Також його називають «Swagger» (історична назва; Swagger UI — окремий інструмент).
+
+Мінімальний приклад для нашого домену:
+
+```yaml
+openapi: 3.0.3
+info:
+  title: Movie Club API
+  version: 1.0.0
+paths:
+  /events:
+    get:
+      summary: Список подій
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Event' }
+    post:
+      summary: Створити подію
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewEvent' }
+      responses:
+        '201':
+          description: Створено
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Event' }
+        '422':
+          description: Невалідні дані
+  /events/{id}:
+    get:
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Event' }
+        '404':
+          description: Подію не знайдено
+components:
+  schemas:
+    NewEvent:
+      type: object
+      required: [title, seats]
+      properties:
+        title: { type: string, minLength: 1 }
+        seats: { type: integer, minimum: 1 }
+    Event:
+      allOf:
+        - $ref: '#/components/schemas/NewEvent'
+        - type: object
+          required: [id]
+          properties:
+            id: { type: integer }
+```
+
+### Як читати специфікацію
+
+| Розділ | Що шукати |
+|---|---|
+| `paths` | Усі шляхи й методи; чи є потрібні операції |
+| `parameters` | Звідки значення: `path`, `query`, `header`, `cookie`; що `required` |
+| `requestBody` | Формат тіла (`content`), схема, обов'язковість |
+| `responses` | Усі описані коди: **чи є 400/401/403/404/422?** |
+| `components/schemas` | Типи полів, `required`, обмеження (`minimum`, `enum`, `format`) |
+| `components/securitySchemes` + `security` | Яка автентифікація потрібна кожній операції |
+| `$ref` | Посилання на повторно використовувані фрагменти |
+
+### Знаходимо невідповідності
+
+Ось питання, які ти ставиш специфікації та реальному API:
+
+1. **Спека ↔ реальність.** Усі описані коди реально повертаються? Чи повертаються **неописані** (наприклад, 500)?
+2. **Схеми.** Типи полів у відповіді збігаються зі схемою (число, а не рядок)? Є поля, яких нема в схемі?
+   `required`-поля завжди присутні?
+3. **Обмеження.** `minimum: 1` для `seats` — що буде з `0` і `-1`? Реально 422?
+4. **Внутрішня узгодженість.** Одне й те саме поле називається однаково в усіх схемах? Для всіх операцій описані помилки
+   автентифікації?
+5. **Дизайн.** Назви-дієслова в шляхах, `GET` із побічними ефектами, відсутня пагінація колекцій.
+
+### Перевірка відповіді за схемою (концепція)
+
+Найпростіша «контрактна» перевірка — написати функцію, що звіряє відповідь зі схемою. Руками на простому прикладі:
+
+```ts
+type Event = { id: number; title: string; seats: number };
+
+function isEvent(value: unknown): value is Event {
+  if (typeof value !== 'object' || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.id === 'number' && typeof v.title === 'string' && typeof v.seats === 'number';
+}
+
+const res = await fetch('http://localhost:3200/events/1');
+const body: unknown = await res.json();
+if (!isEvent(body)) throw new Error('Відповідь не відповідає схемі Event');
+```
+
+У серйозних проєктах для цього використовують бібліотеки валідації схем (наприклад, Zod, Ajv); детально автоматизацію
+контрактних перевірок розбирає модуль про API-тести з Playwright. Тут важливо зрозуміти **ідею**: контракт —
+виконувана перевірка, а не лише документ.
+
+<Aside type="tip" title="Інструменти для спека">
+Редактор з live-перегляду: [Swagger Editor](https://editor.swagger.io/). Лінтер із правилами якості:
+Redocly CLI (`npx @redocly/cli lint файл.yaml` — перевір актуальний синтаксис у документації для своєї версії).
+Це безкоштовні інструменти, їх досить для практики.
+</Aside>
+
+## Типові помилки
+
+1. **Дієслова в шляхах** (`/getEvents`, `/createVote`) замість іменників + методів.
+2. **Неузгоджені назви й формати** (`seats`/`capacity`, дата то рядком, то числом) — клієнти вимушено пишуть
+   винятки.
+3. **Колекції без пагінації.** Працює на 10 записах і ламається на 100 000.
+4. **Специфікація «писана колись».** Контракт відстав від коду; тести за ним дають хибні падіння або, гірше, хибні
+   успіхи. Спека має перевірятись автоматично.
+5. **Описати лише «щасливий» шлях.** Немає 400/401/403/404/422 у `responses` — клієнти не знають, що обробляти.
+6. **Помилкові припущення про `required` і `nullable`.** «Поле є, але `null`» і «поля немає» — різні речі; питай, що
+   саме обіцяє контракт.
+
+## Документація та ресурси
+
+1. [Learn OpenAPI](https://learn.openapis.org/) — офіційний навчальний сайт: вступ, приклади, пояснення будови.
+2. [OpenAPI Specification](https://spec.openapis.org/oas/latest.html) — довідник; не читай підряд, шукай конкретні поля.
+3. [Swagger Editor](https://editor.swagger.io/) — онлайн-редактор зі швидким переглядом специфікації.
+4. [MDN: HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP) — нагадати методи/коди при оцінці дизайну.
+5. [JSON Schema](https://json-schema.org/understanding-json-schema) — мова схем, на якій побудовані `schema` в OpenAPI.
+6. [JSONPlaceholder](https://jsonplaceholder.typicode.com/guide/) — безкоштовний REST-приклад: `/posts`, `/users`, пагінація й вкладені ресурси.
+
+## Практика
+
+Роби в `playground/t03/` ([портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: оціни чужий API
+
+Подивись на `https://jsonplaceholder.typicode.com`: виклич `/posts`, `/posts/1`, `/posts/1/comments`, `/comments?postId=1`.
+Запиши (3–5 рядків): що в цьому дизайні відповідає правилам REST, чи є пагінація (`?_limit=5&_page=2`), які коди повертає
+неіснуючий ресурс (`/posts/99999`).
+
+**Готово, коли:** маєш короткий нотатковий файл `notes-jsonplaceholder.md` з кодами й висновком про дизайн.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які іменники й вкладення бачиш у шляхах? Чи є дієслова?
+2. Подивись [посібник JSONPlaceholder](https://jsonplaceholder.typicode.com/guide/): які параметри query підтримують фільтрацію.
+3. Фрагмент: `await fetch('https://jsonplaceholder.typicode.com/posts?_limit=5&_page=2')`.
+
+</details>
+
+### 🟡 Основне 1: опиши свій API специфікацією
+
+Склади `openapi.yaml` для `events-server.ts`, який ти будував у попередніх уроках: `GET/POST /events`,
+`GET/PUT/PATCH/DELETE /events/{id}`. Опиши параметри, тіла, **усі коди** (200/201/204/400/404/405/409/422), схеми
+`NewEvent` і `Event`, заголовок `Location` для 201.
+
+**Готово, коли:** файл відкривається в Swagger Editor без помилок і показує всі операції з відповідями.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що спільне в схемах `NewEvent` і `Event`? Як не дублювати?
+2. [Learn OpenAPI](https://learn.openapis.org/) — розділи про схеми й `$ref`.
+3. Фрагмент: `$ref: '#/components/schemas/NewEvent'` і `allOf` для розширення.
+
+</details>
+
+### 🟡 Основне 2: знайди розбіжності специфікації й реальності
+
+Напиши `contract-check.ts`, який для кількох сценаріїв (GET існуючий, GET неіснуючий, POST валідний, POST із
+`seats: 0`) звіряє реальний код відповіді з переліком **описаних у твоїй специфікації** кодів і друкує
+`MISMATCH`, коли код не описано. Додатково перевір форму відповіді функцією-гардом (як `isEvent`).
+
+**Готово, коли:** скрипт на твоєму сервері показує, що все збігається; якщо навмисно змінити сервер (наприклад, 404 → 200)
+— знаходить `MISMATCH`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де зручно зберегти «очікувані коди» для кожної операції: в об'єкті у коді чи прочитавши з файлу?
+2. Для читання YAML потрібна бібліотека; простіше тримати очікування в об'єкті TypeScript або вести спеку в JSON.
+3. Фрагмент: `const documented: Record<string, number[]> = { 'GET /events/{id}': [200, 404] };`
+
+</details>
+
+### 🟡 Основне 3: код-рев'ю дизайну
+
+Нижче «чернетка» API клубу. Знайди **щонайменше шість** проблем дизайну й для кожної запиши, як виправити:
+
+```text
+GET    /getAllEvents
+POST   /event/create          -> 200 { "success": true }
+GET    /events/42/cancel      (скасовує подію)
+PUT    /events/42             (оновлює лише поле seats, інші зникають)
+GET    /members               (повертає всіх 80 000 учасників)
+DELETE /events/42             -> 404 { "ok": false } , якщо вже видалено
+```
+
+**Готово, коли:** маєш файл `design-review.md` із переліком проблем і виправленими шляхами/методами/кодами; кожне
+виправлення посилається на правило з цього уроку або попередніх.
+
+<details>
+<summary>Підказки</summary>
+
+1. Пройдись по списку правил REST із розділу «Концепція» і звір кожен рядок.
+2. Перечитай уроки про методи й статус-коди: що там сказано про `GET`, `POST`, `PUT`, `DELETE`.
+3. Підказка щодо обсягу: у чернетці щонайменше шість окремих порушень.
+
+</details>
+
+### 🔴 Виклик: спека з навмисними дефектами
+
+Зроби копію своєї специфікації й навмисно внеси 5 різних дефектів (неправильний тип у схемі, пропущений код, дубль
+назви поля, відсутній `required`, неправильний `in:` параметра). Дай її співучневі/собі через тиждень і спробуй
+знайти їх усі. Додай до `contract-check.ts` перевірки, що ловлять хоч три з цих класів.
+
+**Готово, коли:** маєш файл із дефектами, список «правильних відповідей» (окремо) й перевірки, що падають на цих
+дефектах.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які дефекти можна знайти лише порівнянням із реальним API, а які — оглядом самого файлу?
+2. [Redocly CLI](https://redocly.com/docs/cli/) — лінт спеки знаходить частину помилок структури (перевір актуальний синтаксис).
+3. Фрагмент: ідея перевірки — для кожної операції порахувати, чи є хоч один код 4xx у `responses`.
+
+</details>
+
+### У портфоліо
+
+- `docs/openapi.yaml` — специфікація навчального API (знадобиться пізніше для Swagger у власному бекенді).
+- `playground/t03/contract-check.ts` — перевірка «спека ↔ реальність».
+- Розділ «Ресурси й шляхи» в `docs/api-notes.md`: перелік ресурсів клубу (`events`, `members`, `votes`, `movies`) із шляхами, методами й кодами.
+
+## Самоперевірка
+
+<details>
+<summary>Чому `POST /deleteEvent` — поганий дизайн?</summary>
+
+У шляху дієслово, а для дії вже є метод `DELETE /events/{id}`. Дизайн має спиратись на ресурси й методи HTTP.
+
+</details>
+
+<details>
+<summary>Навіщо потрібна пагінація колекцій?</summary>
+
+Щоб не повертати необмежений обсяг даних: це навантаження на сервер, мережу й клієнта.
+
+</details>
+
+<details>
+<summary>Які розділи OpenAPI ти перевіриш першими, оцінюючи ендпоінт?</summary>
+
+`parameters`, `requestBody`, `responses` (чи описані помилки), схеми в `components` (типи, `required`, обмеження) і `security`.
+
+</details>
+
+<details>
+<summary>Чим опис у специфікації відрізняється від реальної поведінки і чому це важливо?</summary>
+
+Контракт може відставати від коду або не покривати помилки. Розбіжності дають хибні падіння тестів і помилки в клієнтах,
+тому їх шукають автоматично.
+
+</details>
+
+<details>
+<summary>Offset чи cursor-пагінація: коли яка?</summary>
+
+Offset — просто, для невеликих або статичних наборів. Cursor — для великих і часто змінюваних наборів: стабільніша й швидша.
+
+</details>
+
+<details>
+<summary>Чому «поле відсутнє» і «поле null» — різні випадки для тесту?</summary>
+
+Контракт може вимагати присутність поля (`required`) і окремо дозволяти `null` (`nullable`). Клієнт реагує на ці випадки по-різному.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке REST і які його практичні правила?** — Ресурси як іменники, методи HTTP як дії, правильні коди, stateless, узгоджені формати, пагінація.
+2. **Для чого OpenAPI і що в ньому описують?** — Контракт API: шляхи, методи, параметри, тіла, відповіді, схеми, безпеку; з нього роблять документацію, моки й тести.
+3. **Як би ти перевіряв відповідність API специфікації?** — Звіряв коди й схеми відповідей зі `responses`/`components`, додавав негативні випадки, автоматизував у CI.
+4. **Які обов'язкові перевірки в колекції з пагінацією?** — Перша/остання/порожня сторінка, межі `limit`, відсутність дублікатів між сторінками, сортування.
+5. **Як версіонувати API?** — Префікс у шляху (`/v1`), заголовок або media type; несумісні зміни — нова версія.
+6. **З пасткою: «API повертає 200 для всіх відповідей, це ж REST». Згоден?** — Ні: REST спирається на семантику HTTP, коди мають відображати результат.
+7. **З пасткою: специфікація каже `required: [id]`, а API іноді не повертає `id`. Хто винен?** — Розбіжність потрібно розбирати: або порушено контракт у коді, або спека невірна; тест фіксує факт і йде до власника контракту.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is REST and what are its practical rules?** — Resources as nouns, HTTP methods as actions, proper status codes, statelessness, consistent formats and pagination.
+2. **What is OpenAPI for and what does it describe?** — The API contract: paths, methods, parameters, bodies, responses, schemas and security; docs, mocks and tests can be generated from it.
+3. **How do you verify an API conforms to its spec?** — Compare actual status codes and response shapes with `responses` and `components`, add negative cases and automate it in CI.
+4. **What must you test on a paginated collection?** — First, last and empty pages, `limit` boundaries, no duplicates between pages, and ordering.
+5. **How do you version an API?** — A path prefix such as `/v1`, a header or a media type; breaking changes go in a new version.
+6. **Trap: "The API returns 200 for everything, that's REST." Agree?** — No. REST relies on HTTP semantics, so status codes must reflect the outcome.
+7. **Trap: the spec says `id` is required, but sometimes it is missing. Who's wrong?** — It needs triage: either the code breaks the contract or the spec is wrong. A test records the fact and goes to the contract owner.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Правило дизайну | Добре | Погано |
+|---|---|---|
+| Ресурс — іменник | `GET /events` | `GET /getEvents` |
+| Дія — метод | `DELETE /events/42` | `POST /deleteEvent` |
+| Зв'язок — вкладення | `GET /events/42/votes` | `GET /getVotesByEvent?id=42` |
+| Колекція — пагінація | `?limit=20&offset=0` | усі записи одразу |
+| Створення | `201` + `Location` | `200 { success: true }` |
+
+| Розділ OpenAPI | Дивись |
+|---|---|
+| `paths` | які операції існують |
+| `parameters` | `in`, `required`, `schema` |
+| `responses` | чи описані 4xx |
+| `components/schemas` | типи, `required`, обмеження |
+| `security` | які операції захищені |
+
+**Золоті правила**
+1. Контракт — виконувана перевірка: звіряй спеку з реальною відповіддю автоматично.
+2. Тестуй не лише «щасливий» шлях: описані й неописані помилки.
+3. Оцінюй дизайн на ранньому етапі: дієслова в шляхах, відсутня пагінація, неузгоджені назви — це дефекти.
+
+<LessonProgress module="t03-http-rest" lesson="07-rest-openapi" />

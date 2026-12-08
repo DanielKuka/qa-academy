@@ -1,0 +1,455 @@
+---
+title: "Автентифікація: JWT, guards, ролі"
+description: "Реалізуєш реєстрацію й вхід з хешуванням паролів, JWT-guard і ролі та знатимеш, які тести доступу обов'язкові."
+sidebar:
+  order: 8
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [CRUD і зв'язки, пагінація й фільтри](/track/t05-nestjs/07-crud-relations/) · [Автентифікація: Basic, Bearer, JWT, OAuth 2.0](/track/t03-http-rest/06-auth-jwt-oauth/) · [DTO і валідація](/track/t05-nestjs/05-dto-validation/)
+> **Час:** ≈ 7 год
+
+## Навіщо це SDET
+
+Авторизація — зона, де баги коштують найдорожче. Типові знахідки тестувальника:
+
+- звичайний учасник може видалити чужу подію (немає перевірки власника або ролі);
+- токен після виходу все ще працює; токен без терміну дії живе вічно;
+- у відповіді на `POST /auth/register` повертається `passwordHash`;
+- логін повідомляє «такого email немає» для неіснуючого й «неправильний пароль» для наявного — тож можна перебрати базу email-ів.
+
+Це не гіпотетичні сценарії, а перелік перевірок, яких очікують на кожному API. Побудувавши автентифікацію сам,
+ти знаєш, **що саме і де** може зламатись, і пишеш негативні тести цілеспрямовано. Ці тести пізніше
+стануть основою Playwright-фікстур для ролей.
+
+## Концепція
+
+### Автентифікація проти авторизації
+
+- **Автентифікація** (authentication, authN): «хто ти?» Перевірка особи → відсутність/невалідність → `401`.
+- **Авторизація** (authorization, authZ): «що тобі можна?» Перевірка прав → недостатньо прав → `403`.
+
+Це різні шари й різні коди; їх не можна плутати в тестах.
+
+### План
+
+1. **Реєстрація:** прийняти email + пароль, зберегти **хеш** пароля, не пароль.
+2. **Вхід:** перевірити пароль, видати **токен доступу** (JWT).
+3. **Guard:** на захищених маршрутах перевіряти токен.
+4. **Ролі:** обмежувати окремі маршрути за роллю (`ADMIN`).
+
+### Крок 1. Паролі: хеш, не шифрування
+
+Пароль ніколи не зберігають відкритим. Зберігають **хеш** — односторонній відбиток із «сіллю». Для цього використовують
+спеціалізовані алгоритми (bcrypt, argon2), а не `sha256`.
+
+```sh
+npm i bcrypt
+npm i -D @types/bcrypt
+```
+
+```ts
+import * as bcrypt from 'bcrypt';
+
+const passwordHash = await bcrypt.hash(dto.password, 10); // 10 — «вартість» хешування
+const ok = await bcrypt.compare(dto.password, member.passwordHash);
+```
+
+`compare` не розшифровує хеш (це неможливо), а хешує введене й порівнює. Параметр «вартості» робить перебір
+повільним. Для тестів його іноді знижують, щоб набір не гальмував (деталі — в уроці 11).
+
+<Aside type="note" title="Пакет">
+`bcrypt` — нативний модуль, на деяких системах збирається довше; поширена альтернатива — `bcryptjs` (чистий JS). Для навчання
+підійде будь-який; важливий принцип — повільний хеш із сіллю.
+</Aside>
+
+### Крок 2. Реєстрація й вхід
+
+```ts
+@Injectable()
+export class AuthService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly jwt: JwtService,
+  ) {}
+
+  async register(dto: RegisterDto) {
+    const passwordHash = await bcrypt.hash(dto.password, 10);
+    try {
+      const member = await this.prisma.member.create({
+        data: { email: dto.email.toLowerCase(), passwordHash, displayName: dto.displayName },
+        select: { id: true, email: true, displayName: true, role: true }, // без passwordHash!
+      });
+      return member;
+    } catch (e) {
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
+        throw new ConflictException('Email already registered');
+      }
+      throw e;
+    }
+  }
+
+  async login(dto: LoginDto) {
+    const member = await this.prisma.member.findUnique({
+      where: { email: dto.email.toLowerCase() },
+    });
+    const valid = member && (await bcrypt.compare(dto.password, member.passwordHash));
+    if (!member || !valid) {
+      throw new UnauthorizedException('Invalid credentials'); // однакове повідомлення!
+    }
+    const payload = { sub: member.id, email: member.email, role: member.role };
+    return { accessToken: await this.jwt.signAsync(payload) };
+  }
+}
+```
+
+Що тут важливо для безпеки (і для тестів):
+
+- Email нормалізується (`toLowerCase`), інакше `A@x.com` і `a@x.com` стануть двома акаунтами. Це окремий тест.
+- Повторна реєстрація → `409`, а не `500` (обробка `P2002`).
+- `select` виключає `passwordHash` з відповіді.
+- Логін для неіснуючого email і для неправильного пароля повертає **те саме** повідомлення й `401`.
+
+### Крок 3. JWT
+
+JWT (JSON Web Token) — підписаний токен із трьох частин: заголовок, **payload** і підпис. Деталі формату — в уроці
+[Автентифікація: Basic, Bearer, JWT, OAuth 2.0](/track/t03-http-rest/06-auth-jwt-oauth/). Два факти, які для цього уроку критичні:
+
+1. Payload **підписаний, але не зашифрований**: його може прочитати будь-хто. Не клади в нього секрети.
+2. Підпис гарантує, що payload не підроблено, але токен **дійсний до закінчення терміну** (`exp`). Відкликати його
+   без додаткового механізму не можна — тому термін дії має бути розумно коротким.
+
+Підключення пакета й модуля:
+
+```sh
+npm i @nestjs/jwt
+```
+
+```ts
+@Module({
+  imports: [
+    JwtModule.register({
+      global: true,
+      secret: process.env.JWT_SECRET,
+      signOptions: { expiresIn: '1h' },
+    }),
+  ],
+  controllers: [AuthController],
+  providers: [AuthService],
+})
+export class AuthModule {}
+```
+
+`process.env.JWT_SECRET` — тимчасово; у **уроці 10** замінимо на `ConfigService` з перевіркою, що змінна задана. Секрет ніколи
+не пишуть у код і не комітять: у `.env.example` — заглушка.
+
+<Aside type="caution" title="Перевір актуальний синтаксис">
+Типи для `expiresIn` і опції `JwtModule` змінюються між версіями `@nestjs/jwt`. Перевір розділ про автентифікацію в документації
+Nest і README пакета для своєї версії.
+</Aside>
+
+### Крок 4. Guard: перевірка токена
+
+**Guard** — клас із методом `canActivate`, який повертає `true` (пропустити) або кидає виняток/повертає `false`.
+
+```ts
+import {
+  CanActivate, ExecutionContext, Injectable, UnauthorizedException,
+} from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import type { Request } from 'express';
+
+export interface AuthUser {
+  sub: number;
+  email: string;
+  role: 'MEMBER' | 'ADMIN';
+}
+
+@Injectable()
+export class JwtAuthGuard implements CanActivate {
+  constructor(private readonly jwt: JwtService) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const request = context.switchToHttp().getRequest<Request & { user?: AuthUser }>();
+    const header = request.headers.authorization ?? '';
+    const [scheme, token] = header.split(' ');
+
+    if (scheme !== 'Bearer' || !token) {
+      throw new UnauthorizedException('Missing bearer token');
+    }
+    try {
+      request.user = await this.jwt.verifyAsync<AuthUser>(token, {
+        secret: process.env.JWT_SECRET,
+      });
+    } catch {
+      throw new UnauthorizedException('Invalid or expired token');
+    }
+    return true;
+  }
+}
+```
+
+Застосування:
+
+```ts
+@UseGuards(JwtAuthGuard)
+@Post()
+create(@CurrentUser() user: AuthUser, @Body() dto: CreateEventDto) {
+  return this.eventsService.create(user.sub, dto);
+}
+```
+
+`@UseGuards` можна ставити на метод або на весь контролер. Альтернатива — **глобальний guard** (через провайдер
+`APP_GUARD`) і декоратор `@Public()` для відкритих маршрутів: за замовчуванням усе закрито, а відкриті — свідомо.
+Для безпеки це надійніший підхід (забути закрити маршрут складніше). Приклад — в документації Nest, розділ Authentication.
+
+### Свій декоратор параметра: `@CurrentUser`
+
+```ts
+import { createParamDecorator, ExecutionContext } from '@nestjs/common';
+
+export const CurrentUser = createParamDecorator(
+  (_data: unknown, ctx: ExecutionContext): AuthUser => {
+    return ctx.switchToHttp().getRequest().user;
+  },
+);
+```
+
+Тепер `userId` береться з **токена**, а не з тіла. Це критично: ніколи не довіряй `memberId` із тіла запиту,
+інакше учасник проголосує «за іншого». Тест: голос створюється для власника токена, навіть якщо в тілі передано чужий `memberId` (DTO із `whitelist` відхилить його).
+
+### Крок 5. Ролі
+
+Роль у payload, і окремий guard, який читає потрібну роль із **метаданих** маршруту:
+
+```ts
+import { SetMetadata } from '@nestjs/common';
+
+export const ROLES_KEY = 'roles';
+export const Roles = (...roles: AuthUser['role'][]) => SetMetadata(ROLES_KEY, roles);
+```
+
+```ts
+@Injectable()
+export class RolesGuard implements CanActivate {
+  constructor(private readonly reflector: Reflector) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    const required = this.reflector.getAllAndOverride<AuthUser['role'][]>(ROLES_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (!required || required.length === 0) return true;
+
+    const { user } = context.switchToHttp().getRequest<{ user?: AuthUser }>();
+    return !!user && required.includes(user.role); // false → Nest відповість 403
+  }
+}
+```
+
+Використання:
+
+```ts
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles('ADMIN')
+@Delete(':id')
+remove(@Param('id', ParseIntPipe) id: number) { /* ... */ }
+```
+
+Порядок у `@UseGuards` важливий: спершу `JwtAuthGuard` (кладе `user` у request), потім `RolesGuard`.
+
+### Власність ресурсу
+
+Крім ролей, часто потрібна перевірка **власника**: редагувати подію може її ведучий або адмін. Це бізнес-правило, його
+перевіряє сервіс (`403`, якщо `event.hostId !== user.sub && user.role !== 'ADMIN'`). Саме такі правила — головне поле
+для тестів на «горизонтальне підвищення привілеїв» (IDOR): учасник A намагається змінити ресурс учасника B.
+
+### Матриця доступу
+
+Складай таблицю «маршрут × хто» й перевіряй кожну комірку:
+
+| Маршрут | Без токена | MEMBER | Власник | ADMIN |
+|---|---|---|---|---|
+| `GET /events` | 200 | 200 | 200 | 200 |
+| `POST /events` | 401 | 201 | 201 | 201 |
+| `PATCH /events/:id` | 401 | 403 | 200 | 200 |
+| `DELETE /events/:id` | 401 | 403 | 403 | 204 |
+| `POST /events/:id/votes` | 401 | 201 | 201 | 201 |
+
+Це готовий план тестів: у модулі Playwright він ляже в основу фікстур для ролей.
+
+## Типові помилки
+
+1. **Зберігати пароль відкритим або `sha256`.** Лише bcrypt/argon2 з сіллю.
+2. **Повертати `passwordHash` (або всю модель) у відповіді.** Використовуй `select` або response-DTO.
+3. **Різні повідомлення логіну для «немає email» і «неправильний пароль».** Це дозволяє перебирати акаунти. Одне повідомлення, `401`.
+4. **Довіряти `memberId` із тіла.** Беремо особу лише з токена.
+5. **Секрет JWT у коді/репозиторії або слабкий.** Тільки зі змінних середовища; у тестах — окремий тестовий секрет.
+6. **Токен без терміну дії.** Вкрадений токен діє вічно. Став `expiresIn` і тестуй прострочений токен.
+7. **Плутати `401` і `403`.** Немає/поганий токен — `401`; токен коректний, прав немає — `403`.
+8. **Захищати лише «очевидні» маршрути.** Забутий `@UseGuards` на одному ендпоінті — діра. Розглянь глобальний guard + `@Public()`.
+
+## Документація та ресурси
+
+- [Nest: Authentication](https://docs.nestjs.com/security/authentication) — повний приклад реєстрації/входу, guard і `@Public()`. Прочитай повністю.
+- [Nest: Authorization](https://docs.nestjs.com/security/authorization) — RBAC (ролі) і guards.
+- [Nest: Guards](https://docs.nestjs.com/guards) — `canActivate`, `Reflector`, порядок.
+- [jwt.io: Introduction](https://jwt.io/introduction) — структура токена; можна вставити свій токен і побачити payload.
+- [OWASP: API Security Top 10](https://owasp.org/API-Security/) — ширший список ризиків, який корисно знати SDET.
+
+## Практика
+
+Працюй у `apps/api` ([Портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: реєстрація
+
+Реалізуй `POST /auth/register` з `RegisterDto` (урок 5), хешуванням пароля й відповіддю без `passwordHash`.
+
+**Критерій готовності:** новий email → `201` і об'єкт без хеша; той самий email у іншому регістрі → `409`; у таблиці (`prisma studio`) пароль виглядає як хеш.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому не можна розшифрувати хеш, і як тоді перевіряється пароль?
+2. Prisma: `select`; bcrypt: `hash`/`compare`.
+3. Нормалізуй email: `dto.email.toLowerCase()` до збереження.
+
+</details>
+
+### 🟡 Основне: вхід і guard
+
+Реалізуй `POST /auth/login`, видачу JWT, `JwtAuthGuard` і маршрут `GET /auth/me`, що повертає дані учасника з токена. Закрий `POST /events` (ведучий береться з токена).
+
+**Критерій готовності:** без токена `POST /events` → `401`; з токеном → `201`, а `hostId` збігається з `sub`; прострочений/підроблений токен → `401`; один і той самий `401` для неіснуючого email і неправильного пароля.
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки `JwtAuthGuard` бере токен і куди кладе результат перевірки?
+2. Nest: Authentication, розділ «Implementing the authentication guard».
+3. Щоб перевірити прострочення, видай токен із `expiresIn: '1s'` тимчасово й зачекай.
+
+</details>
+
+### 🟡 Основне: ролі й власність
+
+Додай `RolesGuard` і `@Roles('ADMIN')` на `DELETE /events/:id`. Правило: оновлювати подію може ведучий або адмін. Створи адміна seed-ом (роль не можна отримати через реєстрацію!).
+
+**Критерій готовності:** заповнена матриця доступу з уроку (усі комірки перевірені `curl`-ом); спроба в тілі реєстрації передати `role: "ADMIN"` → `400` (завдяки `forbidNonWhitelisted`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки `RolesGuard` знає, яка роль потрібна на конкретному маршруті?
+2. Nest: Authorization, розділ про RBAC.
+3. `this.reflector.getAllAndOverride(ROLES_KEY, [context.getHandler(), context.getClass()])`
+
+</details>
+
+### 🔴 Виклик: глобальний guard і `@Public()`
+
+Зроби `JwtAuthGuard` глобальним (`APP_GUARD`) і додай декоратор `@Public()` для `register`, `login`, `GET /health`, `GET /events` (за бажанням). Перевір,
+що новий, «забутий» ендпоінт автоматично закритий.
+
+**Критерій готовності:** додай тимчасовий маршрут без декораторів — він повертає `401` без токена; публічні маршрути працюють без токена.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як глобальний guard дізнається, що маршрут публічний?
+2. Той самий `Reflector` і `SetMetadata`.
+3. `providers: [{ provide: APP_GUARD, useClass: JwtAuthGuard }]` (імпорт `APP_GUARD` із `@nestjs/core`).
+
+</details>
+
+### У портфоліо
+
+- Модуль `auth` (реєстрація, вхід, guard, ролі) і seed адміна.
+- Матриця доступу «маршрут × роль» у `apps/api/README.md` — основа майбутніх API/UI-тестів ролей.
+
+## Самоперевірка
+
+<details>
+<summary>Чим автентифікація відрізняється від авторизації й які коди їм відповідають?</summary>
+
+Автентифікація — «хто ти» (`401`), авторизація — «що тобі можна» (`403`).
+
+</details>
+
+<details>
+<summary>Чому пароль хешують, а не шифрують?</summary>
+
+Хеш односторонній: відновити пароль із нього не можна, вхід перевіряється порівнянням хешів. Шифрування можна зворотно розшифрувати, тож ключ стає єдиною точкою компрометації.
+
+</details>
+
+<details>
+<summary>Чи безпечно класти дані в payload JWT?</summary>
+
+Payload підписаний, але читається будь-ким. Не клади секрети; тримай мінімум (id, роль) і короткий термін дії.
+
+</details>
+
+<details>
+<summary>Чому `memberId` не можна брати з тіла запиту?</summary>
+
+Клієнт може підставити чужий id. Особу визначають за токеном, який перевірив guard.
+
+</details>
+
+<details>
+<summary>Навіщо однакове повідомлення про помилку входу?</summary>
+
+Щоб не розкривати, чи існує акаунт із таким email (захист від перебору).
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Чим `401` відрізняється від `403`? Наведи приклад на нашому API.
+2. Як працює JWT і чому його не можна «відкликати» без додаткового механізму?
+3. Як у Nest реалізувати ролі?
+4. Які тести доступу ти напишеш для `DELETE /events/:id`?
+5. Що таке IDOR і як його перевіряти?
+6. **З пасткою.** «JWT зашифрований, тому в payload можна класти email і телефон». Що не так?
+   (JWT підписаний, не зашифрований; payload читає кожен.)
+
+</TabItem>
+<TabItem label="English">
+
+1. How do `401` and `403` differ? Give an example from our API.
+2. How does a JWT work, and why can't it be revoked without extra machinery?
+3. How do you implement roles in Nest?
+4. Which access tests would you write for `DELETE /events/:id`?
+5. What is IDOR and how do you test for it?
+6. **Trap.** “A JWT is encrypted, so it is safe to put an email and a phone number in the payload.” What is wrong?
+   (A JWT is signed, not encrypted; anyone can read the payload.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як |
+|---|---|
+| Хеш пароля | `await bcrypt.hash(password, 10)` |
+| Перевірка | `await bcrypt.compare(password, hash)` |
+| Видати токен | `await this.jwt.signAsync({ sub, role })` |
+| Перевірити токен | `await this.jwt.verifyAsync<AuthUser>(token, { secret })` |
+| Закрити маршрут | `@UseGuards(JwtAuthGuard)` |
+| Обмежити за роллю | `@UseGuards(JwtAuthGuard, RolesGuard) @Roles('ADMIN')` |
+| Користувач із токена | `@CurrentUser() user: AuthUser` |
+| Все закрито за замовчуванням | `APP_GUARD` + `@Public()` |
+
+**Золоті правила**
+
+1. Особа — лише з перевіреного токена, ніколи з тіла.
+2. Не віддавай хеші; помилки входу однакові.
+3. Кожна комірка матриці доступу — окремий тест.
+
+<LessonProgress module="t05-nestjs" lesson="08-auth-guards" />

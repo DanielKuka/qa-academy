@@ -1,0 +1,414 @@
+---
+title: "Складні API-сценарії: авторизація, дані, ланцюжки"
+description: "Після уроку ти пишеш k6-сценарій реального користувача: логін, ланцюжок залежних запитів, унікальні тестові дані й чисте прибирання."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Checks і thresholds](/track/t10-performance-k6/04-checks-thresholds/) · [Автентифікація: JWT](/track/t03-http-rest/06-auth-jwt-oauth/) · [Об'єкти](/modules/01-javascript/09-objects/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+**Приклад 1.** Твій `GET /events` витримує 500 RPS, і ти радий. Але реальний користувач **логіниться, відкриває
+подію, голосує**. Це запити, які пишуть у БД, чіпають блокування й хешування паролів. Реалістичний сценарій
+часто показує вузьке місце там, де прості GET нічого не виявили.
+
+**Приклад 2.** Усі 200 VU логіняться під одним і тим самим користувачем і голосують за ту саму подію. Сервер
+відповідає `409 Conflict` («вже проголосував»), і ти міряєш швидкість відмов, а не голосування. Дані мають бути **унікальні** на VU.
+
+**Приклад 3.** Після тесту в БД 40 000 «сміттєвих» голосів, а тестовий стенд уже не схожий на вихідний. Потрібна
+стратегія **підготовки й очищення** даних.
+
+## Концепція
+
+### Принципи реалістичного сценарію
+
+1. **Сценарій = шлях користувача**, а не набір незалежних запитів.
+2. **Залежні запити** передають дані: id з відповіді одного запиту йде в URL наступного (корелляція, correlation).
+3. **Дані унікальні**, де цього вимагає бізнес-логіка (різні користувачі, різні події).
+4. **Тривіальна авторизація не повинна домінувати.** Логін дорогий (хешування), тож вирішуємо: логінитись раз на VU чи на кожну ітерацію.
+5. **Прибирання** — окрема турбота: тест залишає сліди.
+
+### Авторизація: де логінитись
+
+Є три підходи, і вибір залежить від того, що ти міряєш:
+
+| Підхід | Як | Коли |
+|---|---|---|
+| Один токен у `setup()` | усі VU діляться токеном | Швидкий старт, але **не відтворює** різних користувачів; ризик спільного стану |
+| Логін раз на VU | перша ітерація VU логіниться, токен кешується в змінній VU | Реалістично для «сесій» і вимірює без перекосу на логін |
+| Логін в кожній ітерації | `POST /auth/login` на кожному проході | Коли саме логін і є об'єктом тесту |
+
+Приклад «логін раз на VU»: змінна на рівні модуля є **окремою для кожного VU** (бо init виконується на кожен VU).
+
+```js
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+
+const BASE_URL = __ENV.BASE_URL || 'http://localhost:3000';
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
+
+let token; // у k6 кожен VU має власну копію цієї змінної
+
+function login(email, password) {
+  const res = http.post(
+    `${BASE_URL}/auth/login`,
+    JSON.stringify({ email, password }),
+    { headers: JSON_HEADERS, tags: { name: 'Login' } },
+  );
+  const ok = check(res, {
+    'login 200/201': (r) => r.status === 200 || r.status === 201,
+    'has token': (r) => !!r.json('accessToken'),
+  });
+  return ok ? res.json('accessToken') : null;
+}
+
+export default function () {
+  if (!token) {
+    token = login(__ENV.USER_EMAIL, __ENV.USER_PASSWORD);
+    if (!token) return; // не вдалося залогінитись — пропускаємо ітерацію
+  }
+  const res = http.get(`${BASE_URL}/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+    tags: { name: 'ListEvents' },
+  });
+  check(res, { 'status is 200': (r) => r.status === 200 });
+  sleep(1);
+}
+```
+
+Що відбувається: перша ітерація VU логіниться й зберігає токен у змінній; наступні його перевикористовують.
+Назва поля токена (`accessToken`) залежить від твого API, тож подивись його у відповіді або Swagger.
+`res.json('accessToken')` — це виклик із **селектором** (шлях у JSON), він зручніший за ручний розбір.
+Секрети (`USER_EMAIL`, `USER_PASSWORD`) приходять із середовища, не з коду.
+
+<Aside type="caution" title="Токени закінчуються">
+Якщо JWT живе, скажімо, 15 хвилин, а тест триває годину, `token` протухне. Зберігай час життя й перелогінюйся
+(або обробляй `401`, перелогінюючись і повторюючи запит). Не ховай `401` у «успішну» статистику.
+</Aside>
+
+### Ланцюжки запитів і корелляція
+
+Сценарій: список подій → відкрити першу → проголосувати. Дані з одного запиту ведуть до наступного:
+
+```js
+export default function () {
+  const headers = { Authorization: `Bearer ${token}`, ...JSON_HEADERS };
+
+  const list = http.get(`${BASE_URL}/events`, { headers, tags: { name: 'ListEvents' } });
+  if (!check(list, { 'list 200': (r) => r.status === 200 })) return;
+
+  const events = list.json();
+  if (!Array.isArray(events) || events.length === 0) return;
+  const event = events[Math.floor(Math.random() * events.length)];
+
+  const detail = http.get(`${BASE_URL}/events/${event.id}`, {
+    headers,
+    tags: { name: 'GetEvent' }, // той самий name для всіх id!
+  });
+  check(detail, { 'detail 200': (r) => r.status === 200 });
+
+  sleep(Math.random() * 2 + 1); // think time 1-3 с
+}
+```
+
+Дві важливі речі:
+
+- **Тег `name`.** URL `/events/1`, `/events/2`, … — це різні URL, і k6 створив би тисячі унікальних
+  комбінацій метрик (це б'є по пам'яті та засмічує звіт). Тег `name` об'єднує їх в одну групу.
+- **Випадковий вибір + think time.** `Math.random()` розподіляє навантаження, а випадкова пауза роблить поведінку
+  схожою на людську.
+
+### `group()`: логічні блоки
+
+`group` дозволяє іменувати кроки сценарію, щоб бачити метрики **за кроком**:
+
+```js
+import { group } from 'k6';
+
+group('vote flow', () => {
+  group('open event', () => { /* GET */ });
+  group('cast vote', () => { /* POST */ });
+});
+```
+
+Метрики отримують тег `group`. Але для порогів і фільтрації частіше зручніше `tags.name`; `group` корисний, коли
+кроки складаються з кількох запитів. Не вкладай занадто глибоко.
+
+### Тестові дані: унікальність
+
+**Варіант 1. Системні змінні k6.** `__VU` (номер VU, з 1) і `__ITER` (номер ітерації цього VU, з 0) дають
+дешеві унікальні значення:
+
+```js
+const email = `perf-user-${__VU}@example.test`;
+const note = `vote-${__VU}-${__ITER}`;
+```
+
+**Варіант 2. Файл із даними через `SharedArray`.** Файл читається **один раз** і ділиться між усіма VU (пам'ять
+не множиться на кількість VU):
+
+```js
+import { SharedArray } from 'k6/data';
+
+const users = new SharedArray('users', function () {
+  return JSON.parse(open('./data/users.json')); // open тільки в init
+});
+
+export default function () {
+  const user = users[(__VU - 1) % users.length]; // кожен VU — свій користувач
+  // login(user.email, user.password) ...
+}
+```
+
+`users.json` — це масив типу `[{ "email": "...", "password": "..." }]`. Паролі там — **лише тестові**, і
+файл із реальними даними в git не додавай; для публічного репозиторію генеруй дані скриптом із заглушками.
+`open()` працює лише в init-стадії; `SharedArray` — спосіб не копіювати великий файл у кожен VU.
+
+**Варіант 3. Підготовка через API у `setup()`.** Створи користувачів/події до тесту й передай їх список у VU
+(пам'ятай: дані повертаються як JSON, великі обсяги тут повільні):
+
+```js
+export function setup() {
+  const ids = [];
+  for (let i = 0; i < 10; i++) {
+    const res = http.post(`${BASE_URL}/events`, JSON.stringify({ title: `perf-event-${i}` }), {
+      headers: { ...JSON_HEADERS, Authorization: `Bearer ${__ENV.ADMIN_TOKEN}` },
+    });
+    ids.push(res.json('id'));
+  }
+  return { eventIds: ids };
+}
+```
+
+### Прибирання: `teardown` і ізоляція
+
+Тест залишає дані. Варіанти:
+
+1. **`teardown()`** видаляє створене в `setup()` (через API). Простий і прозорий варіант.
+2. **Префікс даних** (`perf-...`), щоб SQL-скриптом видалити все після тесту (див. [БД у тестах](/track/t04-sql-postgres/09-db-in-tests/)).
+3. **Окрема тестова БД**, яку перестворюють перед прогоном (через Docker Compose). Найчистіше для нічних прогонів.
+
+Не запускай навантажувальні тести проти БД, у якій лежать цінні дані.
+
+### `http.batch`: паралельні запити
+
+Браузер вантажить ресурси паралельно. Відтворити це можна `http.batch`:
+
+```js
+const responses = http.batch([
+  ['GET', `${BASE_URL}/events`, null, { tags: { name: 'ListEvents' } }],
+  ['GET', `${BASE_URL}/movies`, null, { tags: { name: 'ListMovies' } }],
+]);
+check(responses[0], { 'events 200': (r) => r.status === 200 });
+```
+
+Використовуй, коли справді моделюєш паралельні виклики (наприклад, SPA, що на старті питає кілька ендпоінтів).
+Не використовуй «для швидкості» там, де користувач робить кроки послідовно.
+
+### Cookies і сесії
+
+k6 за замовчуванням зберігає cookie окремо для кожного VU (cookie jar). Якщо твій API використовує сесійні cookies
+замість Bearer, окремої логіки зазвичай не потрібно: логін виставить cookie, наступні запити її передадуть.
+Тонкощі (кілька jar, ручне встановлення) дивись у документації `k6/http`.
+
+### Відповідальність за чужі системи
+
+Якщо в сценарії є виклик зовнішнього сервісу (платіжка, пошта), **не навантажуй справжній сервіс**. У тестовому
+стенді його заміняють моком (див. [урок про мокінг мережі](/track/t06-playwright-architecture/05-network-mocking/) про мок зовнішніх сервісів).
+
+## Типові помилки
+
+1. **Один користувач на всіх VU.**
+   Чому: бізнес-обмеження (`409`, rate limit, блокування) спотворюють результат. Як правильно: унікальні дані за `__VU`/SharedArray.
+2. **Логін у кожній ітерації там, де міряєш не логін.**
+   Чому: дорогий хеш домінує у вимірах. Як правильно: токен раз на VU, а логін оцінюй окремим scenario.
+3. **Не використовувати `tags.name` для динамічних URL.**
+   Чому: тисячі унікальних метрик, висока пам'ять, нечитабельний звіт. Як правильно: `tags: { name: 'GetEvent' }`.
+4. **Читати великий файл у кожному VU (JSON.parse поза SharedArray).**
+   Чому: пам'ять множиться на кількість VU. Як правильно: `SharedArray`.
+5. **Продовжувати сценарій після невдалого кроку.**
+   Чому: наступні запити з `undefined` в URL генерують зайві помилки. Як правильно: перевіряй і виходь з ітерації (`return`).
+6. **Не прибирати дані після тесту.**
+   Чому: БД розростається, наступні прогони не порівнювані. Як правильно: `teardown`, префікс даних, свіжа БД.
+
+## Документація та ресурси
+
+1. [k6: Data parameterization](https://grafana.com/docs/k6/latest/examples/data-parameterization/) — `SharedArray`, читання файлів, унікальні дані (шукай за назвою, якщо шлях змінився).
+2. [k6/data](https://grafana.com/docs/k6/latest/javascript-api/k6-data/) — довідник `SharedArray`.
+3. [k6/http](https://grafana.com/docs/k6/latest/javascript-api/k6-http/) — `post`, `batch`, параметри `headers`/`tags`, cookie jar.
+4. [k6: Test lifecycle](https://grafana.com/docs/k6/latest/using-k6/test-lifecycle/) — що можна робити в init, setup, VU code, teardown.
+5. [k6: Tags and groups](https://grafana.com/docs/k6/latest/using-k6/tags-and-groups/) — як працюють `tags`, `name`, `group`.
+
+## Практика
+
+### 🟢 Розминка: логін
+
+Зроби скрипт, що логіниться користувачем із `__ENV` та перевіряє наявність токена.
+
+**Критерій готовності:** прогін із правильними змінними дає `checks` 100 %; із неправильним паролем — перевірка
+падає й скрипт не кидає виняток.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що буде, якщо `res.json('accessToken')` не існує?
+2. Як у k6 зробити POST із JSON тілом?
+3. `http.post(url, JSON.stringify({...}), { headers: { 'Content-Type': 'application/json' } })`.
+
+</details>
+
+### 🟡 Основне: повний шлях користувача
+
+Реалізуй сценарій: логін (раз на VU) → список подій → випадкова подія → голос (POST). Теги `name` на кожен крок,
+think time 1–3 с, `check` на кожен крок, пороги на `Login`, `ListEvents`, `CastVote`.
+
+**Критерій готовності:** 10 VU × 1 хв проходять без помилок; у звіті окремі sub-metrics для кожного `name`; немає зростання кількості
+унікальних метрик із кількістю подій.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що вважається успішним голосом: статус, поле в тілі?
+2. Розділ «Tags and groups» у документації.
+3. Якщо крок не вдався, роби `return` із ітерації.
+
+</details>
+
+### 🟡 Унікальні дані
+
+Створи `perf/data/users.json` (генерується скриптом із заглушками, у git — лише генератор) і використай `SharedArray`, щоб
+кожен VU мав свого користувача.
+
+**Критерій готовності:** у логах БД або відповіді API видно різних користувачів; `409`/rate-limit відсутні.
+У репозиторії немає реальних паролів.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому `open()` не можна викликати в default-функції?
+2. Документація `SharedArray`.
+3. `users[(__VU - 1) % users.length]`.
+
+</details>
+
+### 🔴 Виклик: прибирання та повторюваність
+
+Додай `setup`, що створює тестові події з префіксом `perf-`, і `teardown`, що видаляє їх. Доведи, що два прогони поспіль
+дають порівнянні цифри й не залишають сміття.
+
+**Критерій готовності:** `SELECT count(*) FROM events WHERE title LIKE 'perf-%'` до й після прогону дає 0; p95 двох прогонів відрізняється не більше
+ніж на розкид, який ти визначив раніше.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме можна передати з `setup` у `teardown`?
+2. Як у твоєму API видаляється подія і хто це може робити?
+3. Якщо видалення через API складне, прибери дані SQL-скриптом після тесту (але задокументуй це).
+
+</details>
+
+### У портфоліо
+
+- `perf/user-journey.js` — сценарій «логін → список → голос».
+- `perf/data/` (генератор користувачів) і нотатка в `docs/perf-notes.md` про стратегію даних і прибирання.
+
+## Самоперевірка
+
+<details>
+<summary>Чому змінна `token` на рівні модуля окрема для кожного VU?</summary>
+
+Init-код виконується окремо для кожного VU, тож кожен має власну копію.
+
+</details>
+
+<details>
+<summary>Для чого потрібен тег name при запитах до /events/:id?</summary>
+
+Щоб згрупувати динамічні URL в одну метрику й не створювати тисячі унікальних комбінацій.
+
+</details>
+
+<details>
+<summary>Що робить SharedArray і чому це важливо?</summary>
+
+Зберігає дані з файла один раз для всіх VU, економлячи пам'ять.
+
+</details>
+
+<details>
+<summary>Що таке __VU і __ITER?</summary>
+
+Номер поточного VU (з 1) і номер ітерації цього VU (з 0).
+
+</details>
+
+<details>
+<summary>Чому не варто логінитись в кожній ітерації?</summary>
+
+Логін дорогий і «забруднює» вимір; його окремо міряють в окремому scenario.
+
+</details>
+
+<details>
+<summary>Де можна викликати open()?</summary>
+
+Лише в init-стадії (верхній рівень файла).
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як ти відтворюєш авторизацію в k6?** Логін у `setup` або раз на VU, токен у змінній, заголовок `Authorization`; обробка протухання.
+2. **Як передати дані між запитами?** Прочитати з відповіді через `res.json(...)` і підставити в наступний запит.
+3. **Як забезпечити унікальні дані для VU?** `__VU`/`__ITER`, `SharedArray` з даними, підготовка у `setup`.
+4. **Що таке correlation у навантажувальних тестах?** Динамічні значення (id, токени) з відповідей використовуються в наступних запитах.
+5. **Навіщо group і tags?** Щоб розрізняти метрики за кроками й ендпоінтами та ставити пороги.
+6. **Як прибирати дані після тесту?** `teardown`, префікси + SQL, окрема БД.
+7. **Пастка:** «Я тестую логін, тому логінюсь у `setup` і ділюсь токеном.» Це не міряє логін, а лише один раз. Для логіну потрібен окремий scenario.
+8. **Пастка:** «Динамічні URL не проблема.» Без `name`-тегу вибухне кількість метрик.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you handle authentication in k6?** Log in once in `setup` or once per VU, keep the token in a variable, send it in `Authorization`, and handle expiry.
+2. **How do you pass data between requests?** Extract it from a response (`res.json(...)`) and use it in the next request.
+3. **How do you give each VU unique data?** `__VU` and `__ITER`, a `SharedArray`, or provisioning in `setup`.
+4. **What is correlation in load testing?** Reusing dynamic values (ids, tokens) from earlier responses in later requests.
+5. **Why use groups and tags?** To separate metrics per step and endpoint, and to set thresholds on them.
+6. **How do you clean up test data?** `teardown`, a data prefix plus SQL, or a fresh database per run.
+7. **Trap: "I log in during `setup` and share the token, so I am testing login."** That measures login once. Testing login needs its own scenario.
+8. **Trap: "Dynamic URLs are no problem."** Without a `name` tag the number of metric series explodes.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| POST JSON | `http.post` + заголовок | `http.post(u, JSON.stringify(o), { headers })` |
+| Bearer | заголовок | `headers: { Authorization: 'Bearer ' + token }` |
+| Поле з JSON | `res.json(path)` | `res.json('accessToken')` |
+| Токен раз на VU | змінна модуля | `let token;` |
+| Унікальні дані | `__VU`, `__ITER` | `perf-user-${__VU}` |
+| Дані з файла | `SharedArray` | `new SharedArray('u', fn)` |
+| Згрупувати URL | `tags.name` | `tags: { name: 'GetEvent' }` |
+| Паралельно | `http.batch` | `http.batch([[...], [...]])` |
+| Прибирання | `teardown` | `export function teardown(data)` |
+
+Золоті правила:
+
+1. Сценарій має відтворювати шлях користувача й мати унікальні дані там, де цього вимагає бізнес-логіка.
+2. Динамічні URL завжди ховай під `tags.name`.
+3. Тест залишає сліди; сплануй прибирання до першого прогону.
+
+<LessonProgress module="t10-performance-k6" lesson="05-api-flows-data" />

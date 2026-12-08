@@ -1,0 +1,388 @@
+---
+title: "Змінні оточення й конфіги: .env, node --env-file, валідація"
+description: "Ти читаєш конфіг із змінних оточення, завантажуєш .env без сторонніх пакетів і валідуєш усе при старті через zod."
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [npm: package.json, scripts, workspaces](/track/t02-nodejs/03-npm-scripts/) · [Валідація на межі системи: zod](/track/t01-typescript/11-runtime-validation/) · [Обробка помилок](/track/t01-typescript/09-errors/)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+**Тест б'є не туди.** Ти запустив e2e-тести «на stage», але забув змінити `BASE_URL` — і тести пройшли по
+локальному середовищу, або, ще гірше, по production. Явний, перевірений конфіг із чіткою помилкою при старті
+рятує від цього.
+
+**Тихий `undefined`.** `process.env.API_TIMEOUT` не заданий; код робить `Number(undefined)` → `NaN`, і таймаут
+«не працює» без жодної помилки. Валідація при старті перетворює «дивну поведінку через годину» на зрозумілу
+помилку за секунду.
+
+**Секрети.** Токен тестового користувача не можна комітити. Знання, як подати його через env (локально з
+`.env`, у CI — із secrets), — частина базової гігієни.
+
+## Концепція
+
+### Змінні оточення: що це
+
+**Змінні оточення** (environment variables, env) — пари «ім'я=значення», які ОС передає процесу при запуску.
+Це стандартний спосіб налаштувати програму без зміни коду: URL, ключі, режими.
+
+```ts
+console.log(process.env.HOME);          // string | undefined
+console.log(process.env.BASE_URL);      // undefined, якщо не задана
+```
+
+Ключове: **значення завжди рядки або `undefined`.** Число, булеве чи список — це рядки, які ти маєш
+сам перетворити й перевірити.
+
+### Як задати змінну
+
+| Спосіб | macOS / Linux | Windows PowerShell |
+|---|---|---|
+| лише для однієї команди | `BASE_URL=http://x npm test` | `$env:BASE_URL="http://x"; npm test` |
+| для сесії | `export BASE_URL=http://x` | `$env:BASE_URL="http://x"` |
+| у CI | секція `env:` / secrets | те саме |
+
+Через різницю в синтаксисі кросплатформно зручніше за допомогою `.env`-файлу.
+
+### `.env` і `node --env-file`
+
+`.env` — текстовий файл із конфігом для локальної роботи:
+
+```ini
+# .env (НЕ комітимо)
+BASE_URL=http://localhost:3000
+API_TIMEOUT_MS=5000
+LOG_LEVEL=debug
+API_TOKEN=local-dev-token
+```
+
+Раніше для цього ставили пакет `dotenv`. У сучасному Node він не обов'язковий:
+
+```sh
+node --env-file=.env src/index.ts
+node --env-file=.env --env-file=.env.local src/index.ts   # кілька файлів, пізніший перекриває
+```
+
+Також є програмний виклик:
+
+```ts
+process.loadEnvFile('.env');            // завантажити в process.env (Node 20.12+/21.7+)
+```
+
+Перевір доступність у своїй версії Node у [документації](https://nodejs.org/docs/latest/api/cli.html).
+Тест-раннери (Playwright, Vitest) мають і власні механізми завантаження env — подивись їх у відповідних модулях.
+
+<Aside type="caution" title="Пріоритет">
+Змінні, **вже задані в середовищі**, зазвичай мають пріоритет над значеннями з `.env`-файлу, який
+завантажує `--env-file`. Перевір на практиці у своїй версії Node (практика нижче). Це важливо для CI:
+секрет із середовища має перемагати локальний файл.
+</Aside>
+
+### `.env` і git
+
+```gitignore
+.env
+.env.local
+.env.*.local
+```
+
+Комітимо **`.env.example`** — шаблон без секретів з усіма ключами й безпечними прикладами:
+
+```ini
+# .env.example
+BASE_URL=http://localhost:3000
+API_TIMEOUT_MS=5000
+LOG_LEVEL=info
+API_TOKEN=replace-me
+```
+
+Новачок копіює `cp .env.example .env` і знає, які змінні потрібні.
+
+### Чому не читати `process.env` усюди
+
+Погано: розкидані `process.env.X` по коду. Кожне місце окремо вирішує, що робити з `undefined`.
+
+```ts
+// було: кожен модуль сам перетворює
+const timeout = Number(process.env.API_TIMEOUT_MS ?? 5000);
+```
+
+Добре: **один модуль `config`**, який читає env **один раз при старті**, перевіряє, перетворює типи й
+експортує типізований об'єкт. Решта коду імпортує `config`, а не `process.env`.
+
+### Валідація конфіга через zod
+
+Ти вже знаєш zod із модуля TypeScript. Конфіг — ідеальне «місце на межі системи»:
+
+```ts
+import { z } from 'zod';
+
+const EnvSchema = z.object({
+  BASE_URL: z.string().url(),
+  API_TOKEN: z.string().min(1),
+  API_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  HEADLESS: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
+});
+
+export type Config = z.infer<typeof EnvSchema>;
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const result = EnvSchema.safeParse(env);
+  if (!result.success) {
+    const problems = result.error.issues
+      .map((i) => `  - ${i.path.join('.')}: ${i.message}`)
+      .join('\n');
+    throw new Error(`Невалідний конфіг:\n${problems}`);
+  }
+  return result.data;
+}
+
+export const config = loadConfig();
+```
+
+Що тут важливо:
+
+- **`z.coerce.number()`** перетворює рядок `'5000'` у число.
+- **`default(...)`** підставляє значення, якщо змінної немає.
+- **Булеві через `enum` + `transform`**: `z.coerce.boolean()` вважає **будь-який непорожній рядок**, включно з
+  `'false'`, істиною. Це відома пастка.
+- **`safeParse`** не кидає виняток, а повертає результат, тож ми збираємо **усі** проблеми й показуємо разом.
+- **Приймаємо `env` параметром** (за замовчуванням `process.env`): так функцію легко тестувати, не чіпаючи
+  глобальний стан.
+- Назви методів (`z.string().url()`, `error.issues`) перевір у документації zod для встановленої
+  версії: API між мажорними версіями трохи змінювалось.
+
+Тепер у решті коду:
+
+```ts
+import { config } from './config.ts';
+await fetch(`${config.BASE_URL}/events`, { signal: AbortSignal.timeout(config.API_TIMEOUT_MS) });
+```
+
+Тип `config.API_TIMEOUT_MS` — це `number`, і ніколи не `NaN` чи `undefined`.
+
+### Fail fast: падай на старті
+
+Якщо конфіг невалідний, програма має **негайно** завершитись із зрозумілим повідомленням і ненульовим кодом,
+а не працювати наполовину. Поведінка «при імпорті `config` кидає помилку» цього й досягає.
+
+### Конфіги під середовища
+
+Часто потрібні різні значення для `local`, `staging`, `ci`. Підходи:
+
+| Підхід | Коли |
+|---|---|
+| різні `.env.*` файли + `--env-file` | локальна розробка |
+| змінна `TARGET_ENV` + таблиця профілів у коді | відомий набір середовищ |
+| секрети — лише з env/CI secrets | завжди |
+
+```ts
+const profiles = {
+  local: { baseUrl: 'http://localhost:3000' },
+  staging: { baseUrl: 'https://staging.example.test' },
+} as const;
+
+const target = (process.env.TARGET_ENV ?? 'local') as keyof typeof profiles;
+```
+
+Тут `as` — наближення: після валідації `TARGET_ENV` через `z.enum` приведення стає зайвим. Краще
+парсити назву середовища тією ж схемою.
+
+### Не логуй секрети
+
+При виводі конфіга для діагностики маскуй чутливі поля:
+
+```ts
+export function safeConfig(c: Config): Record<string, unknown> {
+  return { ...c, API_TOKEN: '***' };
+}
+```
+
+## Типові помилки
+
+1. **`Number(process.env.X)` без перевірки.** `undefined` → `NaN`. Лікування: схема валідації з `coerce` і `default`.
+2. **`z.coerce.boolean()` для `'false'`.** Повертає `true`. Використай `enum(['true','false'])` + `transform`.
+3. **Закомічений `.env` із токеном.** Додай у `.gitignore` до першого коміту; якщо вже потрапив — токен
+   треба вважати скомпрометованим і замінити (видалення з історії недостатньо).
+4. **`process.env` розкидано по коду.** Складно знайти, які змінні потрібні. Один модуль `config`.
+5. **Конфіг читається й перевіряється пізніше за перший запит.** Падіння посеред прогону. Валідуй на старті.
+6. **Логування всього `process.env` або конфіга з токеном.** Секрети потрапляють у CI-логи. Маскуй.
+
+## Документація та ресурси
+
+1. [Node.js CLI: `--env-file`](https://nodejs.org/docs/latest/api/cli.html) — опис прапорця, формат файлу, поведінка.
+2. [Node.js API: process.env](https://nodejs.org/docs/latest/api/process.html) — `process.env`, `loadEnvFile`.
+3. [zod.dev](https://zod.dev/) — `object`, `coerce`, `default`, `enum`, `safeParse`.
+4. [The Twelve-Factor App: Config](https://12factor.net/config) — чому конфіг живе в оточенні, а не в коді.
+5. [GitHub Docs: Using secrets in GitHub Actions](https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions) —
+   як передавати секрети в CI.
+
+## Практика
+
+Це безпосередньо готує портфоліо-артефакт `src/config`.
+
+### 🟢 Розминка: пріоритет
+
+Створи `.env` з `X=from-file`. Запусти `node --env-file=.env -e "console.log(process.env.X)"`, потім — із
+`X=from-shell` перед командою (на Windows — через `$env:X`).
+**Критерій:** у `NOTES.md` записано, яке значення перемогло і що це означає для CI.
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки ще процес може отримати змінну, крім файлу?
+2. Опис `--env-file` у документації CLI.
+3. Порівняй виводи двох запусків.
+
+</details>
+
+### 🟡 Основне: типізований конфіг
+
+Створи `src/config/index.ts` (схема zod + `loadConfig(env)` + експорт `config`) і `.env.example`. Змінні:
+`BASE_URL`, `API_TOKEN`, `API_TIMEOUT_MS`, `LOG_LEVEL`, `HEADLESS`.
+**Критерій:** з правильним `.env` `config` має типи `string/number/boolean`; без `BASE_URL` або з
+`API_TIMEOUT_MS=abc` програма падає на старті з повідомленням, що перелічує **всі** проблеми.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме поверне `Number('abc')` і чому це не помилка?
+2. `safeParse` і `error.issues` у документації zod.
+3. Каркас: `const result = Schema.safeParse(env); if (!result.success) { ... }`
+
+</details>
+
+### 🟡 Основне: тест конфіга
+
+Напиши тест (поки що можна просто скриптом із `assert` з `node:assert/strict`) для `loadConfig`: валідний
+об'єкт, відсутній `BASE_URL`, поганий `API_TIMEOUT_MS`, `HEADLESS='false'` → `false`.
+**Критерій:** скрипт завершується з кодом 0 для валідних випадків і підтверджує очікувані помилки для
+невалідних (`echo $?` / `$LASTEXITCODE`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому зручно, що `loadConfig` приймає `env` аргументом?
+2. `assert.throws` у документації `node:assert`.
+3. `assert.throws(() => loadConfig({}), /BASE_URL/);`
+
+</details>
+
+### 🔴 Виклик: профілі середовищ
+
+Додай `TARGET_ENV` (`local | staging`) і набір значень за замовчуванням для кожного профілю (наприклад, інший
+`BASE_URL`). Явно задані змінні перекривають профіль. Додай `safeConfig` для логування.
+**Критерій:** `TARGET_ENV=staging` змінює `BASE_URL`, але явний `BASE_URL=...` перемагає; у виводі
+`safeConfig` токен замаскований.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який порядок злиття: профіль → env чи env → профіль?
+2. `z.preprocess` або зливання об'єктів перед `parse`.
+3. `EnvSchema.parse({ ...profile, ...env })`, де профіль обирається за `TARGET_ENV`.
+
+</details>
+
+### У портфоліо
+
+- `src/config/index.ts` (+ тест) і `.env.example`, `.env` у `.gitignore`.
+- У `README.md` розділ «Конфігурація»: таблиця змінних, типи, значення за замовчуванням.
+
+## Самоперевірка
+
+<details>
+<summary>Якого типу значення в `process.env`?</summary>
+
+`string | undefined`. Інші типи треба явно парсити й перевіряти.
+
+</details>
+
+<details>
+<summary>Навіщо `.env.example`, якщо є `.env`?</summary>
+
+`.env` не комітиться (секрети); `.env.example` документує, які змінні потрібні, без значень-секретів.
+
+</details>
+
+<details>
+<summary>Чому `z.coerce.boolean()` небезпечний для env?</summary>
+
+Будь-який непорожній рядок (навіть `'false'`) стає `true`. Використовуй `enum` + `transform`.
+
+</details>
+
+<details>
+<summary>Що таке fail fast для конфіга?</summary>
+
+Перевірити конфіг при старті й негайно завершитись із читабельною помилкою, а не падати посеред роботи.
+
+</details>
+
+<details>
+<summary>Чому `loadConfig` приймає `env` як параметр?</summary>
+
+Для тестованості: можна передати довільний об'єкт, не змінюючи глобальний `process.env`.
+
+</details>
+
+<details>
+<summary>Що робити, якщо секрет випадково закомітили?</summary>
+
+Вважати його скомпрометованим: відкликати/замінити, а лише потім чистити історію.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як ти передаєш конфіг у тестовий фреймворк?** Env-змінні + типізований модуль config із валідацією на старті.
+2. **Як завантажити `.env` у Node без пакетів?** `node --env-file=.env` або `process.loadEnvFile()`.
+3. **Чому не слід комітити `.env`?** Секрети та локальні налаштування; комітимо `.env.example`.
+4. **Як зробити так, щоб різні середовища (local/staging/CI) використовували різні значення?** Профілі, різні env-файли, змінні в CI.
+5. **Що таке fail fast?** Падіння на старті з чіткою помилкою.
+6. **Як безпечно працювати з токенами в CI?** Secrets сховища CI, передача через env, маскування в логах.
+7. **Пастка:** «`process.env.PORT` — число». Ні, це рядок або `undefined`; `'3000' === 3000` — `false`.
+8. **Пастка:** «`Boolean(process.env.HEADLESS)` для `'false'`». Дасть `true`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you pass configuration into a test framework?** Env vars plus a typed config module validated at startup.
+2. **How do you load a `.env` file without extra packages?** `node --env-file=.env` or `process.loadEnvFile()`.
+3. **Why not commit `.env`?** It holds secrets and local settings; commit `.env.example` instead.
+4. **How do you handle different environments?** Profiles, separate env files, and CI-provided variables.
+5. **What does "fail fast" mean for config?** Validate on startup and exit immediately with a clear message.
+6. **How do you handle tokens safely in CI?** CI secrets passed as env vars, masked in logs, never in code.
+7. **Trap: "`process.env.PORT` is a number."** It is a string or `undefined`; `'3000' === 3000` is false.
+8. **Trap: "`Boolean('false')` gives false."** It gives `true`: any non-empty string is truthy.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Прочитати змінну | `process.env` | `process.env.BASE_URL` (тип `string \| undefined`) |
+| Завантажити `.env` | прапорець | `node --env-file=.env src/index.ts` |
+| Число з env | `z.coerce.number()` | `API_TIMEOUT_MS: z.coerce.number().int().positive()` |
+| Булеве з env | `enum` + `transform` | `z.enum(['true','false']).transform(v => v === 'true')` |
+| Значення за замовчуванням | `.default()` | `.default('info')` |
+| Збір усіх помилок | `safeParse` | `result.error.issues` |
+
+**Золоті правила:**
+
+1. `process.env` читаємо в одному місці й валідуємо при старті.
+2. Секрети не в git: `.env` ігнорується, `.env.example` комітиться.
+3. Env — завжди рядки; тип ти надаєш сам.
+
+<LessonProgress module="t02-nodejs" lesson="04-env-config" />

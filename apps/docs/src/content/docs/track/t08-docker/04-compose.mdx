@@ -1,0 +1,433 @@
+---
+title: "docker-compose: сервіси, залежності, env"
+description: "Ти описуєш багатоконтейнерний стенд одним docker-compose.yml і керуєш ним командами docker compose."
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Volumes і мережі: дані, порти, DNS між контейнерами](/track/t08-docker/03-volumes-networks/) · [Конфіги під середовища](/track/t07-own-framework/02-config-environments/).
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Минулого уроку, щоб підняти API з БД, треба було виконати: створити мережу, створити volume, запустити БД з
+п'ятьма прапорцями, запустити API ще з п'ятьма. Це 20 рядків у README, які хтось неодмінно виконає не в тому
+порядку.
+
+Compose перетворює це на **один файл** і **одну команду**. Для SDET це означає:
+
+- новий колега чи CI піднімає стенд командою `docker compose up` без усної передачі знань;
+- стенд описаний кодом, лежить у git, ревʼюється, версіонується;
+- тестове середовище «вмирає» й створюється з нуля за секунди (`down` → `up`), що перемагає флейки від «забрудненого» стану.
+
+## Концепція
+
+### Що таке Compose
+
+**Docker Compose** — інструмент, який за YAML-файлом створює й запускає **кілька контейнерів як один
+проєкт**: мережі, volumes, сервіси. Файл за замовчуванням називається `docker-compose.yml` (також підтримуються
+`compose.yaml`). Керування — підкомандами `docker compose ...` (через пробіл; стара утиліта `docker-compose` з
+дефісом — застаріла).
+
+<Aside type="note">
+Верхнього рядка `version: "3.8"` у сучасних файлах **не пишуть**: поле застаріле й ігнорується. Якщо
+побачиш його в старих туторіалах — просто пропускай.
+</Aside>
+
+### Мінімальний приклад: БД
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: club
+      POSTGRES_PASSWORD: club_dev_password
+      POSTGRES_DB: club
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
+```
+
+Читається так:
+
+- `services:` — перелік сервісів (кожен стане контейнером). Ім'я `db` — це і ключ у файлі, і **DNS-ім'я** в мережі.
+- `image` — який образ запустити (аналог аргументу `docker run`).
+- `environment` — змінні середовища (аналог `-e`).
+- `ports` — публікація (аналог `-p`). Значення бери в лапки, щоб YAML не сприйняв `5433:5432` як число в 60-ковій системі.
+- `volumes` усередині сервісу — підключення; блок `volumes:` на верхньому рівні — **оголошення** named volume.
+
+Запуск:
+
+```sh
+docker compose up -d       # створити й запустити у фоні
+docker compose ps          # статус
+docker compose logs -f db  # логи сервісу
+docker compose down        # зупинити й видалити контейнери та мережу (volume лишається)
+docker compose down -v     # ...і видалити volumes (дані зникнуть)
+```
+
+Compose сам створює **мережу проєкту** й підключає до неї всі сервіси: ім'я сервісу резолвиться як хост.
+Тобі більше не треба `docker network create`.
+
+### Сервіс із Dockerfile: `build`
+
+Замість готового образу сервіс можна збирати з Dockerfile:
+
+```yaml
+services:
+  api:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://club:club_dev_password@db:5432/club
+      PORT: "3000"
+```
+
+`context` і `dockerfile` — ті самі поняття, що в `docker build`. Збірка запускається при `up --build` або
+`docker compose build`. Якщо вказати і `build`, і `image`, Compose дасть зібраному образу ім'я з `image`.
+
+Зверни увагу на `DATABASE_URL`: хост — **`db`** (ім'я сервісу), порт — **внутрішній 5432**, а не 5433.
+
+### Змінні середовища: три способи
+
+| Спосіб | Приклад | Коли |
+|---|---|---|
+| `environment` у файлі | `NODE_ENV: test` | Нетаємні значення, специфічні для стенду |
+| `env_file` | `env_file: [.env]` | Багато змінних, що лежать у окремому файлі |
+| Підстановка `${VAR}` з оточення або `.env` | `POSTGRES_PASSWORD: ${DB_PASSWORD}` | Значення, що різняться між машинами/CI |
+
+Підстановка (interpolation) — функція самого Compose: він читає файл `.env` **поруч з compose-файлом** (і змінні
+вашого shell) і підставляє значення в YAML до запуску.
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${DB_USER:-club}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      POSTGRES_DB: ${DB_NAME:-club}
+```
+
+- `${VAR:-default}` — значення за замовчуванням, якщо змінна порожня чи не задана.
+- `${VAR:?повідомлення}` — зупинитися з помилкою, якщо змінної немає (обов'язкове значення).
+
+Файл `.env.example` (у git) показує, які змінні потрібні; справжній `.env` — у `.gitignore`:
+
+```text
+# .env.example
+DB_USER=club
+DB_PASSWORD=change_me_locally
+DB_NAME=club
+```
+
+Не плутай: **`.env` для підстановки** (читає Compose) і **`env_file:`** (передає змінні всередину контейнера)
+— різні механізми.
+
+Подивитися, який вигляд має файл після підстановки:
+
+```sh
+docker compose config
+```
+
+Це найкращий спосіб відлагодити змінні й помилки в YAML.
+
+### Мапа «docker run → compose»
+
+| `docker run` | Compose |
+|---|---|
+| `--name x` | ключ сервісу (`x:`) або `container_name` (зазвичай не потрібно) |
+| `-p 3000:3000` | `ports: ["3000:3000"]` |
+| `-e A=b` | `environment: { A: b }` |
+| `-v pgdata:/path` | `volumes: ["pgdata:/path"]` |
+| `--network n` | не потрібно: є мережа проєкту (або `networks:`) |
+| `--restart` | `restart: unless-stopped` |
+| команда після образу | `command: ["node", "dist/main.js"]` |
+
+### Залежності: `depends_on`
+
+Сервіс `api` без БД марний. `depends_on` задає **порядок запуску**:
+
+```yaml
+services:
+  api:
+    build: ./apps/api
+    depends_on:
+      - db
+  db:
+    image: postgres:17
+```
+
+Compose спершу створить і стартує `db`, потім `api`. Але є важлива пастка: за замовчуванням Compose чекає лише
+доки контейнер **запуститься**, а не доки БД **буде готова** приймати з'єднання. Контейнер PostgreSQL стартує за
+долю секунди, а ініціалізується ще кілька секунд — `api` може впасти з `ECONNREFUSED`. Розв'язання — healthcheck і
+`condition: service_healthy` (урок 06). Поки що пам'ятай: `depends_on` ≠ «готовий».
+
+### Перезапуск і життєвий цикл
+
+```yaml
+services:
+  api:
+    restart: unless-stopped
+```
+
+| Значення | Поведінка |
+|---|---|
+| `no` (за замовчуванням) | Не перезапускати |
+| `on-failure` | Перезапускати при помилці |
+| `unless-stopped` | Завжди, крім ручної зупинки |
+| `always` | Завжди |
+
+Для тестового стенду зазвичай не потрібно: якщо контейнер впав, ти хочеш це **побачити**, а не щоб він непомітно
+перезапускався.
+
+### Основні команди
+
+| Команда | Що робить |
+|---|---|
+| `docker compose up` | Створити й запустити (у передньому плані, логи в терміналі) |
+| `docker compose up -d` | У фоні |
+| `docker compose up --build` | Спершу перезібрати образи |
+| `docker compose ps` | Статус сервісів |
+| `docker compose logs -f api` | Логи сервісу |
+| `docker compose exec db psql -U club` | Команда в **уже запущеному** сервісі |
+| `docker compose run --rm api sh` | Новий **одноразовий** контейнер сервісу |
+| `docker compose stop` / `start` | Зупинити/запустити без видалення |
+| `docker compose down` | Зупинити й видалити контейнери та мережу |
+| `docker compose down -v` | ...і volumes |
+| `docker compose build` | Лише зібрати образи |
+| `docker compose config` | Показати результат підстановок |
+
+`exec` проти `run`: `exec` потрапляє в існуючий контейнер, `run` створює новий (із залежностями) — зручно для
+разових команд типу міграцій чи тестів.
+
+### Ім'я проєкту
+
+Compose префіксує ресурси іменем проєкту (за замовчуванням — назва каталогу): контейнери, мережу, volumes.
+Тому `pgdata` насправді називатиметься на кшталт `проєкт_pgdata`. Ім'я можна задати прапорцем `-p`
+(`docker compose -p club-test up`) або змінною `COMPOSE_PROJECT_NAME`. Це дає змогу тримати кілька ізольованих копій стенду.
+
+### Збірка образу і код у dev
+
+Для розробки зручно монтувати код, щоб бачити зміни без перезбирання. Для **тестового** стенду, навпаки,
+краще працювати з тим самим образом, що йде в CI/prod: тоді ти тестуєш те, що реально поїде. Тримай цю різницю в голові: у
+уроці 06 розділимо їх через override-файл.
+
+## Типові помилки
+
+1. **`localhost` у `DATABASE_URL` сервісу.** Тут теж `localhost` — сам контейнер. Використовуй ім'я сервісу: `@db:5432`.
+2. **Внутрішній і зовнішній порти.** З хоста — `localhost:5433`, між сервісами — `db:5432`. Ліва частина `ports`
+   потрібна лише для хоста.
+3. **Вважати, що `depends_on` чекає готовності БД.** Він чекає лише старту контейнера. Потрібен healthcheck.
+4. **Закомітити `.env` з паролями.** Комітимо `.env.example`, а `.env` — у `.gitignore`.
+5. **`down` не видаляє volume й «чудом» лишається старий стан.** Для чистого старту — `docker compose down -v`.
+6. **Змінив Dockerfile, а `up` не перезібрав.** Compose використовує вже зібраний образ; додай `--build` або `docker compose build`.
+7. **Відступи в YAML.** Лише пробіли, жодних табуляцій; `docker compose config` покаже помилку, а не «мовчки не працює».
+8. **Порт хоста зайнятий.** `bind: address already in use` — змінюй ліву частину `ports` або зупини локальний PostgreSQL.
+
+## Документація та ресурси
+
+1. [Docker Compose: огляд](https://docs.docker.com/compose/) — що це і як почати (Get started з Compose).
+2. [Compose file reference](https://docs.docker.com/reference/compose-file/) — довідник усіх ключів; шукай `services`, `build`, `environment`, `depends_on`, `volumes`.
+3. [Interpolation у Compose](https://docs.docker.com/reference/compose-file/interpolation/) — синтаксис `${VAR:-default}` та `${VAR:?err}`.
+4. [Docker Compose CLI](https://docs.docker.com/reference/cli/docker/compose/) — довідник підкоманд.
+5. [Full Stack Open, частина 12](https://fullstackopen.com/en/part12) — Compose на прикладі веб-застосунку з БД.
+
+## Практика
+
+🟢 **Розминка: БД одним файлом.**
+Створи в корені портфоліо `docker-compose.yml` із сервісом `db` (PostgreSQL 17, volume, порт 5433, змінні через
+`${...}` з `.env`). Створи `.env.example` і локальний `.env`.
+*Критерій готовності:* `docker compose up -d` піднімає БД; `docker compose exec db psql -U club -d club -c "select 1"`
+друкує `1`; `.env` у `.gitignore` (`git status` його не показує).
+
+<details>
+<summary>Підказки</summary>
+
+1. Який механізм підставляє значення з `.env` у compose-файл?
+2. Compose file reference: `services`, `environment`; Interpolation.
+3. Фрагмент: `POSTGRES_PASSWORD: ${DB_PASSWORD:?потрібен пароль}`.
+
+</details>
+
+🟡 **Основне: додай API.**
+Додай сервіс `api` з `build` із `apps/api`, `DATABASE_URL` на `db`, публікацією `3000`.
+*Критерій готовності:* `docker compose up -d --build` піднімає обидва сервіси; `curl -i http://localhost:3000/health`
+дає 200 (або Swagger відкривається). Якщо API падає при першому старті, ти бачиш причину в `docker compose logs api` — запиши її.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що замінює `docker network create` у Compose?
+2. Compose file reference: `build.context`.
+3. Фрагмент: `depends_on: [db]` — але чи гарантує він готовність?
+
+</details>
+
+🟡 **Основне: чистий старт.**
+Виконай послідовність: `up -d` → створи рядок у БД → `down` → `up -d` (рядок є?) → `down -v` → `up -d` (рядок є?).
+*Критерій готовності:* у нотатках — таблиця «команда → чи збереглися дані → чому».
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме видаляє `down` без `-v`?
+2. CLI reference `docker compose down`.
+3. Фрагмент: `docker compose down -v`.
+
+</details>
+
+🟡 **Основне: `docker compose config` і змінні.**
+Навмисно прибери `DB_PASSWORD` з `.env` і запусти `docker compose config`. Потім переведи `NODE_ENV` у
+`environment` сервісу `api` зі значенням за замовчуванням `${NODE_ENV:-test}`.
+*Критерій готовності:* ти бачиш осмислену помилку про відсутній пароль; після виправлення `config` показує підставлені значення.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який варіант підстановки зупиняє команду, якщо значення немає?
+2. Interpolation у Compose file reference.
+3. Фрагмент: `${VAR:?повідомлення}`.
+
+</details>
+
+🔴 **Виклик: два ізольовані стенди.**
+Підніми два екземпляри стенду паралельно під різними іменами проєкту, без конфліктів портів (порти — через змінні в `.env`
+або `ports` без фіксованого значення хоста). Покажи, що вони мають окремі БД.
+*Критерій готовності:* `docker compose ls` показує два проєкти; зміна даних в одному не видна в другому.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме Compose префіксує іменем проєкту?
+2. Прапорець `-p` у CLI reference.
+3. Фрагмент: `docker compose -p club-a up -d`, змінна для порту: `"${API_PORT:-3000}:3000"`.
+
+</details>
+
+### У портфоліо
+
+- `docker-compose.yml` із сервісами `db` і `api` (тести додамо в наступному уроці), `.env.example` і запис `.env` у `.gitignore`.
+- У `docs/docker-notes.md` розділ «Compose: команди»: твоя таблиця `up`/`down`/`exec`/`run`/`config` з прикладами.
+
+## Самоперевірка
+
+<details>
+<summary>Навіщо Compose, якщо є `docker run`?</summary>
+
+Опис стенду з кількох контейнерів, мереж і volumes зберігається як код в одному файлі й піднімається однією командою
+— відтворювано, ревʼюється, версіонується.
+
+</details>
+
+<details>
+<summary>Як сервіс `api` звертається до сервісу `db`?</summary>
+
+За ім'ям сервісу як за хостом у мережі проєкту й за внутрішнім портом: `db:5432`.
+
+</details>
+
+<details>
+<summary>Чим `docker compose down` відрізняється від `down -v`?</summary>
+
+Без `-v` видаляються контейнери й мережа, а named volumes (дані) лишаються. З `-v` volumes видаляються теж.
+
+</details>
+
+<details>
+<summary>Що гарантує `depends_on` за замовчуванням, а що ні?</summary>
+
+Порядок створення/запуску контейнерів гарантує; готовність сервісу приймати запити — ні.
+
+</details>
+
+<details>
+<summary>Чим `exec` відрізняється від `run`?</summary>
+
+`exec` виконує команду в уже запущеному контейнері сервісу; `run` створює новий одноразовий контейнер із конфігурацією сервісу.
+
+</details>
+
+<details>
+<summary>Для чого `docker compose config`?</summary>
+
+Показує фінальний файл після підстановки змінних і перевіряє синтаксис — зручно для діагностики.
+
+</details>
+
+<details>
+<summary>Чим `.env` відрізняється від `env_file:`?</summary>
+
+`.env` поруч з compose-файлом використовується для підстановки `${...}` у самому YAML. `env_file:` передає змінні в оточення
+контейнера.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке Docker Compose і яку проблему розв'язує?** Декларативний опис багатоконтейнерного стенду.
+2. **Як сервіси знаходять один одного?** Мережа проєкту й DNS за іменем сервісу.
+3. **Як керувати конфігурацією для різних середовищ?** Змінні середовища, `.env`, підстановка, `env_file`, override-файли.
+4. **`up`, `down`, `stop`, `start` — різниця?** `up` створює+запускає, `down` видаляє контейнери та мережу, `stop`/`start` лише керують наявними.
+5. **Як гарантувати чистий стан БД у кожному прогоні?** `down -v` перед `up`, окремий проєкт на прогін, або БД без volume.
+6. **Питання з пасткою:** «`depends_on: [db]` — тож API стартує вже після готової БД, правда?» Ні: лише після
+   запуску контейнера; для готовності потрібні healthcheck і `condition: service_healthy`.
+7. **Питання з пасткою:** «Чому `docker compose up` не підхопив зміни коду?» Образ уже зібраний; потрібен `--build`
+   (або bind mount у dev-режимі).
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is Docker Compose and what problem does it solve?** A declarative way to define and run a multi-container
+   environment (services, networks, volumes) from one file.
+2. **How do services reach each other?** Compose creates a project network; the service name resolves via DNS.
+3. **How do you configure different environments?** Environment variables, `.env` interpolation, `env_file`, and
+   override files.
+4. **`up` vs `down` vs `stop` vs `start`?** `up` creates and starts; `down` removes containers and the network (and
+   volumes with `-v`); `stop` and `start` act on existing containers.
+5. **How do you get a clean database for every test run?** `docker compose down -v` before `up`, a unique project
+   name per run, or a database without a persistent volume.
+6. **Trap: "`depends_on` makes the API wait until Postgres is ready."** It only waits for the container to start
+   unless you use a healthcheck with `condition: service_healthy`.
+7. **Trap: "I changed the source but `docker compose up` runs the old code."** The image was not rebuilt; use
+   `up --build` or `docker compose build`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Команда / ключ | Приклад |
+|---|---|---|
+| Підняти у фоні | `up -d` | `docker compose up -d` |
+| З перезбіркою | `up --build` | `docker compose up -d --build` |
+| Статус / логи | `ps` · `logs -f` | `docker compose logs -f api` |
+| Команда в запущеному | `exec` | `docker compose exec db psql -U club` |
+| Одноразовий контейнер | `run --rm` | `docker compose run --rm api sh` |
+| Зупинити й прибрати | `down` / `down -v` | `docker compose down -v` |
+| Перевірити файл | `config` | `docker compose config` |
+| Значення за замовчуванням | `${V:-x}` | `${DB_NAME:-club}` |
+| Обов'язкова змінна | `${V:?msg}` | `${DB_PASSWORD:?required}` |
+| Окремий проєкт | `-p` | `docker compose -p club-a up -d` |
+| Хост БД з API | ім'я сервісу | `postgresql://club:...@db:5432/club` |
+
+**Золоті правила:**
+1. Між сервісами — ім'я сервісу й внутрішній порт; `ports` — лише для доступу з хоста.
+2. `depends_on` задає порядок, а не готовність.
+3. Секрети — в `.env` (не в git); у git лише `.env.example`.
+
+<LessonProgress module="t08-docker" lesson="04-compose" />

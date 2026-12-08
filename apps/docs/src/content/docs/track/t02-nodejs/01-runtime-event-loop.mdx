@@ -1,0 +1,437 @@
+---
+title: "Runtime і event loop: що робить Node під капотом"
+description: "Ти поясниш, як Node виконує код, чому блокуючий код «вішає» сервер і в якому порядку спрацьовують колбеки, мікротаски й таймери."
+sidebar:
+  order: 1
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Обробка помилок і async у TS](/track/t01-typescript/08-async-ts/) · [Event loop у курсі](/modules/02-async/) · [Node.js і npm](/modules/00-environment/02-node-npm/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+**Флейк у CI.** Тест «чекає 100 мс і перевіряє результат». Локально проходить, у CI на перевантаженій машині
+падає раз на десять запусків. Причина — таймер ставить колбек у чергу, але він спрацює лише тоді, коли
+головний потік вільний. Не розуміючи event loop, ти будеш збільшувати `sleep` замість того, щоб чекати на подію.
+
+**«Завис» мок-сервер.** Ти пишеш невеличкий мок на Node, а один запит робить синхронне важке обчислення
+(наприклад, `JSON.parse` величезного файлу). Поки воно працює, **жоден** інший запит не отримує відповіді, і
+решта тестів падає за таймаутом. Це не баг тестів — це блокування event loop.
+
+**Порядок логів.** У тестовому фреймворку `console.log` з `setTimeout`, `Promise.then` і `process.nextTick`
+з'являються «не в тому порядку». Знання черг перетворює це з магії на передбачуваність.
+
+## Концепція
+
+### Що таке Node.js і runtime
+
+**Runtime** (середовище виконання) — це все, що потрібно, щоб JS-код запустився й міг працювати зі світом:
+рушій, який виконує JS, плюс API для файлів, мережі, процесів.
+
+| Шар | Що це | Для чого |
+|---|---|---|
+| **V8** | рушій JavaScript від Chrome | компілює й виконує JS-код |
+| **libuv** | бібліотека на C | event loop, пул потоків, неблокуюче I/O |
+| **Node API** | модулі `node:fs`, `node:http`, `node:path`… | доступ до ОС і мережі |
+| **Ваш код** | `.js` / `.ts` | логіка тестів і сервісів |
+
+Браузер теж має V8, але замість `node:fs` у ньому `window`, `document`. Тому `fs` у браузері немає, а
+`document` у Node немає.
+
+### Один потік JS і багато потоків під ним
+
+Твій JS-код виконується в **одному потоці** (main thread). Одночасно виконується тільки одна функція.
+Але Node не стоїть, поки читається файл чи йде мережевий запит: ці операції виконує ОС або **пул потоків**
+libuv, а в JS повертається лише результат — у вигляді колбека чи резолву Promise.
+
+```ts
+import { readFile } from 'node:fs/promises';
+
+console.log('1: початок');
+readFile('./package.json', 'utf8').then(() => console.log('3: файл прочитано'));
+console.log('2: кінець синхронної частини');
+// порядок: 1, 2, 3
+```
+
+Читання файлу «поїхало» на фон, JS пішов далі, а коли дані готові — колбек стане в чергу.
+Це і є **неблокуюче I/O** (non-blocking I/O).
+
+### Call stack: стек викликів
+
+**Call stack** — стопка викликів функцій. Функція викликана — кладемо на стек, завершилась — знімаємо.
+Поки стек не порожній, JS не візьме нічого з черг.
+
+```ts
+function a(): void { b(); }
+function b(): void { c(); }
+function c(): void { console.log('c'); }
+a(); // стек росте: a → b → c, потім згортається
+```
+
+Якщо функція працює 3 секунди — 3 секунди ніщо інше не виконується. Це ключова ідея всього уроку.
+
+### Черги: macrotasks і microtasks
+
+Є два види «відкладених» завдань:
+
+- **Macrotask** (макрозавдання): колбеки таймерів (`setTimeout`, `setInterval`), I/O, `setImmediate`.
+- **Microtask** (мікрозавдання): колбеки `Promise.then/catch/finally`, продовження після `await`,
+  `queueMicrotask`. Окремо — `process.nextTick` (у Node, спрацьовує ще раніше за промісні мікротаски).
+
+Правило: **після кожного завдання стек порожніє — і Node спершу вичерпує всі мікротаски**, і тільки потім
+бере наступну макрозадачу.
+
+Класичний тест на порядок:
+
+```ts
+console.log('A: sync');
+
+setTimeout(() => console.log('E: setTimeout 0'), 0);
+
+Promise.resolve().then(() => console.log('C: promise'));
+
+process.nextTick(() => console.log('B: nextTick'));
+
+queueMicrotask(() => console.log('D: queueMicrotask'));
+
+console.log('A2: sync');
+// A: sync, A2: sync, B: nextTick, C: promise, D: queueMicrotask, E: setTimeout 0
+```
+
+Чому саме так:
+
+1. Спершу виконується весь синхронний код (`A`, `A2`).
+2. Стек порожній — Node спорожнює `nextTick`-чергу (`B`), потім промісні мікротаски (`C`, `D`) у порядку додавання.
+3. І лише тоді — макрозадачі, тобто таймер (`E`).
+
+<Aside type="note" title="Приклад із ESM-файлом">
+Якщо запустити цей код як ESM-модуль (`.mts` або `"type": "module"`), порядок `nextTick` і промісів
+може відрізнятись: сам модуль виконується всередині промісу. Для TS-файлів у твоєму проєкті перевір
+вивід `npx tsx file.ts` власноруч і не вчи порядок напам'ять — розумій правило «мікротаски перед макро».
+</Aside>
+
+### Фази event loop
+
+**Event loop** — цикл, що без кінця перевіряє черги й запускає колбеки. Спрощено, одне коло має фази:
+
+| Фаза | Що обробляє |
+|---|---|
+| **timers** | `setTimeout` / `setInterval`, час яких настав |
+| **pending callbacks** | деякі системні колбеки |
+| **poll** | нові I/O-події (файли, сокети); тут loop може «чекати» |
+| **check** | колбеки `setImmediate` |
+| **close callbacks** | закриття сокетів тощо |
+
+Між кожною макрозадачею Node очищає мікротаски. Для практики запам'ятай головне:
+`setTimeout(fn, 0)` — **не «негайно»**, а «не раніше ніж через ~1 мс і коли loop дійде до фази timers».
+
+```ts
+import { readFile } from 'node:fs';
+
+readFile('./package.json', () => {
+  setTimeout(() => console.log('timeout'), 0);
+  setImmediate(() => console.log('immediate'));
+});
+// у колбеку I/O завжди: immediate, потім timeout
+```
+
+Поза I/O-колбеком порядок `setTimeout(0)` і `setImmediate` не гарантований — на цьому не будуємо логіку.
+
+### Блокування event loop
+
+Усе, що довго працює в main thread, блокує loop: таймери запізнюються, нові запити чекають.
+
+```ts
+const start = Date.now();
+
+setTimeout(() => console.log(`таймер через ${Date.now() - start} мс`), 100);
+
+// синхронне "важке" обчислення на ~1 с
+while (Date.now() - start < 1000) {
+  // нічого не робимо, просто займаємо потік
+}
+// таймер на 100 мс спрацює приблизно через 1000 мс
+```
+
+Таймер у 100 мс спрацював через ~1000: колбек був готовий, але стек був зайнятий.
+Те саме відбувається з важким `JSON.parse`, синхронним `fs.readFileSync` великого файлу, складним regex,
+криптографією без async-версії.
+
+**Що робити:** використовувати async-API (`fs/promises`), ділити роботу на частини, а справді важке
+обчислення виносити у `worker_threads` або окремий процес (урок про процеси — далі в модулі).
+
+### Блокуюче й неблокуюче API в Node
+
+Багато модулів мають пару:
+
+| Синхронна (блокує) | Асинхронна (ні) |
+|---|---|
+| `readFileSync` | `await readFile` з `node:fs/promises` |
+| `execSync` | `exec` / `spawn` |
+| `pbkdf2Sync` | `pbkdf2` |
+
+У **скриптах, що виконуються один раз** (генерація даних, CLI) `*Sync` — нормально й простіше. У **сервері,
+мок-сервісі та всьому, що працює паралельно з іншою роботою** — уникай.
+
+### Вимірювання: чи не заблоковано loop
+
+Простий детектор — міряти, наскільки таймер запізнюється:
+
+```ts
+const INTERVAL_MS = 50;
+let last = Date.now();
+
+const timer = setInterval(() => {
+  const now = Date.now();
+  const lag = now - last - INTERVAL_MS;
+  if (lag > 20) console.warn(`event loop lag: ${lag} мс`);
+  last = now;
+}, INTERVAL_MS);
+
+setTimeout(() => clearInterval(timer), 3000);
+```
+
+Якщо loop вільний, `lag` близький до 0. У Node також є `perf_hooks.monitorEventLoopDelay` для точніших
+замірів — прочитай у документації, коли знадобиться.
+
+## Типові помилки
+
+1. **«`setTimeout(fn, 0)` виконається негайно».** Ні: після синхронного коду й усіх мікротасок. Не покладайся
+   на це для синхронізації.
+2. **`await` усередині `forEach`.** `arr.forEach(async x => await work(x))` не чекає завершення: `forEach`
+   ігнорує повернуті проміси. Використовуй `for...of` з `await` або `await Promise.all(arr.map(...))`.
+3. **Синхронне важке в серверному коді.** `readFileSync`/`JSON.parse` великого файлу в обробнику запиту
+   блокує всіх. Читай async або кешуй на старті.
+4. **«Async-функція виконується в іншому потоці».** Ні: до першого `await` вона виконується синхронно в
+   main thread. Async не означає «паралельно», це про неблокуюче очікування.
+5. **Нескінченний цикл мікротасок.** Рекурсивний `process.nextTick` чи `Promise.then`, що постійно ставить
+   себе знову, не дає loop дійти до таймерів і I/O (starvation). Використай `setImmediate` для поступки.
+6. **Спиратися на точні мілісекунди.** Таймер гарантує «не раніше», а не «рівно». Тест, що очікує точно
+   100 мс, — потенційний флейк; перевіряй умову або подію.
+
+## Документація та ресурси
+
+1. [Node.js Learn: The Node.js Event Loop](https://nodejs.org/en/learn) — у розділі Learn знайди статті про
+   event loop, `setImmediate`/`nextTick` і не-блокування (Don't Block the Event Loop).
+2. [Node.js API: Timers](https://nodejs.org/docs/latest/api/timers.html) — `setTimeout`, `setImmediate`, `clearTimeout`.
+3. [Node.js API: process.nextTick](https://nodejs.org/docs/latest/api/process.html) — розділ про `nextTick`.
+4. [MDN: Using microtasks](https://developer.mozilla.org/en-US/docs/Web/API/HTML_DOM_API/Microtask_guide) —
+   що таке мікротаски (загальна JS-модель).
+5. [uk.javascript.info: Event loop](https://uk.javascript.info/event-loop) — те саме українською, з візуалізацією.
+
+## Практика
+
+Усі завдання — у портфоліо-репозиторії, у теці `playground/node-runtime/`. Запускай через `npx tsx файл.ts`.
+
+### 🟢 Розминка: прогноз порядку
+
+Напиши файл `order.ts` із `console.log`, `setTimeout(0)`, `setImmediate`, `Promise.then`, `process.nextTick`,
+`queueMicrotask`. **Спочатку запиши свій прогноз порядку в коментар**, потім запусти.
+**Критерій:** прогноз збігся з виводом; якщо ні — у коментарі пояснено, чому ти помилився.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що виконається першим — синхронний код чи будь-яка з черг?
+2. Прочитай розділ про `nextTick` у документації `process`: яка черга пріоритетніша — nextTick чи promise?
+3. Порядок: sync → nextTick → промісні мікротаски → таймери/immediate.
+
+</details>
+
+### 🟢 Розминка: детектор блокування
+
+Реалізуй функцію `watchEventLoopLag(thresholdMs: number): () => void`, що логує попередження, коли таймер
+запізнюється більше за поріг, і повертає функцію зупинки. Заблокуй loop `while`-циклом на 500 мс.
+**Критерій:** під час блокування у консолі видно warning із лагом ≈ 500 мс; після зупинки логи припиняються.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як порівняти «коли таймер мав спрацювати» і «коли спрацював»?
+2. Подивись `setInterval` / `clearInterval` у документації Timers.
+3. Збережи `Date.now()` у попередньому тіку й порівняй різницю з інтервалом.
+
+</details>
+
+### 🟡 Основне: сервер, що вішається
+
+Напиши `blocking-server.ts` на `node:http` із двома маршрутами: `/fast` (відповідає одразу) і `/slow`
+(блокує loop `while`-циклом на 3 с). Відкрий `/slow`, а паралельно в іншому терміналі `curl` на `/fast`.
+Потім перепиши `/slow` через `await setTimeout(3000)` з `node:timers/promises`.
+**Критерій:** з блокуючим `/slow` запит `/fast` чекає ~3 с; з неблокуючим — відповідає миттєво. Результат
+виміряй (`curl -w "%{time_total}\n"`) і запиши у `README.md` теки.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що відбувається з чергою запитів, поки main thread зайнятий?
+2. Прочитай, як створити сервер: `http.createServer` у Node API (детально HTTP-урок буде пізніше в модулі).
+3. Мінімальний шаблон:
+
+```ts
+import { createServer } from 'node:http';
+
+createServer((req, res) => {
+  if (req.url === '/fast') {
+    res.end('fast');
+    return;
+  }
+  // TODO: /slow
+  res.end('slow');
+}).listen(3000);
+```
+
+</details>
+
+### 🔴 Виклик: пояснення на дошці
+
+Для коду нижче передбач порядок виводу, обґрунтуй кожен крок «чергою» і перевір запуском.
+
+```ts
+console.log(1);
+setTimeout(() => console.log(2), 0);
+Promise.resolve().then(() => {
+  console.log(3);
+  setTimeout(() => console.log(4), 0);
+  Promise.resolve().then(() => console.log(5));
+});
+(async () => {
+  console.log(6);
+  await null;
+  console.log(7);
+})();
+console.log(8);
+```
+
+**Критерій:** у `playground/node-runtime/explain.md` — таблиця «крок → яка черга → що надруковано», вивід
+збігається з реальним запуском.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що виконується синхронно, включно з тілом async-функції до першого `await`?
+2. Де в чергах опиниться продовження після `await null`?
+3. Нові мікротаски, додані з мікротаски, виконуються до наступної макрозадачі.
+
+</details>
+
+### У портфоліо
+
+- `playground/node-runtime/order.ts` із прогнозом у коментарі та поясненням.
+- `playground/node-runtime/blocking-server.ts` + `README.md` із вимірами «до/після».
+
+## Самоперевірка
+
+<details>
+<summary>Чому один Node-процес може обслуговувати тисячі з'єднань одним потоком JS?</summary>
+
+Бо I/O неблокуюче: очікування мережі/диска виконують ОС і libuv, а JS-потік лише обробляє готові результати
+короткими колбеками. Поки одні запити чекають на дані, потік обробляє інші.
+
+</details>
+
+<details>
+<summary>У якому порядку виконаються sync-код, `nextTick`, `Promise.then`, `setTimeout(0)`?</summary>
+
+Sync → `nextTick` → промісні мікротаски → таймер. Мікротаски повністю спорожнюються перед наступною
+макрозадачею.
+
+</details>
+
+<details>
+<summary>Чому `setTimeout(fn, 100)` може спрацювати через секунду?</summary>
+
+Таймер гарантує мінімальну затримку. Якщо стек зайнятий синхронним кодом, колбек чекає, поки main thread звільниться.
+
+</details>
+
+<details>
+<summary>Чи робить `async`-функція код паралельним?</summary>
+
+Ні. Вона виконується синхронно до першого `await`. Паралельність (точніше, конкурентність) виникає, коли
+кілька I/O-операцій очікують одночасно, а не коли JS обчислює у двох місцях.
+
+</details>
+
+<details>
+<summary>Коли `readFileSync` припустимий?</summary>
+
+У одноразових скриптах і при старті застосунку (читання конфіга), де нікого блокувати. У обробниках запитів
+і спільних сервісах — ні.
+
+</details>
+
+<details>
+<summary>Що таке starvation (голодування) event loop?</summary>
+
+Коли мікротаски чи `nextTick` безкінечно породжують нові, loop не доходить до таймерів і I/O. Лікування —
+розривати ланцюжок через `setImmediate` або макрозадачу.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Поясни event loop своїми словами.** Очікується: один потік JS, call stack, черги макро- та
+   мікрозавдань, цикл бере наступне завдання, коли стек порожній; I/O делегується ОС/libuv.
+2. **У чому різниця між мікро- і макрозавданнями?** Мікро (promise, nextTick, queueMicrotask) виконуються
+   всі одразу після поточної задачі; макро (таймери, I/O) — по одній за кіл.
+3. **Чому `setTimeout(0)` не виконується негайно?** Мінімальна затримка, черга макрозавдань, потрібен вільний стек.
+4. **Як у Node можна відвантажити CPU-важку роботу?** `worker_threads`, окремий процес (`child_process`),
+   винесення в зовнішній сервіс.
+5. **Чому тест з `sleep(1000)` флейкає?** Час виконання недетермінований; треба чекати на подію/умову з
+   таймаутом, а не фіксований час.
+6. **Що виведе `console.log` у «promise vs setTimeout vs nextTick»?** Порядок `sync → nextTick → promise → timer`
+   з поясненням черг.
+7. **Пастка:** «`await` блокує потік, поки проміс не виконається». Правда чи ні? Ні: `await` ставить
+   продовження в мікротаски й **віддає** керування; потік вільний для іншого коду.
+8. **Пастка:** «Node — однопотоковий, отже в нього немає потоків взагалі». Неточно: JS-код в одному потоці,
+   але libuv має пул потоків (fs, crypto, dns.lookup), і є `worker_threads`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Explain the event loop in your own words.** One JS thread, a call stack, macrotask and microtask queues;
+   the loop picks the next task only when the stack is empty; I/O is delegated to the OS and libuv.
+2. **Microtasks vs macrotasks?** Microtasks (promises, `nextTick`, `queueMicrotask`) are drained completely after
+   each task; macrotasks (timers, I/O callbacks) run one per loop turn.
+3. **Why is `setTimeout(fn, 0)` not immediate?** It is a minimum delay and the callback must wait for a free
+   stack and its turn in the timers phase.
+4. **How would you handle CPU-heavy work in Node?** Worker threads, a child process, or an external service,
+   so the main thread stays responsive.
+5. **A test uses a fixed `sleep` and is flaky. Why and what's the fix?** Timing is non-deterministic under load;
+   wait for a condition or an event with a timeout instead.
+6. **What is the output order of sync code, `process.nextTick`, a resolved promise and `setTimeout(0)`?**
+   Sync, nextTick, promise, timer, and justify it with the queues.
+7. **Trap: "`await` blocks the thread until the promise settles."** False. `await` suspends only that async
+   function; the continuation is scheduled as a microtask and the thread keeps running other code.
+8. **Trap: "Node is single-threaded, so it never uses threads."** Your JS runs on one thread, but libuv has a
+   thread pool (fs, crypto, some DNS) and you can add `worker_threads`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Виконати «потім», після sync-коду | мікротаска | `queueMicrotask(() => work())` |
+| Відкласти до наступного кола loop | `setImmediate` | `setImmediate(() => work())` |
+| Пауза в async-коді | `timers/promises` | `await setTimeout(500)` після `import { setTimeout } from 'node:timers/promises'` |
+| Побачити, що loop блокується | заміряти запізнення `setInterval` | лаг більший за кілька десятків мс |
+| Важке обчислення | `worker_threads` / процес | не `while` у main thread |
+
+Порядок: **sync → nextTick → промісні мікротаски → macro (timers → poll → check)**.
+
+**Золоті правила:**
+
+1. Не блокуй main thread: у сервері й мок-сервісах без `*Sync`.
+2. Чекай на подію чи умову, а не на «секунду».
+3. Таймер гарантує «не раніше», а не «рівно».
+
+<LessonProgress module="t02-nodejs" lesson="01-runtime-event-loop" />

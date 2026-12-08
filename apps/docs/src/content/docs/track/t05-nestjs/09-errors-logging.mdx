@@ -1,0 +1,385 @@
+---
+title: "Помилки: exception filters, interceptors, логування"
+description: "Зробиш єдиний формат помилок API, перекладатимеш помилки БД у коректні HTTP-відповіді й додаси логування, придатне для діагностики."
+sidebar:
+  order: 9
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Автентифікація: JWT, guards, ролі](/track/t05-nestjs/08-auth-guards/) · [Статус-коди](/track/t03-http-rest/03-status-codes/) · [Помилки: try/catch і throw](/modules/01-javascript/12-errors/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Ти розбираєш падіння e2e-тесту на staging: відповідь `500 Internal Server Error`, тіло порожнє. У логах — ні
+слова про запит, а в одному рядку стек без контексту. Година витрачена на те, що логування мало зробити за
+хвилину. Логи й формат помилок — це **інтерфейс між системою й тим, хто її діагностує**, а діагностика — твоя робота.
+
+Другий приклад: тести перевіряють `response.body.message`, але в одному ендпоінті помилка — рядок, в іншому — масив,
+в третьому — об'єкт. Нестабільний формат помилок змушує писати у тестах купу умов. Єдиний формат — це контракт,
+який можна перевірити одним хелпером.
+
+Третій: `500` у відповідь на звичайну помилку клієнта («фільм не існує»). `5xx` — помилка **сервера**, вона будить
+чергових і псує метрики. Правильна класифікація — частина якості.
+
+## Концепція
+
+### Вбудовані винятки Nest
+
+Кидаючи виняток із сервісу чи контролера, ти керуєш статусом:
+
+```ts
+import {
+  BadRequestException, ConflictException, ForbiddenException,
+  NotFoundException, UnauthorizedException, UnprocessableEntityException,
+} from '@nestjs/common';
+
+throw new NotFoundException('Event 42 not found');   // 404
+throw new ConflictException('Already voted');        // 409
+throw new ForbiddenException('Not the host');        // 403
+```
+
+Є клас для кожного поширеного коду; усі успадковані від `HttpException`. Nest за замовчуванням перетворює їх на JSON виду
+`statusCode` / `message` / `error`.
+
+Коли який код (узгодь з [Статус-кодами](/track/t03-http-rest/03-status-codes/)):
+
+| Ситуація | Код |
+|---|---|
+| Тіло не пройшло валідацію | `400` |
+| Немає/поганий токен | `401` |
+| Токен є, прав нема | `403` |
+| Ресурс не знайдено | `404` |
+| Конфлікт стану (дубль голосу, дубль email) | `409` |
+| Форма правильна, але бізнес-правило порушено (подія вже минула) | `422` (або `400`, за домовленістю) |
+| Невідома помилка сервера | `500` |
+
+Конкретний вибір між `400` і `422` — питання домовленості; **важливо, щоб він був послідовним і задокументованим**.
+
+### Що бачить клієнт при необробленій помилці
+
+Якщо в коді кинуто звичайну `Error` (не `HttpException`), Nest відповість `500` із загальним повідомленням і запише помилку в лог. Це нормально
+для справді непередбачених збоїв, але не для помилок, які можна передбачити. Звідси правило: **передбачувані ситуації — явні `4xx` винятки;
+`500` — тільки справжні баги**.
+
+### Exception filter: єдиний формат помилок
+
+**Exception filter** перехоплює виняток і формує відповідь. Зробимо єдиний формат для всього API:
+
+```ts
+import {
+  ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus, Logger,
+} from '@nestjs/common';
+import type { Request, Response } from 'express';
+
+@Catch()
+export class AllExceptionsFilter implements ExceptionFilter {
+  private readonly logger = new Logger(AllExceptionsFilter.name);
+
+  catch(exception: unknown, host: ArgumentsHost) {
+    const ctx = host.switchToHttp();
+    const response = ctx.getResponse<Response>();
+    const request = ctx.getRequest<Request>();
+
+    const isHttp = exception instanceof HttpException;
+    const status = isHttp ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+    const body = isHttp ? exception.getResponse() : null;
+
+    const message =
+      typeof body === 'object' && body !== null && 'message' in body
+        ? (body as { message: string | string[] }).message
+        : isHttp
+          ? exception.message
+          : 'Internal server error'; // деталі 500 клієнту не показуємо
+
+    if (status >= 500) {
+      this.logger.error(`${request.method} ${request.url} -> ${status}`, exception instanceof Error ? exception.stack : String(exception));
+    } else {
+      this.logger.warn(`${request.method} ${request.url} -> ${status}`);
+    }
+
+    response.status(status).json({
+      statusCode: status,
+      message,
+      path: request.url,
+      timestamp: new Date().toISOString(),
+    });
+  }
+}
+```
+
+Ключові ідеї:
+
+- `@Catch()` без аргументів ловить **усе**; `@Catch(HttpException)` — лише конкретний тип.
+- Для `5xx` клієнту віддається загальне повідомлення, а деталі (стек) — **тільки в лог**. Витік стеку чи SQL у відповідь — вразливість.
+- Для `4xx` рівень логу нижчий (`warn`): це «клієнт помилився», а не «система зламалась».
+
+Реєстрація глобально в `main.ts`:
+
+```ts
+app.useGlobalFilters(new AllExceptionsFilter());
+```
+
+<Aside type="tip" title="Що з e2e-тестами">
+Як і з `ValidationPipe`, глобальний фільтр треба підключити в тестовому застосунку. Інакше тест бачитиме інший формат помилок, ніж реальний API.
+</Aside>
+
+### Фільтр для помилок Prisma
+
+Щоб не обробляти `P2002`/`P2025` у кожному сервісі, виноси переклад в окремий фільтр:
+
+```ts
+import { ArgumentsHost, Catch, ConflictException, NotFoundException } from '@nestjs/common';
+import { BaseExceptionFilter } from '@nestjs/core';
+import { Prisma } from '@prisma/client';
+
+@Catch(Prisma.PrismaClientKnownRequestError)
+export class PrismaExceptionFilter extends BaseExceptionFilter {
+  catch(exception: Prisma.PrismaClientKnownRequestError, host: ArgumentsHost) {
+    switch (exception.code) {
+      case 'P2002':
+        return super.catch(new ConflictException('Unique constraint violated'), host);
+      case 'P2025':
+        return super.catch(new NotFoundException('Record not found'), host);
+      default:
+        return super.catch(exception, host);
+    }
+  }
+}
+```
+
+Це приклад підходу; точні деталі реєстрації кількох фільтрів (і `BaseExceptionFilter` з HTTP-адаптером) дивись у
+розділі Exception filters документації Nest. Якщо спрощуєш — можна обробляти в одному `AllExceptionsFilter`.
+Принцип однаковий: **код помилки БД стає коректним HTTP-статусом**, а клієнт не бачить `500` через звичайний дубль.
+
+### Interceptor: обгортка навколо виклику
+
+**Interceptor** виконується до й після handler-а. Для логування часу виконання:
+
+```ts
+import { CallHandler, ExecutionContext, Injectable, Logger, NestInterceptor } from '@nestjs/common';
+import { Observable, tap } from 'rxjs';
+
+@Injectable()
+export class LoggingInterceptor implements NestInterceptor {
+  private readonly logger = new Logger('HTTP');
+
+  intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
+    const req = context.switchToHttp().getRequest<{ method: string; url: string }>();
+    const started = Date.now();
+
+    return next.handle().pipe(
+      tap(() => this.logger.log(`${req.method} ${req.url} ${Date.now() - started}ms`)),
+    );
+  }
+}
+```
+
+`next.handle()` повертає **Observable** (бібліотека RxJS), `tap` виконує побічну дію після відповіді, не змінюючи її.
+Глибоко RxJS вчити не треба: у більшості interceptor-ів досить `tap` і `map`. Реєстрація: `app.useGlobalInterceptors(new LoggingInterceptor())`.
+
+Interceptor-и також уміють змінювати відповідь (`map`), додавати кешування, таймаути. Знай, що така можливість є; шукай у документації.
+
+### Логування: що й як
+
+Nest має вбудований `Logger`:
+
+```ts
+@Injectable()
+export class VotesService {
+  private readonly logger = new Logger(VotesService.name);
+
+  async vote(/* ... */) {
+    this.logger.log(`Member ${memberId} voted for movie ${movieId} in event ${eventId}`);
+  }
+}
+```
+
+Рівні: `error`, `warn`, `log`, `debug`, `verbose`. У проді зазвичай `log` і вище, локально — `debug`.
+
+Принципи хорошого логування:
+
+1. **Контекст**: хто (id учасника), що (дія), над чим (id події). Без цього лог марний.
+2. **Не логуй секрети й персональні дані**: паролі, токени, повні email у відкритих логах. Для діагностики достатньо id.
+3. **Правильний рівень**: `4xx` — `warn`, `5xx` — `error`.
+4. **Кореляція**: ідентифікатор запиту (`x-request-id`) у кожному рядку дозволяє знайти всі логи одного запиту. Його додають через middleware або interceptor і
+   повертають у заголовку відповіді — тоді тест, що впав, може показати id і розробник знайде логи за секунди.
+
+Структурований (JSON) лог легше шукати та аналізувати, ніж вільний текст; Nest дозволяє підключити власний логер
+(`app.useLogger`). Для навчального проєкту достатньо вбудованого.
+
+### Помилки й тести
+
+З єдиним форматом помилок тест на негативний сценарій стає однотипним:
+
+```ts
+expect(res.status).toBe(409);
+expect(res.body).toMatchObject({ statusCode: 409, message: expect.any(String) });
+```
+
+Ти перевіряєш **контракт помилки**, а не випадковий рядок: статус, структуру, відсутність витоків (`stack`, `prisma`, `SELECT`).
+
+## Типові помилки
+
+1. **`500` на помилку клієнта.** Дубль email чи неіснуючий id перетворюються на `500`, бо помилку БД не оброблено. Перекладай у `409`/`404`.
+2. **Різний формат помилок в різних ендпоінтах.** Тести і клієнти не можуть писати єдиний код розбору. Один фільтр — один формат.
+3. **Витік стеку чи SQL у відповідь.** Показує внутрішню структуру. Клієнту — загальне повідомлення, деталі — в лог.
+4. **Логувати паролі, токени, цілі тіла запитів.** Витік секретів у логах. Логуй id й факт дії.
+5. **Лог без контексту.** «Error occurred» нічого не каже. Додавай id учасника, події, ресурсу, метод і шлях.
+6. **Проковтнути помилку у `catch`** (`catch {}` без перекидання чи логу). Баг зникає з очей і стає майже недіагностованим.
+7. **Не підключити фільтр у e2e-тесті.** Тести бачать інший формат, ніж продакшн.
+
+## Документація та ресурси
+
+- [Nest: Exception filters](https://docs.nestjs.com/exception-filters) — вбудовані винятки, власні фільтри, `@Catch`. Прочитай повністю.
+- [Nest: Interceptors](https://docs.nestjs.com/interceptors) — `NestInterceptor`, `CallHandler`, приклади логування.
+- [Nest: Logger](https://docs.nestjs.com/techniques/logger) — рівні, власний логер.
+- [RxJS: огляд](https://rxjs.dev/guide/overview) — лише щоб розуміти `Observable`, `pipe`, `tap`; глибоко вчити не потрібно.
+- [MDN: HTTP response status codes](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status) — коди й їхній сенс.
+
+## Практика
+
+Працюй у `apps/api` ([Портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: правильні винятки
+
+Пройдись по сервісах і замін усі «голі» `throw new Error(...)` та неявні `500` на відповідні винятки Nest (`404`, `409`, `403`).
+
+**Критерій готовності:** жоден передбачуваний сценарій (неіснуючий фільм, дубль голосу, чужа подія) не дає `500`; склади список 5 таких сценаріїв і перевір кожен.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який із сценаріїв дає `500` зараз?
+2. Подивись у лог застосунку: помилки неочікуваних типів видно там.
+3. Прочитай розділ «Built-in HTTP exceptions» у Exception filters.
+
+</details>
+
+### 🟡 Основне: єдиний формат помилок
+
+Реалізуй `AllExceptionsFilter` і підключи глобально. Усі помилки — об'єкт із `statusCode`, `message`, `path`, `timestamp`; `5xx` не показує стек.
+
+**Критерій готовності:** помилки валідації, `404`, `409`, `401` мають однакову структуру; навмисно кинута `new Error('boom')` (тимчасовий маршрут) повертає `500` із загальним повідомленням, а стек видно лише в консолі.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як отримати статус із `HttpException`?
+2. Exception filters: розділ «Catch everything».
+3. `exception instanceof HttpException ? exception.getStatus() : 500`
+
+</details>
+
+### 🟡 Основне: логування запитів
+
+Додай `LoggingInterceptor` і request id: генеруй `x-request-id` (наприклад, `crypto.randomUUID()` із `node:crypto`), якщо клієнт не надіслав свій, повертай його у відповіді й виводь у логах.
+
+**Критерій готовності:** кожен запит дає один рядок з методом, шляхом, статусом/часом і id; значення `x-request-id` у відповіді збігається з логом.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де зручніше ставити id: до guard-ів чи після?
+2. Згадай порядок життєвого циклу з уроку 1.
+3. Middleware виконується першим: `(req, res, next) => { ... res.setHeader('x-request-id', id); next(); }`.
+
+</details>
+
+### 🔴 Виклик: перевірка витоків
+
+Склади чекліст «що не має потрапити у відповідь і лог»: стек, SQL, `passwordHash`, токен, повний email. Пройди по 8–10 сценаріях помилок і перевір відповіді й логи за чеклістом.
+
+**Критерій готовності:** чекліст у `apps/api/README.md` з результатами; знайдені витоки виправлені, у README — коротко що було.
+
+### У портфоліо
+
+- `AllExceptionsFilter`, `LoggingInterceptor` і request id.
+- Документований формат помилок у `README` (таблиця «код → коли → приклад тіла») — вона стане контрактом для тестів.
+
+## Самоперевірка
+
+<details>
+<summary>Чому передбачувані помилки не мають давати `500`?</summary>
+
+`5xx` означає збій сервера й будить моніторинг. Помилка клієнта (дубль, не знайдено) має бути явним `4xx` — це вірніше й корисніше для клієнта й тестів.
+
+</details>
+
+<details>
+<summary>Що робить exception filter?</summary>
+
+Перехоплює виняток і формує відповідь: статус і структуру тіла. Дозволяє зробити єдиний формат помилок.
+
+</details>
+
+<details>
+<summary>Чим interceptor відрізняється від guard?</summary>
+
+Guard вирішує, чи пускати запит. Interceptor обгортає виконання handler-а: може виконати код до і після, змінити відповідь, виміряти час.
+
+</details>
+
+<details>
+<summary>Що не можна логувати?</summary>
+
+Паролі, токени, секрети, зайві персональні дані. Логуй id й дію.
+
+</details>
+
+<details>
+<summary>Навіщо request id?</summary>
+
+Щоб зв'язати відповідь, яку бачить тест, з усіма рядками логу цього запиту: діагностика швидшає.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Як у Nest перетворити помилку на потрібну HTTP-відповідь?
+2. Навіщо єдиний формат помилок? Що в ньому має бути?
+3. Чим відрізняються `400`, `404`, `409`, `422`? Коли який?
+4. Що не можна показувати клієнту в тілі `500`?
+5. Як би ти організував логування, щоб швидко діагностувати падіння e2e-тесту?
+6. **З пасткою.** Тест перевіряє, що після дубля голосу API повертає `409`. Тест зелений, але в лозі видно `PrismaClientKnownRequestError`.
+   Чи все добре? (Ні: якщо відповідь коректна, помилка оброблена; але такий стек у логу на рівні `error` для передбачуваної ситуації — шум; рівень має бути `warn`, без стеку.)
+
+</TabItem>
+<TabItem label="English">
+
+1. How do you turn an exception into the right HTTP response in Nest?
+2. Why have a single error format? What should it contain?
+3. How do `400`, `404`, `409` and `422` differ? When do you use each?
+4. What must never appear in the body of a `500`?
+5. How would you set up logging to diagnose a failing e2e test quickly?
+6. **Trap.** A test asserts `409` for a duplicate vote and is green, but the log shows a `PrismaClientKnownRequestError` stack at `error` level.
+   Is everything fine? (The response is right, but logging an expected conflict as an error with a stack is noise; it should be `warn` and no stack.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як |
+|---|---|
+| Кинути `404` | `throw new NotFoundException('msg')` |
+| Кинути `409` | `throw new ConflictException('msg')` |
+| Власний статус | `throw new HttpException('msg', HttpStatus.I_AM_A_TEAPOT)` |
+| Єдиний формат | `@Catch() class AllExceptionsFilter implements ExceptionFilter` |
+| Підключити фільтр | `app.useGlobalFilters(new AllExceptionsFilter())` |
+| Лог часу запиту | `NestInterceptor` + `tap` |
+| Логер | `new Logger(Name.name)`; `.log/.warn/.error/.debug` |
+| Кореляція | заголовок `x-request-id` |
+
+**Золоті правила**
+
+1. Передбачуване — це `4xx`; `500` — тільки справжні баги.
+2. Один формат помилок для всього API.
+3. У лог — контекст і id; секрети й стеки клієнту — ніколи.
+
+<LessonProgress module="t05-nestjs" lesson="09-errors-logging" />

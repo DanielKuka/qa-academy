@@ -1,0 +1,427 @@
+---
+title: "CRUD і зв'язки, пагінація й фільтри"
+description: "Реалізуєш CRUD для подій, зв'язки Member-Event-Movie-Vote, пагінацію й фільтри та знатимеш, де в них ховаються баги."
+sidebar:
+  order: 7
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Prisma: схема, міграції, клієнт](/track/t05-nestjs/06-prisma-setup/) · [JOIN: INNER, LEFT та інші](/track/t04-sql-postgres/03-joins/) · [INSERT, UPDATE, DELETE та обмеження цілісності](/track/t04-sql-postgres/05-dml-constraints/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Сторінка «Події» показує 10 елементів на сторінці. Тест перевіряє першу сторінку — усе добре. Але на другій
+сторінці одна й та сама подія з'являється двічі, а інша не показується взагалі. Причина: сортування
+нестабільне (усі події з однаковим `startsAt`, порядок між запитами не гарантований). Пагінація без
+детермінованого сортування — класичний баг, який видно лише на межах сторінок.
+
+Другий приклад: голосування. Два одночасні запити від одного учасника на одну подію. Якщо перевірка «чи вже голосував»
+робиться окремим запитом перед вставкою, обидва можуть пройти (**race condition**). Правильний захист — унікальне
+обмеження в БД, і саме його ти маєш тестувати.
+
+## Концепція
+
+### Модель голосу й зв'язки
+
+Додамо `Vote` до схеми. Це зв'язок «учасник голосує за фільм на події», і він має бути **унікальним** для пари
+(учасник, подія):
+
+```prisma
+model Member {
+  id           Int      @id @default(autoincrement())
+  email        String   @unique
+  passwordHash String
+  displayName  String?
+  role         Role     @default(MEMBER)
+  createdAt    DateTime @default(now())
+
+  hostedEvents Event[]
+  votes        Vote[]
+}
+
+model Movie {
+  id    Int    @id @default(autoincrement())
+  title String
+  year  Int?
+
+  votes Vote[]
+}
+
+model Event {
+  id        Int      @id @default(autoincrement())
+  title     String
+  startsAt  DateTime
+  createdAt DateTime @default(now())
+
+  host      Member   @relation(fields: [hostId], references: [id])
+  hostId    Int
+  votes     Vote[]
+}
+
+model Vote {
+  id        Int      @id @default(autoincrement())
+  createdAt DateTime @default(now())
+
+  member    Member   @relation(fields: [memberId], references: [id])
+  memberId  Int
+  event     Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  eventId   Int
+  movie     Movie    @relation(fields: [movieId], references: [id])
+  movieId   Int
+
+  @@unique([memberId, eventId])
+}
+```
+
+Що нового:
+
+- **Один-до-багатьох** (`Event` має багато `Vote`): зовнішній ключ живе на боці «багатьох» (`Vote.eventId`).
+- `@@unique([memberId, eventId])` — **складений унікальний ключ**: пара не може повторитися. Це бізнес-правило, перенесене в БД.
+- `onDelete: Cascade` — при видаленні події її голоси видаляються автоматично. Без цього видалення події
+  впаде на порушенні зовнішнього ключа. Яку поведінку обрати (`Cascade`, `Restrict`, `SetNull`) — рішення про дані, і його треба тестувати.
+
+Після змін: `npx prisma migrate dev --name add-votes`.
+
+Зв'язок «багато-до-багатьох» (наприклад, фільми-кандидати події) Prisma теж підтримує, але для клубу
+ми моделюємо голос окремою таблицею: так видно, **хто** і **коли** проголосував.
+
+### CRUD через клієнт
+
+Основні методи (повні сигнатури й варіанти — в документації Prisma Client):
+
+| Дія | Метод | Приклад |
+|---|---|---|
+| Створити | `create` | `prisma.event.create({ data })` |
+| Читати багато | `findMany` | `prisma.event.findMany({ where })` |
+| Читати один | `findUnique` | `prisma.event.findUnique({ where: { id } })` |
+| Оновити | `update` | `prisma.event.update({ where: { id }, data })` |
+| Видалити | `delete` | `prisma.event.delete({ where: { id } })` |
+| Порахувати | `count` | `prisma.event.count({ where })` |
+
+Сервіс подій:
+
+```ts
+@Injectable()
+export class EventsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  create(hostId: number, dto: CreateEventDto) {
+    return this.prisma.event.create({
+      data: { title: dto.title, startsAt: new Date(dto.startsAt), hostId },
+    });
+  }
+
+  async findOne(id: number) {
+    const event = await this.prisma.event.findUnique({ where: { id } });
+    if (!event) throw new NotFoundException(`Event ${id} not found`);
+    return event;
+  }
+}
+```
+
+Зверни увагу: `findUnique` повертає `null`, якщо запису нема, — і саме **сервіс** перетворює це на `404`.
+Сама БД про HTTP не знає.
+
+### Помилки Prisma: коди
+
+Деякі методи (`update`, `delete`) кидають помилку, якщо запис не знайдено. Prisma має типізовані помилки з **кодами**.
+Стабільні й корисні для тебе:
+
+| Код | Значення | Типова відповідь API |
+|---|---|---|
+| `P2002` | порушено унікальне обмеження | `409 Conflict` |
+| `P2025` | запис, який треба змінити/видалити, не знайдено | `404 Not Found` |
+| `P2003` | порушено зовнішній ключ | `400`/`409`/`404` залежно від ситуації |
+
+```ts
+import { Prisma } from '@prisma/client';
+
+try {
+  return await this.prisma.vote.create({ data: { memberId, eventId, movieId } });
+} catch (e) {
+  if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
+    throw new ConflictException('You have already voted in this event');
+  }
+  throw e;
+}
+```
+
+Це **правильний** захист від подвійного голосу: БД сама гарантує унікальність, а сервіс перекладає помилку у `409`.
+Перевіряти «чи вже голосував» окремим `findFirst` перед `create` — ненадійно під паралельним навантаженням.
+
+<Aside type="note" title="Перевір актуальність">
+Шлях імпорту `Prisma` і клас помилки залежать від версії/налаштувань генератора. Дивись розділ
+«Handling exceptions and errors» у документації Prisma для своєї версії.
+</Aside>
+
+### Зв'язки в запитах: `include` і `select`
+
+За замовчуванням `findMany` повертає лише поля моделі, без пов'язаних. Щоб підтягнути зв'язок:
+
+```ts
+this.prisma.event.findUnique({
+  where: { id },
+  include: { host: { select: { id: true, displayName: true } }, votes: true },
+});
+```
+
+- `include` — додати зв'язки до результату.
+- `select` — повернути **тільки** вказані поля.
+
+SDET-нюанс: `select` дозволяє **не віддавати чутливе**. Не повертай `passwordHash` у відповіді API — ніколи.
+Перевір це окремим тестом: відповідь на `GET /members/:id` не містить `passwordHash`.
+
+### Голоси за фільм: агрегація
+
+```ts
+const counts = await this.prisma.vote.groupBy({
+  by: ['movieId'],
+  where: { eventId },
+  _count: { movieId: true },
+});
+```
+
+`groupBy` — це той самий `GROUP BY`, який ти знаєш з модуля SQL. Для складних звітів іноді простіше
+скористатись сирим SQL (`$queryRaw`), але для більшості випадків Client достатньо.
+
+### Пагінація
+
+Список подій не віддають усім одразу. Найпростіша — **offset-пагінація**:
+
+```ts
+async findAll(query: ListEventsQueryDto) {
+  const { limit = 10, offset = 0 } = query;
+
+  const [items, total] = await this.prisma.$transaction([
+    this.prisma.event.findMany({
+      orderBy: [{ startsAt: 'asc' }, { id: 'asc' }], // детермінований порядок!
+      skip: offset,
+      take: limit,
+    }),
+    this.prisma.event.count(),
+  ]);
+
+  return { items, total, limit, offset };
+}
+```
+
+Ключові моменти:
+
+- `skip` і `take` — це `OFFSET` і `LIMIT`.
+- **Другий критерій сортування `id` обов'язковий**: він розрізняє події з однаковою датою й робить порядок
+  стабільним. Без нього сторінки «пливуть».
+- Відповідь містить `total`, щоб клієнт знав, скільки всього є.
+- `$transaction([...])` виконує запити в одній транзакції — `items` і `total` узгоджені.
+
+Граничні випадки, які треба тестувати: `offset` більший за `total` (порожній `items`), `limit=1`, `limit` на межі
+дозволеного, порожня таблиця.
+
+**Cursor-пагінація** (за «курсором» — значенням останнього елемента) швидша на великих таблицях і стабільніша при
+вставках між запитами, але складніша. Про неї — у документації Prisma «Pagination»; для навчального API достатньо offset.
+
+### Фільтри
+
+```ts
+const where: Prisma.EventWhereInput = {
+  ...(query.title && { title: { contains: query.title, mode: 'insensitive' } }),
+  ...(query.from && { startsAt: { gte: new Date(query.from) } }),
+  ...(query.to && { startsAt: { lte: new Date(query.to) } }),
+};
+```
+
+Тут `from` і `to` перезаписують один одного, бо обидва пишуть у `startsAt`. Це **реальна пастка**:
+правильно збирати діапазон одним об'єктом:
+
+```ts
+const startsAt: Prisma.DateTimeFilter = {};
+if (query.from) startsAt.gte = new Date(query.from);
+if (query.to) startsAt.lte = new Date(query.to);
+
+const where: Prisma.EventWhereInput = {
+  ...(query.title && { title: { contains: query.title, mode: 'insensitive' } }),
+  ...(Object.keys(startsAt).length > 0 && { startsAt }),
+};
+```
+
+Ця помилка (другий фільтр затирає перший) добре показує, **чому комбінації фільтрів треба тестувати разом**, а не лише по одному.
+
+Оператори `where`: `equals`, `contains`, `startsWith`, `gte`, `lte`, `in`, `not`, `AND`, `OR`. Повний список — в документації.
+
+### Видалення: що з зв'язаними даними
+
+`DELETE /events/:id`: якщо у події є голоси, поведінка залежить від `onDelete` у схемі. Тестуй: видалення події з
+голосами (`Cascade` → голоси зникли), видалення фільму, за який є голоси (`Restrict` → помилка `P2003`, яку API має
+перетворити на зрозумілий `409`).
+
+## Типові помилки
+
+1. **Пагінація без детермінованого сортування.** Дублікати й пропуски на межах сторінок. Додай унікальний критерій (`id`).
+2. **Перевірка унікальності окремим запитом замість обмеження БД.** Race condition під паралельними запитами. Унікальність гарантує БД (`@@unique`); сервіс обробляє `P2002`.
+3. **Віддавати модель цілком.** У відповідь потрапляє `passwordHash`. Використовуй `select` або окремий response-DTO.
+4. **Фільтри, що затирають один одного.** Збирай діапазон одним об'єктом; тестуй комбінації.
+5. **Не обробляти `P2025`/`P2003`.** Користувач бачить `500` замість `404`/`409`. Перекладай помилки БД у HTTP-відповіді.
+6. **N+1 запитів.** У циклі для кожної події окремо тягнуть ведучого. Використовуй `include` — один запит замість багатьох.
+7. **`offset`/`limit` без верхньої межі.** Клієнт запитує `limit=1000000`. Обмеж у DTO (`@Max`).
+
+## Документація та ресурси
+
+- [Prisma: документація](https://www.prisma.io/docs) — розділи Prisma Client: CRUD, Relation queries, Filtering and sorting, Pagination.
+- [Prisma: Handling exceptions and errors](https://www.prisma.io/docs) — знайди через пошук: коди помилок `P2002`, `P2025`.
+- [Nest: Prisma recipe](https://docs.nestjs.com/recipes/prisma) — приклад сервісів із Prisma.
+- [MDN: HTTP 409 Conflict](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409) — коли доречний конфлікт.
+- [Use The Index, Luke: Pagination](https://use-the-index-luke.com/sql/partial-results/fetch-next-page) — чому offset повільнішає, і що таке keyset-підхід.
+
+## Практика
+
+Працюй у `apps/api` ([Портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: CRUD подій у БД
+
+Перепиши `EventsService` на Prisma: `create`, `findOne`, `update`, `remove`. Неіснуючий id — `404`.
+
+**Критерій готовності:** повний цикл «створив → прочитав → оновив → видалив → повторне читання дає 404» працює `curl`-ом; повторний `DELETE` дає `404`, не `500`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод кидає помилку, якщо запису немає, а який повертає `null`?
+2. Prisma docs: CRUD, `update` і `delete`; коди помилок.
+3. Лови `P2025` і перекидай `NotFoundException`, або спершу виклич `findOne`.
+
+</details>
+
+### 🟡 Основне: голосування
+
+Додай модель `Vote` і ендпоінт `POST /events/:id/votes` із тілом `movieId`. Учасника поки бери з тимчасового заголовка чи фіксованого значення
+(справжній із токена буде в уроці 8). Повторний голос того ж учасника на ту саму подію має давати `409`.
+
+**Критерій готовності:** перший голос — `201`, другий — `409`; неіснуюча подія або фільм — `404`; у таблиці `Vote` один запис.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме гарантує, що два одночасні запити не створять два голоси?
+2. Prisma docs: `@@unique`, обробка помилок.
+3. `catch (e) { if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw new ConflictException(...) }`
+
+</details>
+
+### 🟡 Основне: пагінація й фільтри
+
+Реалізуй `GET /events` з `limit`, `offset`, `title`, `from`, `to` і відповіддю `items/total`. Додай детермінований `orderBy`.
+Засій 25 подій (серед них кілька з однаковим `startsAt`).
+
+**Критерій готовності:** три сторінки по 10 покривають усі 25 подій без дублів і пропусків; `from`+`to` разом працюють як діапазон; `title=вечір` ігнорує регістр.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як переконатись, що жодна подія не зустрілась двічі?
+2. Зведи id всіх сторінок у множину й порівняй з 25.
+3. `orderBy: [{ startsAt: 'asc' }, { id: 'asc' }]`
+
+</details>
+
+### 🔴 Виклик: паралельні голоси
+
+Напиши короткий скрипт (на `fetch` або в Jest-тесті), який одночасно (`Promise.all`) надсилає 10 запитів
+голосу від одного учасника на одну подію. Переконайся, що проходить рівно один, а решта — `409`. Потім тимчасово
+прибери `@@unique` і перевір, що тест виявляє проблему.
+
+**Критерій готовності:** з унікальним обмеженням — рівно один `201` і дев'ять `409`; без нього — більше одного (баг відтворено).
+
+### У портфоліо
+
+- Схема з `Vote` та міграція; сервіси `events` і `votes` на Prisma.
+- Пагінований і відфільтрований `GET /events` з детермінованим сортуванням.
+- Скрипт чи тест паралельних голосів — перший «справжній» тест на гонку.
+
+## Самоперевірка
+
+<details>
+<summary>Чому пагінація потребує стабільного сортування?</summary>
+
+Без унікального порядку записи з однаковими значеннями можуть мінятися місцями між запитами: на сторінках з'являються дублікати й пропуски.
+
+</details>
+
+<details>
+<summary>Як правильно гарантувати «один голос на подію»?</summary>
+
+Складним унікальним обмеженням `@@unique([memberId, eventId])` у БД і перекладом `P2002` у `409`, а не окремою перевіркою перед вставкою.
+
+</details>
+
+<details>
+<summary>Різниця між `include` і `select`?</summary>
+
+`include` додає зв'язки до всіх полів моделі, `select` повертає лише перелічені поля (зручно для приховування чутливих даних).
+
+</details>
+
+<details>
+<summary>Що таке N+1 і як його уникнути?</summary>
+
+Один запит за списком і N запитів за зв'язаними даними для кожного елемента. Лікується `include` (або `join`) в одному запиті.
+
+</details>
+
+<details>
+<summary>Які граничні випадки пагінації ти перевіриш?</summary>
+
+Порожній список, `offset` більший за кількість, `limit=1`, межа максимального `limit`, дублікати дат у сортуванні, нечислові значення.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Як у Prisma описати зв'язок «один-до-багатьох»?
+2. Як захистити API від подвійного голосу, навіть при паралельних запитах?
+3. Чому `orderBy` у пагінації має бути детермінованим?
+4. Чим offset-пагінація відрізняється від cursor-пагінації?
+5. Який HTTP-код і чому повернеш на порушення унікальності?
+6. **З пасткою.** Сервіс перевіряє «чи є вже голос» через `findFirst`, а потім робить `create`. У тестах усе працює. Чи надійно?
+   (Ні: між перевіркою й вставкою можлива гонка; потрібне обмеження в БД.)
+
+</TabItem>
+<TabItem label="English">
+
+1. How do you model a one-to-many relation in Prisma?
+2. How do you prevent a double vote even under concurrent requests?
+3. Why must `orderBy` be deterministic in pagination?
+4. How does offset pagination differ from cursor pagination?
+5. Which HTTP status do you return for a uniqueness violation, and why?
+6. **Trap.** A service checks `findFirst` for an existing vote and then calls `create`. Tests pass. Is it safe?
+   (No — a race between the check and the insert; you need a DB constraint.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як |
+|---|---|
+| Створити | `prisma.x.create({ data })` |
+| Список із фільтром | `prisma.x.findMany({ where, orderBy, skip, take })` |
+| Один за id | `prisma.x.findUnique({ where: { id } })` → `null`, якщо нема |
+| Порахувати | `prisma.x.count({ where })` |
+| Зв'язок у відповіді | `include: { host: true }` |
+| Лише потрібні поля | `select: { id: true, title: true }` |
+| Унікальність пари | `@@unique([memberId, eventId])` |
+| Дубль | перехопити `P2002` → `409` |
+| Не знайдено при update/delete | `P2025` → `404` |
+| Стабільна пагінація | `orderBy: [{ startsAt: 'asc' }, { id: 'asc' }]` |
+
+**Золоті правила**
+
+1. Інваріанти даних (унікальність, зв'язки) тримає БД, а не лише код.
+2. Пагінація без детермінованого порядку ламається на межах сторінок.
+3. Ніколи не віддавай модель цілком: `select` або response-DTO.
+
+<LessonProgress module="t05-nestjs" lesson="07-crud-relations" />

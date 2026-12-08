@@ -1,0 +1,275 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зведена шпаргалка по архітектурі, топ-помилки, наскрізна задача й чекліст навичок модуля."
+sidebar:
+  order: 10
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Тестування розподілених систем](/track/t12-architecture/09-testing-distributed/) та всі попередні уроки модуля.
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+### Моноліт і мікросервіси ([урок 1](/track/t12-architecture/01-monolith-microservices/))
+
+| Питання | Відповідь |
+|---|---|
+| Коли розділяти? | Багато команд, різне масштабування, стабільні межі, зріла експлуатація |
+| Чим платимо? | Мережею, частковими відмовами, відсутністю спільної транзакції, складним налагодженням |
+| Погана межа | Спільна БД, зміни одразу в кількох сервісах |
+| Стратегія тестів | Багато unit/компонентних, контракти, мало e2e |
+
+### Взаємодія ([урок 2](/track/t12-architecture/02-service-communication/))
+
+| Що | Як |
+|---|---|
+| Відповідь потрібна одразу | Синхронно (REST) з таймаутом |
+| Наслідок, що може почекати | Подія/черга |
+| Контракт | `zod`-схема, OpenAPI, consumer-driven тести |
+| Безпечна зміна | Додавай, не змінюй; expand and contract |
+
+### Черги ([урок 3](/track/t12-architecture/03-queues-bullmq/))
+
+```ts
+await queue.add('vote-cast', payload, {
+  jobId: payload.eventId,
+  attempts: 3,
+  backoff: { type: 'exponential', delay: 1000 },
+  removeOnFail: false,
+});
+```
+
+- `UnrecoverableError` — не повторювати безнадійне; `failed` або DLQ — не губити.
+- Тест: унікальна черга, короткий `backoff`, `expect.poll`, `finally` із `close()` і `obliterate()`.
+
+### Кеш ([урок 4](/track/t12-architecture/04-caching-redis/))
+
+- Cache-aside: `GET` -> miss -> БД -> `SET ... EX ttl`.
+- Запис: оновити БД, видалити сам ключ і похідні (списки); TTL лишити як страховку.
+- Кеш не має валити систему (fail open); ключ містить усе, що впливає на результат.
+
+### Логи ([урок 5](/track/t12-architecture/05-logging/))
+
+- JSON-рядки (`pino`), сталий `msg`, змінне — в полях, `redact` для секретів.
+- `correlationId`: заголовок -> `AsyncLocalStorage` -> логи -> payload черги -> воркер.
+
+### Метрики ([урок 6](/track/t12-architecture/06-metrics/))
+
+| Задача | PromQL / код |
+|---|---|
+| RPS | `sum(rate(http_requests_total[1m]))` |
+| Частка 5xx | `sum(rate(...{status=~"5.."}[5m])) / sum(rate(...[5m]))` |
+| p95 | `histogram_quantile(0.95, sum by (le) (rate(..._bucket[5m])))` |
+| Глибина черги | `Gauge` з `collect()` |
+
+RED для запитів, USE для ресурсів; мітки з обмеженою кардинальністю.
+
+### Трасування ([урок 7](/track/t12-architecture/07-tracing-otel/))
+
+- `OTEL_SERVICE_NAME`, `tracing` завантажується першим, експорт у Jaeger через OTLP.
+- Власний span: `startActiveSpan` + `end()` у `finally`; контекст у чергу — `propagation.inject/extract`.
+
+### Стійкість ([урок 8](/track/t12-architecture/08-resilience/))
+
+| Патерн | Коротко |
+|---|---|
+| Таймаут | `AbortSignal.timeout(ms)` на кожен вихідний виклик |
+| Retry | backoff + jitter + ліміт, лише тимчасові помилки й ідемпотентні операції |
+| Circuit breaker | closed -> open -> half-open; годинник ін'єктується для тестів |
+| Ідемпотентність | `Idempotency-Key` + унікальність у БД |
+
+### Тестування ([урок 9](/track/t12-architecture/09-testing-distributed/))
+
+- Тестуй на найнижчому повному рівні; e2e — критичні сценарії.
+- Контракт між сервісами, ін'єкція залежностей, `waitFor` замість `sleep`, унікальні дані на тест.
+
+### Діаграма всього разом
+
+```mermaid
+flowchart LR
+  Client --> API
+  API --> PG[(PostgreSQL)]
+  API <--> Cache[(Redis cache)]
+  API --> Q[(Redis queue)]
+  Q --> W[Worker]
+  W --> SMTP[Notification provider]
+  API -. /metrics .-> Prom[Prometheus] --> Graf[Grafana]
+  API -. OTLP .-> Jaeger
+  W -. OTLP .-> Jaeger
+```
+
+## Типові помилки модуля
+
+1. **Мікросервіси «бо модно»** замість модульного моноліту. Розділяй за болем.
+2. **Неформальні контракти.** Один зі способів: схема в коді + перевірка виробника.
+3. **`sleep` у тестах асинхронних систем.** Чекай умову (`expect.poll`, `waitFor`).
+4. **Спільна черга/кеш/дані між тестами.** Унікальні імена й прибирання.
+5. **`201` вважають «виконано».** Черга означає «поставлено»; результат — пізніше.
+6. **Обробник без ідемпотентності.** Дублікати при повторах.
+7. **Кеш без інвалідації похідних значень.** Списки й агрегати лишаються старими.
+8. **Логи без `correlationId` й із секретами.** Розслідування неможливе, а витік можливий.
+9. **Середнє замість перцентилів і мітки з id.** Метрики вводять в оману або «вбивають» Prometheus.
+10. **Retry без jitter, без ключа ідемпотентності й без таймаутів.** Посилює збій замість лікування.
+
+## Підсумкова практика
+
+Наскрізна задача: **«Сповіщення про голос з повним спостереженням»**. Ти збираєш усе, що вивчено, в одному
+сценарії й перевіряєш, що система поводиться правильно в погоду й у негоду.
+
+### 🟡 Крок 1: збери стек
+
+`docker compose up -d` піднімає `api`, `postgres`, `redis`, `prometheus`, `grafana`, `jaeger` (воркер — в процесі
+API або окремим сервісом).
+
+**Критерій готовності:** Targets у Prometheus — UP; у Grafana є dashboard; у Jaeger є сервіс `api`;
+`docker compose ps` показує всі сервіси як running/healthy.
+
+### 🟡 Крок 2: щасливий шлях
+
+Зроби `POST /votes` із заголовком `x-correlation-id: capstone-1`.
+
+**Критерій готовності (усе одночасно):**
+
+- у відповіді — той самий `x-correlation-id`;
+- у логах API й воркера — рядки з `capstone-1`;
+- у Jaeger один трейс містить HTTP-span і span воркера;
+- у Grafana видно +1 запит і зміну глибини черги;
+- сповіщення створено рівно одне.
+
+### 🟡 Крок 3: автоматизуй
+
+Напиши e2e-тест «голос -> сповіщення»: з `waitFor`, унікальними даними, перевіркою `correlationId` у відповіді й
+у записі сповіщення. Додай тест метрики (різниця лічильника) і тест контракту `VoteCast`.
+
+**Критерій готовності:** три тести зелені 10 разів поспіль, без `sleep`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який хелпер дозволяє чекати на сповіщення?
+2. Для метрики порівнюй `after - before`.
+3. Тест контракту — це `safeParse` проти схеми події з payload задачі.
+
+</details>
+
+### 🔴 Крок 4: сценарії збою
+
+Для кожного — гіпотеза, експеримент, спостереження (логи/метрики/трейс), висновок:
+
+1. **Redis (кеш і черга) вимкнено** -> голос має зберегтись; що зі сповіщенням?
+2. **Відправник сповіщень падає** -> 3 спроби, потім `failed`/DLQ; метрика `failed` зростає.
+3. **Дубль** `eventId` двічі -> одне сповіщення.
+4. **Повільна залежність** (затримка 3 с) -> таймаут, breaker відкривається, API лишається швидким.
+
+**Критерій готовності:** у `docs/architecture.md` — таблиця «збій -> поведінка -> як спостерігаємо -> який тест
+це покриває» із чотирма рядками й посиланнями на файли тестів; жодного сценарію без автоматичного тесту або
+чіткого пояснення, чому його не автоматизовано.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який інструмент підтверджує, що саме відбулось: лог, метрика чи трейс?
+2. Згадай урок про стійкість: хто повторює й де зупиняється?
+3. Для (1) використай `docker compose stop redis`, для (4) — `startMembersStub` із затримкою.
+
+</details>
+
+### 🔴 Крок 5: розслідування «наосліп»
+
+Попроси друга/нейромережу (або запусти скрипт) внести випадковий збій у систему, не кажучи тобі де (затримка в БД,
+помилка воркера, застарілий кеш). Знайди причину **лише за спостережуваністю**: метрики -> трейс -> логи. Опиши
+шлях розслідування.
+
+**Критерій готовності:** нотатка з послідовністю «симптом -> метрика -> трейс -> лог -> причина», де видно, який
+інструмент що підказав.
+
+## Чекліст: що я маю вміти після модуля
+
+- [ ] Я поясню, коли мікросервіси — біль, а не користь, і знаю ознаки поганих меж.
+- [ ] Я можу назвати режими відмов розподіленої системи й для кожного — тест чи спостереження.
+- [ ] Я описую контракти схемами й перевіряю їх на стороні виробника.
+- [ ] Я додаю чергу з ретраями (`attempts`, `backoff`), DLQ і тестую її поведінку без `sleep`.
+- [ ] Я розумію at-least-once й роблю обробники ідемпотентними.
+- [ ] Я кешую за cache-aside, знаю про інвалідацію похідних і тестую свіжість даних.
+- [ ] Я пишу структуровані логи з `correlationId`, який проходить через HTTP і чергу; секрети не логуються.
+- [ ] Я піднімаю Prometheus і Grafana, читаю RED-метрики й p95.
+- [ ] Я підключаю OpenTelemetry, дивлюсь трейс у Jaeger і знаходжу повільний span.
+- [ ] Я знаходжу причину збою за логами, метриками й трейсом.
+- [ ] Я застосовую таймаути, retry з jitter і circuit breaker та тестую їх без `sleep`.
+- [ ] Я використовую контрактні тести замість зв'язаних e2e й будую піраміду для розподіленої системи.
+- [ ] Я можу пояснити архітектуру `apps/api` за схемою в `docs/architecture.md`.
+
+## Міні-завдання для портфоліо
+
+Додай у `apps/api` фонову чергу (BullMQ) для сповіщень, структуровані логи з correlation id й тести
+асинхронної поведінки; опиши архітектуру в `docs/architecture.md`.
+
+Кроки:
+
+1. **Черга.** `redis` у `docker-compose.yml`, `Queue` + `Worker` (ін'єкція `send`), `attempts`/`backoff`, `jobId = eventId`,
+   політика збереження невдалих задач.
+2. **Логи.** `pino`, `redact`, middleware з `AsyncLocalStorage`, `correlationId` у payload задачі.
+3. **Тести.** Повтор після збоїв, остаточна відмова, ідемпотентність, наскрізний «голос -> сповіщення» з `waitFor`.
+4. **Спостережуваність (бонус до обов'язкового).** `/metrics`, Prometheus + Grafana, Jaeger; dashboard у
+   `observability/dashboards/`.
+5. **`docs/architecture.md`.** Розділи: огляд і діаграма; модульний моноліт (ADR); взаємодія й контракти; черга й політика
+   ретраїв; кеш; логи/метрики/трейси; стійкість; стратегія тестування; таблиця збоїв з кроку 4.
+6. **README.** Додай у README репозиторію команди: як підняти стек і як запустити тести черги.
+
+**Критерій готовності:** чистий клон репозиторію, `docker compose up -d` і команди з README дають робочий стек;
+тести проходять; `docs/architecture.md` читається без додаткових пояснень.
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Коли мікросервіси — біль, а не користь?** Одна мала команда, нечіткі межі, слабка експлуатаційна зрілість:
+   складність переходить у мережу без вигоди.
+2. **Як ти додаєш і тестуєш чергу з ретраями?** BullMQ із `attempts`/`backoff`, ін'єкція залежності для відправки,
+   інтеграційні тести з реальним Redis: повтор, остаточна відмова, ідемпотентність; очікування через poll.
+3. **Тест фонової обробки нестабільний. Що робиш?** Шукаю причину: чекаю час, а не умову; спільна черга/дані, готовність
+   сервісів; замінюю `sleep` на poll, роблю дані унікальними, вимірюю відсоток падінь.
+4. **Користувач повідомляє, що не отримав сповіщення. Як розслідуєш?** За correlation id знаходжу логи API й воркера,
+   дивлюсь метрики черги й `failed`, відкриваю трейс; визначаю, де обірвався ланцюжок.
+5. **Що таке кеш-інвалідація й чому вона складна?** Видалення/оновлення кешу при зміні даних; одна зміна зачіпає
+   кілька ключів (об'єкт, списки), можливі гонки; тому явна інвалідація плюс TTL.
+6. **Що таке ідемпотентність і де вона потрібна?** Повтор не змінює результат; в обробниках черг, `POST` із ключем,
+   платежах, повторах клієнтів.
+7. **Різниця між метриками, логами й трейсами?** Метрики — тренди; логи — деталі подій; трейси — шлях запиту.
+8. **Як тестувати circuit breaker?** Підмінений годинник і заглушка залежності: перевіряю переходи станів без очікування.
+9. **Що таке контрактні тести й коли вони кращі за e2e?** Перевіряють узгодженість між сервісами без піднімання всього
+   середовища; кращі за швидкістю, стабільністю й точністю діагностики.
+10. **З пасткою: «Метрика показує, що 99 % запитів успішні, отже, користувачі задоволені».** Ні: треба дивитись на
+    перцентилі затримки, критичні сценарії й помилки в хвості; успішні відповіді не гарантують правильного результату
+    фонової обробки.
+
+</TabItem>
+<TabItem label="English">
+
+1. **When are microservices more pain than gain?** One small team, fuzzy boundaries and low operational maturity:
+   complexity moves into the network with no payoff.
+2. **How do you add and test a queue with retries?** BullMQ with `attempts`/`backoff`, an injected sender, integration
+   tests with real Redis covering retry, final failure and idempotency; wait via polling.
+3. **A background-processing test is flaky. What do you do?** Find the cause: waiting on time instead of a condition,
+   shared queue or data, service readiness; replace sleeps with polling, make data unique, measure the failure rate.
+4. **A user says they never got a notification. How do you investigate?** Use the correlation id to find API and worker
+   logs, check queue and `failed` metrics, open the trace; identify where the chain broke.
+5. **What is cache invalidation and why is it hard?** Removing or updating cached data when the source changes; one write
+   touches several keys (object, lists) and races are possible, so use explicit invalidation plus a TTL.
+6. **What is idempotency and where is it needed?** Repeating gives the same result; in queue handlers, `POST` with a key,
+   payments and client retries.
+7. **Metrics vs logs vs traces?** Metrics show trends, logs show event details, traces show a request's path.
+8. **How do you test a circuit breaker?** An injected clock and a dependency stub: verify state transitions without waiting.
+9. **What are contract tests and when beat e2e?** They verify compatibility between services without a full environment;
+   better for speed, stability and diagnostic precision.
+10. **Trap: "The metric says 99% of requests succeed, so users are happy."** No: look at latency percentiles, critical
+    flows and tail errors; successful responses do not guarantee that background processing produced the right outcome.
+
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t12-architecture" lesson="10-cheatsheet" />

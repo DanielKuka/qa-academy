@@ -1,0 +1,398 @@
+---
+title: "Тригери й матриці: PR, push, schedule, matrix"
+description: "Ти керуєш тим, коли й скільки разів запускається пайплайн, і розмножуєш один job на кілька середовищ через matrix."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Основи: workflow, jobs, steps, runners, події](/track/t09-github-actions/01-actions-basics/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Сценарій перший: розробник відкрив PR, зробив ще три коміти — і пайплайн на 12 хвилин запустився чотири
+рази. Перші три результати нікому не потрібні, але вони займають runner-и й черги. Ще гірше: PR із правкою
+в `README.md` запускає повний набір UI-тестів.
+
+Сценарій другий: тест «тільки на Chromium» пройшов, а у Firefox і WebKit падає. Або сервіс має працювати на
+двох версіях Node. Писати три копії одного job-а — нісенітниця.
+
+Тригери відповідають на «**коли** запускати», матриця — на «**на чому** запускати». Разом вони дають швидкий
+і при цьому повний пайплайн.
+
+## Концепція
+
+### Події `push` і `pull_request`
+
+```yaml
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+```
+
+Різниця принципова:
+
+| Подія | Коли | Що тестується |
+|---|---|---|
+| `push` | у гілку (і в `main`) надійшов коміт | саме цей коміт |
+| `pull_request` | PR відкрито, оновлено, перевідкрито | результат **злиття** PR із цільовою гілкою |
+
+Звідси типовий патерн: `pull_request` — для перевірки змін, `push` лише на `main` — для «після злиття».
+Якщо слухати `push` на **всі** гілки й `pull_request` одночасно, кожен коміт у PR запускає пайплайн двічі.
+
+<Aside type="tip" title="Типи подій">
+`pull_request` за замовчуванням реагує на `opened`, `synchronize` (новий коміт) і `reopened`. Можна уточнити
+через `types:` — список значень дивись у документації «Events that trigger workflows».
+</Aside>
+
+### Фільтри: `branches` і `paths`
+
+```yaml
+on:
+  pull_request:
+    paths:
+      - 'apps/api/**'
+      - 'packages/framework/**'
+      - '.github/workflows/pr-check.yml'
+```
+
+Workflow запуститься, лише якщо PR чіпає ці шляхи. Є й дзеркальний `paths-ignore` (наприклад, `'**.md'`).
+Шаблони `*` і `**` працюють як glob. Аналогічно `branches` / `branches-ignore`.
+
+Пастка, яку розберемо в уроці про quality gates: якщо workflow із `paths` позначено **обов'язковим**
+перевіренням, а PR не зачепив ці шляхи, перевірка не запуститься й PR може «зависнути» в очікуванні.
+
+### `workflow_dispatch` із параметрами
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      browser:
+        description: 'Який браузер'
+        type: choice
+        options: [chromium, firefox, webkit]
+        default: chromium
+```
+
+У кроці значення читається як `${{ inputs.browser }}`:
+
+```yaml
+- run: npx playwright test --project=${{ inputs.browser }}
+```
+
+Кнопка **Run workflow** у вкладці Actions покаже форму. Зручно для «прожени цей набір на staging» без
+правки коду.
+
+<Aside type="caution" title="Підставляти input прямо в команду — небезпечно">
+`${{ inputs.x }}` вставляється в текст команди **до** запуску shell. Для довірених користувачів репозиторію це
+прийнятно, але з полями, що приходять ззовні (назва PR, текст коментаря), так робити не можна — див. урок про секрети й
+безпеку. Правильна форма: передати значення через `env` і читати `"$BROWSER"`.
+</Aside>
+
+### `schedule`: за розкладом
+
+```yaml
+on:
+  schedule:
+    - cron: '30 2 * * 1-5'   # 02:30 UTC, понеділок-п'ятниця
+```
+
+Формат cron: хвилина, година, день місяця, місяць, день тижня. Три факти, які ламають очікування:
+
+- час завжди **UTC**;
+- запуск може **запізнитись** на кілька (інколи десятків) хвилин у години піку — не розраховуй на точність до секунди;
+- розклад працює лише для workflow з **гілки за замовчуванням**.
+
+Детально нічні прогони розглянемо в окремому уроці; поки достатньо вміти додати розклад.
+
+### Скасування застарілих запусків: `concurrency`
+
+```yaml
+concurrency:
+  group: pr-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+```
+
+Усі запуски з однаковим `group` стають у чергу «по одному»; з `cancel-in-progress: true` новий скасовує
+попередній, ще не завершений. Для PR це рятує хвилини: після нового коміту результат старого нікому не цікавий.
+
+Не вмикай `cancel-in-progress` для job-ів, що **публікують** (deploy): скасований посередині деплой гірший за завершений.
+Для них залишай `false` або окрему групу.
+
+### Умови `if`
+
+```yaml
+steps:
+  - run: echo "лише на main"
+    if: github.ref == 'refs/heads/main'
+
+  - run: echo "лише на PR"
+    if: github.event_name == 'pull_request'
+```
+
+В `if` обгортка `${{ }}` не обов'язкова. Корисні функції статусу: `success()` (за замовчуванням),
+`failure()`, `always()`, `cancelled()`.
+
+### Matrix: один job — багато комбінацій
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+        browser: [chromium, firefox]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - run: npx playwright test --project=${{ matrix.browser }}
+```
+
+GitHub створює **декартів добуток**: 2 × 2 = 4 незалежні jobs, кожен зі своїми `matrix.node` і `matrix.browser`.
+У списку перевірок вони називаються на кшталт «test (20, chromium)». Версії Node в прикладі умовні: бери ті,
+які підтримує твій проєкт.
+
+#### `include` і `exclude`
+
+```yaml
+strategy:
+  matrix:
+    os: [ubuntu-latest, windows-latest]
+    browser: [chromium, firefox]
+    exclude:
+      - os: windows-latest
+        browser: firefox          # цю комбінацію не запускати
+    include:
+      - os: ubuntu-latest
+        browser: webkit           # додати окрему комбінацію
+```
+
+`exclude` викреслює комбінації з добутку, `include` додає нові (або дописує поля до наявних).
+
+#### `fail-fast` і `max-parallel`
+
+```yaml
+strategy:
+  fail-fast: false
+  max-parallel: 4
+  matrix:
+    browser: [chromium, firefox, webkit]
+```
+
+За замовчуванням `fail-fast: true`: щойно один job матриці впав, решта скасовуються. Для **тестів
+різних браузерів** це шкодить: ти хочеш побачити, у якому саме браузері падає, а не лише першу
+помилку. Тож для матриці тестів став `fail-fast: false`. `max-parallel` обмежує кількість одночасних jobs, якщо
+вони б'ють по спільному ресурсу.
+
+### Що класти в матрицю, а що ні
+
+| Добре | Погано |
+|---|---|
+| браузери, версії Node, ОС | кожен тест окремим job-ом |
+| набір середовищ (`staging`, `qa`) | величезний добуток із 40+ комбінацій |
+| shard-номери (урок про шардинг) | комбінації, які ніколи не змінюються |
+
+Кожен job платить «податок старту» (checkout, установка, кеш). Матриця множить і витрати, і хвилини квоти.
+
+## Типові помилки
+
+1. **`push` і `pull_request` на всі гілки одночасно** → кожен коміт у PR тестується двічі. Обмеж `push` гілкою `main`.
+2. **Немає `concurrency`** → черга застарілих запусків. Додай групу за `github.ref` з `cancel-in-progress: true`
+   (для перевірок, не для деплою).
+3. **Матриця тестів із `fail-fast` за замовчуванням** → падіння в одному браузері ховає результати інших.
+   Став `fail-fast: false`.
+4. **Cron «по Києву»** → розклад в UTC; влітку й узимку зсув різний. Розраховуй у UTC й документуй у коментарі.
+5. **`paths` без `.github/workflows/<файл>`** → зміна самого workflow не запускає його перевірку. Додавай власний файл до `paths`.
+6. **Незрозумілі назви матричних jobs** → у списку перевірок «test (1)». Задай `name: test (${{ matrix.browser }})`, щоб
+   було видно суть.
+
+## Документація та ресурси
+
+1. [Events that trigger workflows](https://docs.github.com/en/actions/using-workflows/events-that-trigger-workflows) —
+   усі події, `schedule`, `workflow_dispatch`. Якщо URL змінився, шукай назву сторінки на docs.github.com/en/actions.
+2. [Workflow syntax](https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions) — довідник `on`,
+   `strategy`, `concurrency`, `if`.
+3. [Running variations of jobs in a workflow](https://docs.github.com/en/actions/using-jobs/using-a-matrix-for-your-jobs) —
+   матриці з прикладами (якщо сторінка переїхала, знайди її пошуком по документації).
+4. [Playwright: Projects (браузери)](https://playwright.dev/docs/test-projects) — звідки беруться значення для `--project`.
+5. [crontab.guru](https://crontab.guru/) — перевірка cron-виразів.
+
+## Практика
+
+Усе — у портфоліо-репозиторії ([Портфоліо-проєкт](/track/portfolio/)).
+
+### 🟢 Розминка: прочитай cron
+
+Без запуску поясни: `0 6 * * *`, `*/15 * * * *`, `30 2 * * 1-5`. Перевір у crontab.guru.
+
+**Критерій готовності:** три пояснення словами «о котрій годині UTC і в які дні» збігаються з сайтом.
+
+<details>
+<summary>Підказки</summary>
+
+1. Скільки полів у cron-виразі і що означає кожне?
+2. Що означає `*/15` — «кожні 15 чого»?
+3. Дні тижня: 0 або 7 — неділя, 1 — понеділок.
+
+</details>
+
+### 🟡 Один запуск на PR
+
+Переробити `pr-check.yml` з минулого уроку: `push` лише на `main`, `pull_request` на `main`, `concurrency` зі скасуванням.
+Відкрий PR і зроби два швидкі коміти підряд.
+
+**Критерій готовності:** у вкладці Actions старий запуск має статус «Cancelled», актуальний — завершується; на кожен коміт
+PR є лише один запуск.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому `push` і `pull_request` одночасно дублюють запуски?
+2. Документація: `concurrency` → `cancel-in-progress`.
+3. `group: ${{ github.workflow }}-${{ github.ref }}` дає окрему групу для кожної гілки/PR.
+
+</details>
+
+### 🟡 Фільтр за шляхами
+
+Налаштуй так, щоб API-тести запускались лише при змінах у `apps/api/**` і в самому workflow-файлі. Зроби PR, що чіпає
+лише `README.md`.
+
+**Критерій готовності:** PR лише з README не створює запуску цього workflow; PR із правкою в `apps/api` — створює.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який ключ у `pull_request` відповідає за шляхи?
+2. Розділ «Workflow syntax» → `on.<push|pull_request>.paths`.
+3. `paths:` + список glob-шаблонів у лапках.
+
+</details>
+
+### 🟡 Матриця браузерів
+
+Запусти UI-тести (або хоча б `npx playwright test --list`, якщо UI-тестів поки мало) у матриці `chromium`, `firefox`, `webkit` з
+`fail-fast: false` і зрозумілим `name` для кожного job-а.
+
+**Критерій готовності:** у списку перевірок три окремі рядки з назвами браузерів; навмисне зламаний тест лише для
+одного проєкту не скасовує два інших.
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки Playwright знає, який браузер запускати, і як передати це з матриці?
+2. Playwright: сторінка Projects; GitHub: `strategy.matrix` й `jobs.<id>.name`.
+3. `strategy: { fail-fast: false, matrix: { browser: [...] } }` у блочному YAML і крок із `--project=${{ matrix.browser }}`.
+
+</details>
+
+### 🔴 Виклик: матриця з `include`/`exclude` і ручний запуск
+
+Додай `workflow_dispatch` з вибором браузера (`choice`) та матрицю ОС × браузер, де `exclude` прибирає непотрібну
+комбінацію, а `include` додає одну особливу. Розкажи (у `docs/ci-notes.md`), скільки jobs створюється і чому саме стільки.
+
+**Критерій готовності:** кількість jobs у запуску збігається з твоїм розрахунком; ручний запуск показує форму вибору.
+
+### У портфоліо
+
+- Оновлений `.github/workflows/pr-check.yml` із `concurrency`, правильними подіями й за потреби `paths`.
+- `.github/workflows/browsers.yml` — матриця браузерів із `fail-fast: false` та ручним запуском.
+- Абзац у `docs/ci-notes.md`: що тригерить який workflow і чому.
+
+## Самоперевірка
+
+<details>
+<summary>Чим `pull_request` відрізняється від `push` з точки зору того, що тестується?</summary>
+
+`push` тестує сам коміт. `pull_request` тестує результат злиття PR із цільовою гілкою, тобто те, що реально
+опиниться в `main`.
+</details>
+
+<details>
+<summary>Чому cron-розклад не завжди запускається вчасно, і в якому часовому поясі він працює?</summary>
+
+Час — завжди UTC. Запуск може затримуватись через навантаження на інфраструктуру GitHub, тому точності до хвилини
+розраховувати не варто.
+</details>
+
+<details>
+<summary>Скільки jobs створить матриця з двох значень `node` і трьох `browser` з одним `exclude`?</summary>
+
+2 × 3 = 6 мінус виключена комбінація (або кілька, якщо `exclude` збігається з кількома) → зазвичай 5. `include` додав би ще.
+</details>
+
+<details>
+<summary>Для чого `fail-fast: false` у матриці тестів?</summary>
+
+Щоб падіння однієї комбінації не скасовувало решту й ти бачив повну картину: у яких браузерах чи версіях
+проблема.
+</details>
+
+<details>
+<summary>Чому `cancel-in-progress` небезпечний для деплою?</summary>
+
+Скасований посередині деплой може залишити середовище в напівоновленому стані. Перевіряти й тестувати
+можна скасовувати, публікувати — краще дочекатись завершення.
+</details>
+
+<details>
+<summary>Чому розклад ніколи не спрацює з гілки, відмінної від `main`?</summary>
+
+`schedule` читається лише з workflow на гілці за замовчуванням. Зміни розкладу в feature-гілці не діють,
+доки не потраплять у default-гілку.
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+- Які події запускають workflow? Назвіть п'ять і коли кожну використовуєте.
+- Як зменшити кількість зайвих запусків на PR?
+- Для чого `concurrency` і чому її обережно застосовують до деплою?
+- Що таке matrix strategy? Як працюють `include` і `exclude`?
+- Що робить `fail-fast` і яке значення ви ставите для тестів у браузерах?
+- Як запускати пайплайн вручну з параметрами?
+- **З пасткою:** «Ми додали `paths: [apps/api/**]` до workflow, що є обов'язковою перевіркою. PR із правкою тільки в документації не зливається. Чому?» (Перевірка не запустилась, а required check чекає статусу. Рішення — окремий gate job без фільтра, див. урок про quality gates.)
+</TabItem>
+<TabItem label="English">
+- Which events can trigger a workflow? Name five and say when you would use each.
+- How do you cut down on unnecessary runs for a pull request?
+- What is `concurrency` for, and why be careful with it for deployments?
+- What is a matrix strategy? How do `include` and `exclude` work?
+- What does `fail-fast` do, and what value do you use for browser tests?
+- How do you run a workflow manually with parameters?
+- **Trap:** "We added `paths: [apps/api/**]` to a workflow that is a required check. A docs-only PR can't be merged. Why?" (The workflow never ran, so the required check never reports. Use a separate gate job without the filter; see the quality gates lesson.)
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Перевіряти PR | `pull_request` | `on: pull_request` |
+| Пост-злиття у main | `push` + `branches` | `branches: [main]` |
+| Лише при змінах у шляхах | `paths` | `paths: ['apps/api/**']` |
+| Ручний запуск із вибором | `workflow_dispatch.inputs` | `type: choice` |
+| Розклад (UTC) | `schedule.cron` | `cron: '0 2 * * *'` |
+| Скасувати застарілі запуски | `concurrency` | `cancel-in-progress: true` |
+| Матриця | `strategy.matrix` | `browser: [chromium, firefox]` |
+| Не скасовувати сусідні | `fail-fast` | `fail-fast: false` |
+| Умова на крок | `if` | `if: github.ref == 'refs/heads/main'` |
+
+**Золоті правила:**
+1. Один коміт у PR — один запуск (`concurrency` + розумні події).
+2. Матриця тестів — з `fail-fast: false` і зрозумілими іменами jobs.
+3. Cron — в UTC, лише з default-гілки, без претензій на точність до секунди.
+
+<LessonProgress module="t09-github-actions" lesson="02-triggers-matrix" />

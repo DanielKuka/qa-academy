@@ -1,0 +1,423 @@
+---
+title: "Playwright в Docker: офіційний образ, нюанси"
+description: "Ти запускаєш браузерні й API-тести Playwright в офіційному образі, синхронізуєш версії й розумієш, чому скріншоти залежать від ОС."
+sidebar:
+  order: 7
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Healthcheck, порядок старту, profiles і override](/track/t08-docker/06-healthchecks-profiles/) · [Стек «API + PostgreSQL + тести» в Compose](/track/t08-docker/05-app-db-tests-compose/) · [Playwright: архітектура](/track/t06-playwright-architecture/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Браузерні тести — найчутливіші до середовища. Типові історії:
+
+- Локально на macOS тест зелений, у CI на Linux червоний: інші шрифти, інший рендеринг, інші системні бібліотеки.
+- Візуальні порівняння (screenshots) «розʼїжджаються» на кілька пікселів між комп'ютерами колег.
+- У CI Chromium падає з незрозумілим `Target closed` або тихо «зависає», бо контейнеру не вистачило спільної пам'яті.
+- Встановлення браузерів і системних залежностей у кожному пайплайні займає хвилини.
+
+Офіційний образ Playwright розв'язує більшість цих проблем: усередині вже є потрібні браузери й системні бібліотеки, а
+середовище однакове для всіх.
+
+## Концепція
+
+### Що є в офіційному образі
+
+Playwright публікує Docker-образи з браузерами (Chromium, Firefox, WebKit) і всіма системними залежностями. Вони лежать у
+реєстрі Microsoft і мають теги за версією Playwright та дистрибутивом Ubuntu, наприклад:
+
+```text
+mcr.microsoft.com/playwright:v1.XX.0-noble
+```
+
+Тут `1.XX.0` — це умовне позначення: **підстав свою точну версію Playwright**, а список актуальних тегів і назви дистрибутивів
+перевір у сторінці Docker документації Playwright (вони змінюються з часом).
+
+Що важливо: образ містить **браузери та залежності, але не твій проєкт**. Свій код і npm-залежності ти додаєш у ньому сам.
+
+### Версія образу має збігатися з `@playwright/test`
+
+Кожна версія Playwright очікує **конкретні збірки браузерів**. Якщо пакет `@playwright/test` у проєкті версії A, а образ — версії B,
+Playwright не знайде очікуваний браузер і скаржиться на помилку виконуваного файлу, що не існує.
+
+Тому:
+
+1. Зафіксуй точну версію в `package.json` без `^`: `"@playwright/test": "1.XX.0"`.
+2. Бери образ з **тією самою** версією в тезі.
+3. Оновлюй обидва разом.
+
+Щоб не тримати версію в двох місцях, передавай її в Dockerfile як аргумент збірки:
+
+```dockerfile
+# Dockerfile.tests
+ARG PLAYWRIGHT_VERSION
+FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble
+
+WORKDIR /app
+ENV CI=true
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY . .
+
+CMD ["npx", "playwright", "test"]
+```
+
+`ARG` перед `FROM` дозволений саме для того, щоб параметризувати базовий образ. Compose передає його через `build.args`:
+
+```yaml
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.tests
+      args:
+        PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:?set by scripts/test-docker.ts}
+```
+
+А скрипт `test-docker.ts` читає версію з `package.json` і виставляє змінну середовища:
+
+```ts
+import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+
+interface PackageJson {
+  devDependencies?: Record<string, string>;
+}
+
+const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as PackageJson;
+const version = pkg.devDependencies?.['@playwright/test']?.replace(/^[^\d]*/, '');
+if (!version) {
+  throw new Error('Не знайдено @playwright/test у devDependencies');
+}
+
+function compose(...args: string[]): number {
+  const result = spawnSync('docker', ['compose', ...args], {
+    stdio: 'inherit',
+    env: { ...process.env, PLAYWRIGHT_VERSION: version },
+  });
+  return result.status ?? 1;
+}
+```
+
+`replace(/^[^\d]*/, '')` відкидає початкові `^`/`~`, якщо вони там є. Решта скрипта — як в уроці 05
+(`up`, `down -v`, `process.exit(code)`); якщо в `tests` є `profiles: ["test"]`, не забудь передати `--profile test` перед `up` і `-f docker-compose.yml` з уроку 06.
+
+### Зміни в Compose-сервісі `tests`
+
+```yaml
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.tests
+      args:
+        PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:?set by scripts/test-docker.ts}
+    init: true
+    ipc: host
+    profiles: ["test"]
+    environment:
+      BASE_URL: http://api:3000
+      CI: "true"
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./playwright-report:/app/playwright-report
+      - ./test-results:/app/test-results
+```
+
+Два нових ключі — це рекомендації з документації Playwright для Docker:
+
+- **`init: true`** — запускає крихітний init-процес як PID 1, який коректно збирає «зомбі»-процеси. Браузери породжують багато
+  дочірніх процесів; без init вони можуть накопичуватись.
+- **`ipc: host`** — спільна пам'ять хоста замість малої за замовчуванням. Chromium активно використовує shared memory, і з малим
+  `/dev/shm` падає. Альтернатива — збільшити `shm_size` для сервісу; перевір, що саме радить документація Playwright для твоєї версії.
+
+### Що тестуємо: API і UI
+
+У портфоліо два типи тестів:
+
+| Тип | Проти чого | Браузер |
+|---|---|---|
+| API | `http://api:3000` (твій NestJS) | Не потрібен |
+| UI | Фронтенд, який ти тестуєш (за потреби — зовнішній демо-сайт) | Потрібен |
+
+Для UI-тестів проти зовнішнього сайту контейнеру потрібен доступ в інтернет (за замовчуванням є). Для них зручна окрема змінна
+`UI_BASE_URL`. Розділяй їх у конфігу Playwright на **projects**, щоб запускати окремо:
+
+```ts
+// playwright.config.ts (фрагмент)
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  reporter: [['list'], ['html', { open: 'never' }]],
+  projects: [
+    {
+      name: 'api',
+      testMatch: /.*\.api\.spec\.ts/,
+      use: { baseURL: process.env.BASE_URL ?? 'http://localhost:3000' },
+    },
+    {
+      name: 'ui',
+      testMatch: /.*\.ui\.spec\.ts/,
+      use: { ...devices['Desktop Chrome'], baseURL: process.env.UI_BASE_URL },
+    },
+  ],
+});
+```
+
+У Compose команду сервісу можна перевизначити: `command: ["npx", "playwright", "test", "--project=api"]`, а для UI —
+`docker compose run --rm tests npx playwright test --project=ui`.
+
+### Headless, а не headed
+
+У контейнері немає екрана, тож браузер працює у **headless**-режимі (так за замовчуванням і запускає Playwright у CI). Бачити, що
+сталося, допомагають артефакти:
+
+```ts
+use: {
+  trace: 'retain-on-failure',
+  screenshot: 'only-on-failure',
+  video: 'retain-on-failure',
+}
+```
+
+Файли потрапляють у `test-results/` (змонтований на хост). Trace відкривається локально:
+`npx playwright show-trace test-results/.../trace.zip` — це основний інструмент розбору падінь, які сталися в контейнері.
+
+### Скріншоти й ОС: навіщо тестувати в Docker
+
+Візуальні порівняння (`toHaveScreenshot`) залежать від рендерингу шрифтів і системних бібліотек. Playwright навіть додає
+назву платформи до імені еталона (наприклад, `...-linux.png`, `...-darwin.png`). Еталон, створений на macOS, не збігається з
+рендерингом у Linux CI.
+
+Практична стратегія: **генерувати й оновлювати еталони лише в Docker** (той самий образ, що в CI):
+
+```sh
+docker compose run --rm tests npx playwright test --project=ui --update-snapshots
+```
+
+Тоді локальний прогін у контейнері й CI дають однаковий результат. Оновлені еталони потрапляють на хост, лише якщо каталог
+зі снепшотами змонтований як bind mount (наприклад, `./tests:/app/tests`); подумай, який шлях потрібно додати.
+
+### Права на файли
+
+У образі за замовчуванням працюють від root, тому файли, створені в bind mount на Linux, належать root. Варіанти: на Linux запускати
+з `user: "${UID}:${GID}"` (змінні треба експортувати), прибирати каталоги звітів перед прогоном, або на CI не звертати уваги.
+Docker Desktop (macOS/Windows) цю проблему згладжує. Також у образі є користувач `pwuser` для сценаріїв, де потрібен
+не-root (перевір деталі в документації Playwright).
+
+### Швидкість: чому саме образ
+
+Без офіційного образу в кожному пайплайні виконується `npx playwright install --with-deps`: це завантаження сотень мегабайтів
+браузерів і системних пакетів. Образ завантажується один раз і кешується раннером; у модулі про CI ми використаємо його для
+ще швидших прогонів і шардингу (`--shard=1/3`).
+
+### Збірка власного образу: коли й навіщо
+
+Іноді офіційного образу замало (потрібні додаткові шрифти, інструменти, сертифікати). Тоді береш його як базу й додаєш свої шари — так само, як
+у `Dockerfile.tests`. Не ставай «з нуля» на `node:slim` для браузерних тестів, якщо немає вагомої причини: системних залежностей
+браузерів багато, і підтримувати їх самому дорого.
+
+## Типові помилки
+
+1. **Версія образу не збігається з `@playwright/test`.** Помилка `Executable doesn't exist`. Фіксуй версію без `^` і передавай її в
+   образ (через `ARG`).
+2. **Немає `ipc: host`/`init: true`.** Chromium випадково падає або зависає, особливо на важких сторінках. Додай обидва.
+3. **Еталони скріншотів створені на хості (macOS/Windows).** У CI вони не збігаються. Оновлюй лише в тому ж образі.
+4. **Запуск `npx playwright install` в образі «про всяк випадок».** Зайве: браузери вже в образі; ти даремно збільшуєш час і ризик розбіжності версій.
+5. **Запуск headed-режиму в контейнері.** Немає дисплея; використовуй headless і артефакти (trace, video, screenshots).
+6. **Звіти не потрапляють на хост.** Забули bind mount або запустили `run` без нього; артефакти зникли разом із контейнером.
+7. **Тести UI в Docker звертаються до `localhost` фронтенда.** Усередині контейнера це він сам; адреса фронтенда має бути іменем сервісу або
+   зовнішнім URL.
+
+## Документація та ресурси
+
+1. [Playwright: Docker](https://playwright.dev/docs/docker) — образи, теги, рекомендації `--init`/`--ipc=host`, користувач для запуску.
+2. [Playwright: Trace Viewer](https://playwright.dev/docs/trace-viewer) — як розбирати падіння, що сталися в контейнері.
+3. [Playwright: Visual comparisons](https://playwright.dev/docs/test-snapshots) — чому еталони залежать від платформи.
+4. [Playwright: Continuous Integration](https://playwright.dev/docs/ci) — загальні рекомендації щодо CI (знадобиться в модулі про GitHub Actions).
+5. [Dockerfile reference: ARG](https://docs.docker.com/reference/dockerfile/#arg) — як працює `ARG` перед `FROM`.
+
+## Практика
+
+🟢 **Розминка: офіційний образ.**
+Дізнайся точну версію `@playwright/test` у проєкті (`npm ls @playwright/test`), прибери `^` у `package.json`. Завантаж образ відповідної версії
+й виконай у ньому `npx playwright --version`.
+*Критерій готовності:* версія в терміналі контейнера дорівнює версії в `package.json`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де саме в імені образу закодована версія Playwright?
+2. Сторінка Docker документації Playwright: приклад `docker run`.
+3. Фрагмент: `docker run --rm mcr.microsoft.com/playwright:v1.XX.0-noble npx playwright --version` (підстав свою версію).
+
+</details>
+
+🟡 **Основне: Dockerfile.tests на офіційному образі.**
+Перепиши `Dockerfile.tests` із `ARG PLAYWRIGHT_VERSION`, онови `scripts/test-docker.ts`, щоб версія читалась із `package.json`, і додай `init`/`ipc`
+до сервісу `tests`.
+*Критерій готовності:* `npm run test:docker` запускає API-тести в новому образі й повертає 0; навмисно змінивши версію в Dockerfile
+на іншу, ти отримуєш помилку про відсутній браузер (для UI-тесту) — і повертаєш назад.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому `ARG` треба оголосити до першого `FROM`?
+2. Dockerfile reference: розділ про `ARG` і `FROM`.
+3. Фрагмент: `FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble`.
+
+</details>
+
+🟡 **Основне: UI-проєкт і артефакти.**
+Додай у конфіг `ui`-project, один простий UI-тест (проти демо-сайту, який ти вже тестував у модулі про Playwright) і артефакти
+`trace`/`screenshot`/`video` на падінні. Запусти в контейнері й зламай тест навмисно.
+*Критерій готовності:* після падіння на хості є `test-results/...` з trace; `npx playwright show-trace` відкриває його й видно кроки тесту.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який механізм виносить `test-results` на хост?
+2. Playwright: Trace Viewer, опції `use.trace`.
+3. Фрагмент: `trace: 'retain-on-failure'`.
+
+</details>
+
+🟡 **Основне: скріншот-тест в одному середовищі.**
+Напиши тест із `toHaveScreenshot` для якоїсь сторінки. Створи еталон **в контейнері** (`--update-snapshots`), потім повтори прогін у контейнері — тест проходить.
+Спробуй згенерувати еталон локально (без Docker) і порівняти.
+*Критерій готовності:* у нотатках — що змінилось (ім'я файлу з платформою, різниця пікселів) і чому ти робиш еталони лише в Docker.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що змінюється між macOS і Linux при рендерингу тексту?
+2. Playwright: Visual comparisons.
+3. Фрагмент: `await expect(page).toHaveScreenshot('home.png');`.
+
+</details>
+
+🔴 **Виклик: збірка без зайвого.**
+Порівняй час першої та повторної збірки `tests`-образу (кеш), розмір образу, і час прогону API-тестів у ньому проти запуску без Docker.
+Знайди два способи скоротити час (наприклад, порядок шарів, `.dockerignore`, `cache mount` для npm). Застосуй їх.
+*Критерій готовності:* таблиця «варіант → час збірки → розмір → час прогону»; обґрунтування одного висновку на 3–4 речення.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що змінюється в кожному запуску: залежності чи код тестів?
+2. Урок про Dockerfile: порядок шарів і кеш.
+3. Фрагмент: `RUN --mount=type=cache,target=/root/.npm npm ci`.
+
+</details>
+
+### У портфоліо
+
+- Оновлений `Dockerfile.tests` (офіційний образ Playwright, версія через `ARG`) і сервіс `tests` з `init` та `ipc`.
+- `scripts/test-docker.ts`, що читає версію Playwright з `package.json`.
+- У `docs/docker-notes.md` — розділ «Playwright в Docker»: правило «версія образу = версія пакета» і чому еталони скріншотів генеруються лише в контейнері.
+
+## Самоперевірка
+
+<details>
+<summary>Чому версія образу Playwright має збігатись із версією `@playwright/test`?</summary>
+
+Кожна версія очікує свої збірки браузерів; при розбіжності Playwright не знаходить браузер і падає з помилкою про відсутній виконуваний файл.
+
+</details>
+
+<details>
+<summary>Що містить офіційний образ, а чого не містить?</summary>
+
+Містить браузери й системні залежності. Не містить твого проєкту та його npm-залежностей: їх треба додати (`npm ci`).
+
+</details>
+
+<details>
+<summary>Навіщо `ipc: host` і `init: true`?</summary>
+
+`ipc: host` дає Chromium достатньо спільної пам'яті; `init: true` додає init-процес, що прибирає «зомбі»-процеси браузера.
+
+</details>
+
+<details>
+<summary>Чому скріншот-еталони треба генерувати в тому самому середовищі, де вони перевіряються?</summary>
+
+Рендеринг шрифтів і бібліотек залежить від ОС, і еталон з іншої платформи не збігається пікселі в піксель.
+
+</details>
+
+<details>
+<summary>Як розбирати падіння, що сталось у контейнері, якщо там немає екрана?</summary>
+
+Через артефакти: trace, скріншоти, відео в `test-results`, винесені на хост bind mount-ом; trace відкривається в Trace Viewer.
+
+</details>
+
+<details>
+<summary>Навіщо `ARG` перед `FROM`?</summary>
+
+Щоб параметризувати базовий образ (наприклад, версію Playwright) значенням, переданим під час збірки.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чому запускати Playwright у Docker?** Однакове середовище, швидкий старт без встановлення браузерів, стабільні скріншоти між машинами й CI.
+2. **Які нюанси запуску Chromium у контейнері?** Спільна пам'ять (`ipc: host`/`shm_size`), init-процес, headless, права користувача.
+3. **Як узгодити версії Playwright і образу?** Точна версія в `package.json` і та сама в тегу образу (наприклад, через `ARG`).
+4. **Як дістати артефакти (звіти, trace) з контейнера?** Bind mount каталогів `playwright-report` і `test-results` або артефакти CI.
+5. **Як підтримувати візуальні еталони?** Генерувати й оновлювати лише в контейнері, що відповідає середовищу CI.
+6. **Питання з пасткою:** «Тест зелений у Docker, а локально скріншот не збігається — баг у застосунку?» Швидше за все, різниця
+   в рендерингу між платформами, а не баг.
+7. **Питання з пасткою:** «Чому б не встановити браузери в `node:slim` самому?» Можна, але треба підтримувати системні залежності й
+   відповідність версій; офіційний образ робить це за тебе.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Why run Playwright in Docker?** A consistent environment, no per-run browser installation, and stable screenshots
+   between machines and CI.
+2. **What should you watch out for when running Chromium in a container?** Shared memory (`ipc: host` or `shm_size`), an
+   init process, headless mode and file ownership.
+3. **How do you keep the Playwright package and the Docker image in sync?** Pin the exact version in `package.json` and
+   use the same version in the image tag, e.g. through a build argument.
+4. **How do you get reports and traces out of the container?** Bind-mount the report and result directories or upload
+   them as CI artifacts.
+5. **How do you manage visual baselines?** Generate and update them only inside the container that matches CI.
+6. **Trap: "The screenshot test passes in Docker but fails on my laptop; is it an app bug?"** More likely a rendering
+   difference between platforms, not a defect.
+7. **Trap: "Why not install browsers on a plain Node image myself?"** You can, but you must maintain system
+   dependencies and version alignment; the official image does that for you.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Офіційний образ | тег = версія пакета | `mcr.microsoft.com/playwright:v1.XX.0-noble` |
+| Версія в образі | `ARG` перед `FROM` | `ARG PLAYWRIGHT_VERSION` → `FROM ...:v${PLAYWRIGHT_VERSION}-noble` |
+| Pin версії | без `^` | `"@playwright/test": "1.XX.0"` |
+| Стабільний Chromium | Compose | `init: true` · `ipc: host` |
+| Лише API-тести | project | `npx playwright test --project=api` |
+| Оновити еталони | у контейнері | `docker compose run --rm tests npx playwright test --update-snapshots` |
+| Артефакти на падінні | `use` | `trace: 'retain-on-failure'` |
+| Відкрити trace | CLI | `npx playwright show-trace trace.zip` |
+| Звіти на хост | bind mount | `./playwright-report:/app/playwright-report` |
+
+**Золоті правила:**
+1. Версія образу = версія `@playwright/test`; фіксуй обидві й оновлюй разом.
+2. Візуальні еталони живуть у контейнері, а не на ноутбуці.
+3. У контейнері немає екрана: діагностуй через trace, скріншоти й відео, винесені на хост.
+
+<LessonProgress module="t08-docker" lesson="07-playwright-docker" />

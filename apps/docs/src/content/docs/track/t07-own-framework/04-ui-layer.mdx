@@ -1,0 +1,383 @@
+---
+title: "Шар UI: компоненти, сторінки, потоки (flows)"
+description: "Ти збудуєш шар ui із трьох рівнів: components, pages і flows, і підключиш його до тестів через fixtures."
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Шар API](/track/t07-own-framework/03-api-client-layer/) · [Page Object: межі відповідальності](/track/t06-playwright-architecture/02-page-object/) · [Локатори й web-first assertions](/track/t06-playwright-architecture/01-recap-locators/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+- Дизайнер змінив картку фільму: кнопка «Проголосувати» тепер усередині меню. У 25 тестах є `page.click('.card button.vote')`, і всі червоні. Правити треба один компонент, а не 25 тестів — але лише якщо компонент існує.
+- Тест «голосування» складається з 14 рядків кліків. Через місяць ніхто не розуміє, що він перевіряє, і сценарій «проголосувати» скопійований у шість файлів.
+- Page Object розрісся до 600 рядків: у ньому і шапка, і таблиця, і модальні вікна, і логін.
+
+У модулі T06 ти вже писав Page Object. Тут ми додаємо два рівні, які роблять шар масштабованим: **компоненти** (повторювані шматки екрана) і **flows** (бізнес-дії, що проходять кілька екранів).
+
+## Концепція
+
+### Три рівні шару ui
+
+```text
+flows       "Проголосувати за фільм"   — що хоче користувач
+pages       EventPage, LoginPage       — що вміє екран
+components  Toast, MovieCard, NavBar   — що вміє шматок екрана
+```
+
+| Рівень | Відповідає на питання | Знає про |
+|---|---|---|
+| **Component** | «Як працювати з цим віджетом?» | свій кореневий елемент |
+| **Page** | «Що можна зробити на цій сторінці?» | URL, компоненти сторінки |
+| **Flow** | «Який бізнес-результат?» | кілька сторінок, порядок кроків |
+
+Залежності йдуть вниз: flow використовує pages, page використовує components. Ніколи навпаки.
+
+### Правило перше: компонент має кореневий Locator
+
+Картка фільму зустрічається на кількох сторінках і у списку по кілька штук. Тому компонент **не шукає себе сам по сторінці** — йому віддають кореневий `Locator`, і всі внутрішні пошуки йдуть від нього:
+
+```ts
+// src/ui/components/component.ts
+import type { Locator } from '@playwright/test';
+
+export abstract class Component {
+  constructor(protected readonly root: Locator) {}
+}
+```
+
+```ts
+// src/ui/components/movie-card.ts
+import type { Locator } from '@playwright/test';
+import { Component } from './component';
+
+export class MovieCard extends Component {
+  get title(): Locator {
+    return this.root.getByRole('heading');
+  }
+  get voteButton(): Locator {
+    return this.root.getByRole('button', { name: 'Vote' });
+  }
+  get voteCount(): Locator {
+    return this.root.getByTestId('vote-count');
+  }
+
+  async vote(): Promise<void> {
+    await this.voteButton.click();
+  }
+}
+```
+
+```ts
+// src/ui/components/toast.ts
+import type { Locator } from '@playwright/test';
+import { Component } from './component';
+
+export class Toast extends Component {
+  get message(): Locator {
+    return this.root;
+  }
+}
+```
+
+Чому гетери повертають `Locator`, а не значення? Бо `Locator` **лінивий** і має auto-wait: перевірка `await expect(card.voteCount).toHaveText('1')` сама чекатиме. Якщо гетер повертає `string` (`await locator.textContent()`), ти втрачаєш очікування і отримуєш флейки.
+
+### Правило друге: сторінка збирає компоненти й дає дії
+
+```ts
+// src/ui/pages/event.page.ts
+import type { Locator, Page } from '@playwright/test';
+import { MovieCard } from '../components/movie-card';
+import { Toast } from '../components/toast';
+
+export class EventPage {
+  readonly toast: Toast;
+  readonly heading: Locator;
+
+  constructor(private readonly page: Page) {
+    this.toast = new Toast(page.getByRole('status'));
+    this.heading = page.getByRole('heading', { level: 1 });
+  }
+
+  async open(eventId: string): Promise<void> {
+    await this.page.goto(`/events/${eventId}`);
+  }
+
+  movieCard(title: string): MovieCard {
+    const root = this.page.getByRole('listitem').filter({ hasText: title });
+    return new MovieCard(root);
+  }
+}
+```
+
+Що тут важливо:
+
+- **Селектори живуть тільки тут і в компонентах.** Тест не бачить `getByRole('listitem')`.
+- `movieCard(title)` — метод, що створює компонент для конкретного фільму; не `getAllMovieCards()[2]`, бо «третій у списку» ламається при зміні порядку.
+- Маршрути й назви ролей у прикладі умовні: підлаштуй під свій застосунок.
+
+<Aside type="tip" title="Пріоритет локаторів">
+Спершу `getByRole` (так бачить сторінку користувач і асистивні технології), потім `getByLabel`/`getByText`, і лише коли жодне не підходить — `getByTestId`. Для `getByTestId` атрибут задається в конфігу: `use: { testIdAttribute: 'data-testid' }` (це значення за замовчуванням, але явно — зрозуміліше).
+</Aside>
+
+### Правило третє: перевірки — у тестах
+
+Спірне питання: чи можуть Page Object містити `expect`? У нашому фреймворку відповідь така:
+
+| Що | Де |
+|---|---|
+| Локатори, дії (`click`, `fill`, `open`) | page/component |
+| Умови й порівняння (`expect`) | тест |
+| Складна «перевірка стану екрана», що повторюється | метод-«assert» у page — **як виняток**, з назвою `expect…` |
+
+Причина: тест, у якому видно `expect`, сам розповідає, що перевіряється. Якщо перевірки сховані в методах сторінки, тест перетворюється на послідовність викликів, а при падінні складно зрозуміти «що очікувалось».
+
+### Flows: бізнес-дії
+
+Flow — клас або функція, що виражає **намір користувача**, а не послідовність кліків:
+
+```ts
+// src/ui/flows/voting.flow.ts
+import type { EventPage } from '../pages/event.page';
+
+export class VotingFlow {
+  constructor(private readonly eventPage: EventPage) {}
+
+  async voteForMovie(eventId: string, movieTitle: string): Promise<void> {
+    await this.eventPage.open(eventId);
+    await this.eventPage.movieCard(movieTitle).vote();
+  }
+}
+```
+
+Flow корисний, коли:
+
+- сценарій повторюється в багатьох тестах («залогінитись», «проголосувати», «створити подію через форму»);
+- він проходить **кілька сторінок**;
+- хочеш, щоб тест читався як історія.
+
+Flow **не** потрібен для одного кліка: `eventPage.movieCard(t).vote()` вже достатньо виразний. Не створюй flow «про всяк випадок».
+
+### Логін: UI-потік і швидкий шлях
+
+Окремо про автентифікацію. Є два шляхи:
+
+| Шлях | Коли |
+|---|---|
+| **UI-логін** (flow `LoginFlow`) | коли саме логін є предметом тесту |
+| **storageState / API-логін** | у всіх інших тестах: швидко й стабільно (див. [Авторизація: storageState](/track/t06-playwright-architecture/06-auth-storage-state/)) |
+
+Тест на форму логіну лишається повільним UI-тестом; тести голосування не повинні проходити форму вдруго й вдруге.
+
+### Збирання через fixtures
+
+```ts
+// src/fixtures/index.ts (фрагмент)
+import { EventPage } from '../ui/pages/event.page';
+import { VotingFlow } from '../ui/flows/voting.flow';
+
+type UiFixtures = { eventPage: EventPage; voting: VotingFlow };
+
+export const test = base.extend<{ config: FrameworkConfig; api: ApiClients } & UiFixtures>({
+  // ...config, api з попереднього уроку
+  eventPage: async ({ page }, use) => use(new EventPage(page)),
+  voting: async ({ eventPage }, use) => use(new VotingFlow(eventPage)),
+});
+```
+
+Fixtures залежать одна від одної (`voting` бере `eventPage`), і Playwright сам створює тільки ті, які тест запросив. Тест:
+
+```ts
+test('member can vote for a movie @ui', async ({ api, voting, eventPage }) => {
+  const event = await api.events.create({ title: 'Friday movie night', startsAt: '2030-01-01T19:00:00.000Z' });
+
+  await voting.voteForMovie(event.id, 'Arrival');
+
+  await expect(eventPage.movieCard('Arrival').voteCount).toHaveText('1');
+});
+```
+
+Зверни увагу: **дані створені через API** (швидко, надійно), перевірка — через UI. Так тест перевіряє саме голосування, а не форму створення події.
+
+### Скільки абстракції достатньо
+
+Зручна евристика: **спочатку тест без flows**. Коли той самий набір із 3–4 кроків з'являється втретє — виділяй flow. Компонент виділяй, коли шматок екрана зустрічається на кількох сторінках або кілька разів на одній (список карток).
+
+## Типові помилки
+
+1. **Page Object-«комбайн».** Вся сторінка в одному класі на 500 рядків. Рішення: виділяй компоненти за візуальними блоками; клас сторінки — лише збирання й навігація.
+2. **Селектори в тестах.** `page.locator('.btn-primary')` у `*.spec.ts`. Рішення: тест викликає тільки методи page/component/flow.
+3. **Методи, що повертають `string` замість `Locator`.** Втрачається auto-wait, з'являються `waitForTimeout`. Рішення: віддавай `Locator`, перевіряй `await expect(locator)...`.
+4. **Індекс замість змісту.** `cards.nth(2)`. Порядок зміниться — тест перевірятиме не те. Рішення: `filter({ hasText })` або `getByRole` з назвою.
+5. **UI-логін у кожному тесті.** Повільно і дублює точку відмови. Рішення: storageState або API-логін; UI-логін — лише в тесті форми.
+6. **Flow, що ховає перевірку.** `voteAndCheckCount()` — ім'я каже «і», а тест уже не показує, що очікується. Рішення: flow виконує дію, тест перевіряє результат.
+
+## Документація та ресурси
+
+- [Playwright: Page object models](https://playwright.dev/docs/pom) — офіційний підхід до Page Object, порівняй зі своїм.
+- [Playwright: Locators](https://playwright.dev/docs/locators) — пріоритет локаторів, `filter`, `getByRole`.
+- [Playwright: Test fixtures](https://playwright.dev/docs/test-fixtures) — як fixtures залежать одна від одної.
+- [Playwright: Best practices](https://playwright.dev/docs/best-practices) — що Playwright радить щодо стабільних тестів.
+- [Martin Fowler: Page Object](https://martinfowler.com/bliki/PageObject.html) — короткий опис ідеї та її меж.
+
+## Практика
+
+Для практики використай UI власного застосунку (якщо його ще немає) або будь-який публічний демо-сайт; тема «клуб переглядів» лише приклад.
+
+### 🟢 Розминка: перший компонент
+
+**Що зробити.** Обери повторюваний шматок екрана (картка, рядок таблиці, модальне вікно, тост) і зроби для нього клас-компонент із кореневим `Locator` і 2–3 гетерами.
+
+**Критерій готовності.** Клас лежить у `src/ui/components/`, у ньому немає `page.` (лише `this.root`), і `npm run typecheck` проходить.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що отримає конструктор замість `Page`, щоб компонент можна було повторно використати для різних екземплярів?
+2. Playwright: `locator.getByRole(...)` викликається на будь-якому `Locator`, не лише на `page`.
+3. `new MovieCard(page.getByRole('listitem').filter({ hasText: 'Arrival' }))`.
+
+</details>
+
+### 🟡 Основне: сторінка з компонентами
+
+**Що зробити.** Побудуй 2 сторінки (наприклад, `LoginPage` і `EventPage`) з використанням компонентів, методом `open()` і без жодних `expect` усередині. Додай fixtures для них.
+
+**Критерій готовності.** Тест, що відкриває сторінку й перевіряє заголовок, не містить жодного селектора або URL; `grep -R "locator(" tests/` порожній.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який відносний шлях передати в `page.goto`, якщо в конфігу заданий `baseURL`?
+2. Playwright docs: «Fixtures» → fixture, що залежить від fixture `page`.
+3. `eventPage: async ({ page }, use) => use(new EventPage(page))`.
+
+</details>
+
+### 🟡 Основне: flow і тест «API → UI»
+
+**Що зробити.** Створи один flow (голосування, оформлення замовлення тощо), використай його в тесті, де дані готуються через API, а результат перевіряється в UI.
+
+**Критерій готовності.** Тест має 3–6 рядків, читається як історія, не містить кроків на кшталт `click`, і запускається з `npx playwright test --grep @ui`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який шар «дешевше» використати для підготовки даних, а який — для перевірки того, що бачить користувач?
+2. Playwright: `--grep` фільтрує за текстом назви тесту (теги — окремий урок).
+3. Передавай у flow id події, яку повернув `api.events.create`.
+
+</details>
+
+### 🔴 Виклик: стійкість до змін
+
+**Що зробити.** Навмисно зміни розмітку свого застосунку (наприклад, перейменуй кнопку чи перенеси її у вкладений елемент) і виправ **лише** компонент.
+
+**Критерій готовності.** Кількість змінених файлів — один (компонент); усі UI-тести знову зелені. Запиши в `docs/architecture-notes.md` 3 речення, що це демонструє.
+
+<details>
+<summary>Підказки</summary>
+
+1. Якщо довелось правити тести, який рівень не втримав селектор?
+2. Playwright: `getByRole` з `name` і `exact`; `getByTestId` як запасний варіант.
+3. Якщо змінити розмітку складно, скористайся власним фронтендом із модуля NestJS або локальною копією демо-сторінки.
+
+</details>
+
+### У портфоліо
+
+- `src/ui/components`, `src/ui/pages`, `src/ui/flows` з `index.ts`.
+- Fixtures для сторінок і flows.
+- Мінімум 2 UI-тести та 1 комбінований «API → UI».
+
+## Самоперевірка
+
+<details>
+<summary>Чим компонент відрізняється від сторінки?</summary>
+
+Компонент — шматок екрана з власним кореневим `Locator`, що може траплятись багато разів і на різних сторінках. Сторінка — екран із URL, що збирає компоненти й навігацію.
+
+</details>
+
+<details>
+<summary>Навіщо гетери повертають `Locator`, а не `string`?</summary>
+
+`Locator` лінивий і має auto-wait, тож `expect(locator)` чекає потрібного стану. Рядок «заморожує» значення в момент читання і породжує флейки.
+
+</details>
+
+<details>
+<summary>Де мають бути `expect`: у сторінках чи в тестах?</summary>
+
+За замовчуванням у тестах: тоді сценарій видно повністю. Допустимі лише рідкісні й явно названі методи-перевірки в сторінці для складного повторюваного стану.
+
+</details>
+
+<details>
+<summary>Коли потрібен flow?</summary>
+
+Коли бізнес-дія повторюється в багатьох тестах і проходить кілька кроків або сторінок. Для одного кліка flow зайвий.
+
+</details>
+
+<details>
+<summary>Чому для підготовки даних краще API, а не UI?</summary>
+
+Швидше, стабільніше й не змішує предмет тесту з підготовкою: якщо форма створення зламана, тест голосування не повинен падати.
+
+</details>
+
+<details>
+<summary>Чому `nth(2)` — погана ідея?</summary>
+
+Порядок елементів змінюється, і тест мовчки перевіряє не той елемент. Краще знаходити за змістом або роллю з назвою.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чим Page Object відрізняється від Component Object?** Page — екран з URL; component — повторюваний шматок, що отримує кореневий локатор і не знає, де знаходиться.
+2. **Що таке flow і чим він відрізняється від методу Page Object?** Flow виражає бізнес-намір і може проходити кілька сторінок; метод сторінки — дія на одному екрані.
+3. **Де ти пишеш assertions і чому?** У тестах, щоб сценарій був прозорий; сторінки дають локатори й дії.
+4. **Як зробити UI-тести стійкими до змін верстки?** Локатори за роллю й доступним ім'ям, інкапсуляція в компонентах, `data-testid` як запасний варіант, відсутність індексів.
+5. **Як ти прискорюєш UI-набір?** Дані й авторизація через API/storageState, UI лише для того, що є предметом перевірки.
+6. **Пастка: «Чи треба для кожної сторінки базовий клас `BasePage` із 30 методами?»** Ні: великі базові класи — це «комбайн» під іншою назвою. Композиція з компонентів краща за глибоке наслідування.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How is a Page Object different from a Component Object?** A page is a screen with a URL; a component is a reusable piece that receives a root locator and does not care where it lives.
+2. **What is a flow and how does it differ from a page method?** A flow expresses a business intent and may span several pages; a page method is one action on one screen.
+3. **Where do you put assertions and why?** In tests, so the scenario is fully visible; pages expose locators and actions.
+4. **How do you make UI tests resilient to markup changes?** Role and accessible-name locators, encapsulation in components, `data-testid` as a fallback, no index-based selection.
+5. **How do you speed up a UI suite?** Prepare data and authentication through the API or storage state, use the UI only for what is under test.
+6. **Trap: "Should every page extend a `BasePage` with 30 helper methods?"** No. A fat base class is the same "god object" in disguise. Prefer composition of small components over deep inheritance.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Компонент | клас із `root: Locator` | `new MovieCard(rootLocator)` |
+| Елемент у межах root | `root.getBy…` | `this.root.getByRole('button', { name: 'Vote' })` |
+| Знайти за змістом | `filter` | `getByRole('listitem').filter({ hasText: t })` |
+| Складати залежності | fixture від fixture | `voting: async ({ eventPage }, use) => ...` |
+| Підготувати дані | через API | `await api.events.create(...)` |
+| Перевірка | web-first | `await expect(card.voteCount).toHaveText('1')` |
+
+**Золоті правила**
+
+1. Селектори — лише в components і pages.
+2. Гетери віддають `Locator`, перевірки — у тесті.
+3. Flow для бізнес-дій, що повторюються; не створюй «про запас».
+
+<LessonProgress module="t07-own-framework" lesson="04-ui-layer" />

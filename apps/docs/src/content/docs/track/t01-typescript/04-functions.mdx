@@ -1,0 +1,377 @@
+---
+title: "Типізація функцій: параметри, callback, overloads"
+description: "Після уроку ти типізуватимеш параметри й результат функцій, описуватимеш типи callback і розумітимеш, коли потрібні overloads."
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Об'єкти: interface і type, optional, readonly](/track/t01-typescript/03-objects-interfaces/) · [Функції](/modules/01-javascript/05-functions/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Тестовий фреймворк — це здебільшого функції: хелпери, фабрики тестових даних, обгортки над запитами.
+
+- Хелпер `createMember(overrides)` викликають у 80 тестах. Поле `overrides` змінили, а старі виклики
+  лишились. Без типів помилки вилізуть лише в прогоні, з типами — у редакторі.
+- Утиліта `retry(fn, times)` приймає функцію. Якщо тип `fn` не описаний, туди можна передати
+  що завгодно, навіть число.
+
+Типи функцій — це «договір»: що функція приймає й що віддає.
+
+## Концепція
+
+### Параметри й тип результату
+
+```ts
+function add(a: number, b: number): number {
+  return a + b;
+}
+
+const total = add(2, 3);   // total: number
+add(2);                    // помилка: бракує аргументу
+add(2, '3');               // помилка: рядок замість числа
+```
+
+- Параметри **завжди анотуємо**.
+- Тип після дужок (`: number`) — **тип результату** (return type). TS виведе його сам, але для
+  експортованих функцій його варто писати: це зафіксований контракт, що не зміниться випадково.
+
+Стрілочна функція — так само:
+
+```ts
+const double = (n: number): number => n * 2;
+```
+
+### Необов'язкові параметри і значення за замовчуванням
+
+```ts
+function greet(name: string, greeting?: string): string {
+  return `${greeting ?? 'Привіт'}, ${name}`;
+}
+
+function retries(count: number = 3): number {
+  return count;
+}
+```
+
+- `greeting?: string` — параметр можна пропустити, усередині він `string | undefined`.
+- `count: number = 3` — є значення за замовчуванням; тип виводиться (можна писати `count = 3`).
+- Необов'язкові параметри йдуть **після** обов'язкових.
+
+### Rest-параметри
+
+```ts
+function sum(...nums: number[]): number {
+  return nums.reduce((acc, n) => acc + n, 0);
+}
+
+sum(1, 2, 3);
+```
+
+### `void` і `never`
+
+```ts
+function log(message: string): void {
+  console.log(message);       // нічого не повертає
+}
+
+function fail(message: string): never {
+  throw new Error(message);   // ніколи не завершується нормально
+}
+```
+
+### Параметр — об'єкт (рекомендований стиль)
+
+Коли параметрів більше двох, передавай один об'єкт: порядок не плутається, а виклик читабельніший.
+
+```ts
+interface CreateVoteInput {
+  movieId: number;
+  memberId: number;
+  value: number;
+  comment?: string;
+}
+
+function createVote({ movieId, memberId, value, comment = '' }: CreateVoteInput) {
+  return { movieId, memberId, value, comment };
+}
+
+createVote({ movieId: 1, memberId: 2, value: 5 });
+```
+
+Це стандартний шаблон для фабрик тестових даних. Зверни увагу: **тип** описує входи, а в
+деструктуризації ми одразу задаємо значення за замовчуванням.
+
+### Типи функцій: callback
+
+Функція може бути параметром. Її тип записують як **сигнатуру**:
+
+```ts
+type Predicate = (value: number) => boolean;
+
+function filterNumbers(items: number[], keep: Predicate): number[] {
+  return items.filter(keep);
+}
+
+filterNumbers([1, 2, 3, 4], (n) => n % 2 === 0);   // [2, 4]
+```
+
+Читай: «функція, що приймає `number` і повертає `boolean`». Зверни увагу: у виклику параметр `n` **без анотації**,
+бо TS бере його тип зі `Predicate`. Це називають **контекстною типізацією** (contextual typing).
+
+Callback для асинхронної функції:
+
+```ts
+type Action = () => Promise<void>;
+
+async function runTwice(action: Action): Promise<void> {
+  await action();
+  await action();
+}
+```
+
+(Про `Promise` детально — у [уроці про async](/track/t01-typescript/08-async-ts/).)
+
+### Функція як значення в об'єкті
+
+```ts
+interface Logger {
+  info(message: string): void;
+  error: (message: string, cause?: unknown) => void;
+}
+```
+
+Обидва записи (метод і поле-функція) допустимі; відмінність тонка, на практиці обирай один стиль.
+
+### Overloads: кілька сигнатур однієї функції
+
+Іноді функція по-різному поводиться залежно від вхідних типів і **повертає різні типи**.
+
+```ts
+function parseId(value: string): number;
+function parseId(value: number): string;
+function parseId(value: string | number): number | string {
+  return typeof value === 'string' ? Number(value) : String(value);
+}
+
+const a = parseId('42');   // number
+const b = parseId(42);     // string
+```
+
+Перші два рядки — **overload-сигнатури** (те, що бачать викликачі); третя — **реалізація**
+(її ззовні не видно). Без overloads результатом було б `number | string`, і довелось би щоразу звужувати.
+
+<Aside type="tip" title="Overloads — не перше, що брати">
+Часто простіше написати дві окремі функції (`parseStringId`, `formatNumericId`) або скористатись
+generics (наступний урок). Overloads потрібні, коли API має бути «єдиною функцією». Не зловживай.
+</Aside>
+
+### Узгодженість: параметри callback
+
+JS дозволяє викликати callback з меншою кількістю параметрів, ніж їх передають:
+
+```ts
+[1, 2, 3].map((n) => n * 2);       // ок, індекс і масив ігноруються
+```
+
+А от навпаки — вимагати більше, ніж дають, не можна:
+
+```ts
+type Handler = (a: string) => void;
+const h: Handler = (a, b) => {};   // помилка: handler вимагає 2 параметри
+```
+
+### `this` і стрілкові функції (коротко)
+
+Стрілкові функції не мають власного `this`, тому в callback усередині класів і хелперів їх безпечніше
+використовувати. Детальніше — у [уроці про класи](/track/t01-typescript/10-classes-modules/).
+
+## Типові помилки
+
+1. **Параметр без типу.** З `strict` — помилка `noImplicitAny`. Анотуй завжди.
+2. **Забули `return` на одній із гілок.** Тип результату стає `T | undefined`. Увімкнений
+   `noImplicitReturns` це покаже.
+3. **Багато позиційних параметрів.** `createVote(1, 2, 5, 'ok', true)` — що є що? Передавай об'єкт.
+4. **Тип callback — `Function` або `any`.** `Function` дозволяє будь-які аргументи. Описуй сигнатуру `(x: T) => R`.
+5. **Overload без узгодженої реалізації.** Реалізація має бути сумісна з усіма сигнатурами; перевір на практиці.
+6. **Не вказують тип результату в експортованій функції.** Зміна реалізації тихо змінює контракт для всіх викликачів.
+
+## Документація та ресурси
+
+1. [TypeScript Handbook: More on Functions](https://www.typescriptlang.org/docs/handbook/2/functions.html) — головна сторінка: типи функцій, optional, rest, overloads.
+2. [TypeScript Handbook: Everyday Types](https://www.typescriptlang.org/docs/handbook/2/everyday-types.html) — розділ про функції (параметри, return type).
+3. [MDN: Functions](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Functions) — нагадування про JS-частину.
+4. [TypeScript Cheat Sheets](https://www.typescriptlang.org/cheatsheets) — довідка.
+
+## Практика
+
+### 🟢 Розминка: перша типізована функція
+
+Напиши `average(numbers: number[]): number`, що повертає середнє. Подумай, що робити з порожнім масивом (для
+простоти поверни `0`).
+
+**Готово, коли:** `average([4, 5, 3])` дає `4`, `average(['a'])` не компілюється, а при наведенні курсора видно тип результату `number`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод масиву згортає його до одного значення?
+2. MDN: `Array.prototype.reduce`.
+3. `numbers.reduce((acc, n) => acc + n, 0) / numbers.length`
+
+</details>
+
+### 🟡 Основне: фабрика тестових даних
+
+Напиши `createMember(overrides?: Partial<Member>)`, що повертає `Member` із типовими значеннями, поверх яких накладено `overrides`.
+(Про `Partial` докладно в [уроці про utility types](/track/t01-typescript/06-utility-types/); зараз достатньо знати, що це «усі поля необов'язкові».)
+
+Виклич без аргументів, з одним полем, зі зайвим полем (останнє має не компілюватись).
+
+**Готово, коли:** три виклики працюють/не працюють саме так, як очікується.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який синтаксис «взяти об'єкт і поверх нього накласти інший»?
+2. MDN: spread у літералах об'єктів; Handbook: `Partial`.
+3. `return { id: 1, name: 'Оля', email: 'a@b.test', ...overrides };`
+
+</details>
+
+### 🟡 Основне: callback
+
+Напиши функцію без generics: `findFirstNumber(items: number[], predicate: Predicate): number | undefined`.
+Не використовуй `Array.prototype.find`; напиши цикл самостійно. Виклич її так, щоб знайти перше парне число й перше
+число більше 100.
+
+**Готово, коли:** для відсутнього значення функція повертає `undefined`, а тип результату `number | undefined` змушує тебе перевіряти результат перед використанням.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що має робити цикл, щойно знайдено підходящий елемент?
+2. MDN: `for...of`, `return` у циклі.
+3. `for (const item of items) { if (predicate(item)) return item; }`
+
+</details>
+
+### 🔴 Виклик: `retry` для нестабільних операцій
+
+Напиши `retry(action: () => Promise<boolean>, attempts: number): Promise<boolean>`, що викликає `action` до
+`attempts` разів, поки не отримає `true`. Перевір на «флейковій» функції, що повертає `true` лише з третьої спроби.
+(Це спрощена версія; узагальнену `retry<T>` ти напишеш після уроку про generics.)
+
+**Готово, коли:** на флейковій функції `retry(..., 3)` повертає `true`, а `retry(..., 2)` — `false`; помилка типу
+(наприклад, передати синхронну функцію) ловиться компілятором.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який цикл підходить, коли кількість повторень обмежена? Де в ньому потрібен `await`?
+2. MDN: `async function`, `await` у циклі.
+3. `for (let i = 0; i < attempts; i++) { if (await action()) return true; } return false;`
+
+</details>
+
+### У портфоліо
+
+- `src/utils/retry.ts` (поки що проста версія) з експортованою типізованою функцією.
+- `src/test-data/member.ts` із `createMember`.
+
+## Самоперевірка
+
+<details>
+<summary>Навіщо явно вказувати тип результату експортованої функції?</summary>
+
+Щоб контракт не змінювався випадково разом з реалізацією; помилка вилізе в самій функції, а не у викликачів.
+
+</details>
+
+<details>
+<summary>Чим `void` відрізняється від `never`?</summary>
+
+`void` — функція повертається, але без значення. `never` — функція ніколи не повертається нормально (кидає помилку або нескінченний цикл).
+
+</details>
+
+<details>
+<summary>Чому параметр callback у `filterNumbers(items, (n) => ...)` не потребує анотації?</summary>
+
+Через контекстну типізацію: TS бере тип `n` з описаного типу callback.
+
+</details>
+
+<details>
+<summary>Коли краще передавати об'єкт замість кількох параметрів?</summary>
+
+Коли параметрів більше двох або вони однакових типів: порядок не плутається, виклик самодокументований.
+
+</details>
+
+<details>
+<summary>Для чого overloads?</summary>
+
+Щоб різним вхідним типам відповідали різні типи результату в межах однієї функції, без звуження після виклику.
+
+</details>
+
+<details>
+<summary>Чому `Function` як тип параметра — погана ідея?</summary>
+
+Не описує аргументи й результат: компілятор не перевірить ні виклик, ні використання результату.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як типізувати callback?** Сигнатурою: `(value: T) => R`, зазвичай через `type` або прямо в параметрі.
+2. **Що таке контекстна типізація?** Виведення типів параметрів функції з контексту, де вона передана.
+3. **Як зробити параметр необов'язковим?** `?` або значення за замовчуванням.
+4. **Для чого `never`?** Для функцій, що не повертаються, і для перевірки вичерпності в `switch`.
+5. **Overloads чи union у параметрі?** Overloads — коли тип результату залежить від типу входу; інакше простіше union або generics.
+6. **З пасткою: чи можна передати `(a, b) => ...` туди, де чекають `(a) => ...`?** Ні: callback не може вимагати
+   більше параметрів, ніж йому дадуть. Навпаки — можна, менше параметрів допускається.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you type a callback?** With a signature: `(value: T) => R`, usually via a `type` alias or inline.
+2. **What is contextual typing?** Inferring a function's parameter types from where it is passed.
+3. **How do you make a parameter optional?** Use `?` or a default value.
+4. **What is `never` for?** Functions that never return normally, and exhaustiveness checks in `switch`.
+5. **Overloads or a union parameter?** Overloads when the return type depends on the input type; otherwise a
+   union or generics is simpler.
+6. **Trap: can you pass `(a, b) => ...` where `(a) => ...` is expected?** No: a callback can't require more
+   parameters than it will receive. The opposite direction is fine.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Синтаксис |
+|---|---|
+| Параметри й результат | `function f(a: number): string` |
+| Стрілка | `const f = (a: number): string => ...` |
+| Необов'язковий / за замовчуванням | `(a?: number)` / `(a = 3)` |
+| Rest | `(...xs: number[])` |
+| Тип callback | `type Fn = (x: number) => boolean` |
+| Async callback | `() => Promise<void>` |
+| Об'єкт-параметр | `function f({ a, b }: Input)` |
+| Overload | кілька рядків `function f(...): X;` + реалізація |
+
+**Золоті правила**
+
+1. Анотуй параметри; результат — у публічних функціях.
+2. Більше двох параметрів — передавай об'єкт.
+3. Callback описуй сигнатурою, а не `Function`.
+
+<LessonProgress module="t01-typescript" lesson="04-functions" />

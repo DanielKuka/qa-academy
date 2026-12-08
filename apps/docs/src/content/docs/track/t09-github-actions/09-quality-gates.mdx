@@ -1,0 +1,362 @@
+---
+title: "Quality gates: branch protection, обов’язкові перевірки"
+description: "Ти робиш так, щоб код із червоними тестами фізично не міг потрапити в main: налаштовуєш branch protection або rulesets і required checks."
+sidebar:
+  order: 9
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Reusable workflows і composite actions](/track/t09-github-actions/08-reusable-workflows/) · [Pull request на GitHub](/modules/10-git-teamwork/) · [Code review тестового коду](/modules/10-git-teamwork/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+У тебе є чудовий PR-пайплайн. Але в п'ятницю ввечері розробник, який поспішає, натискає «Merge» на PR із червоною
+перевіркою: «це флейк, я знаю». Через годину `main` зламаний, а в понеділок усі гілки наслідують поламане.
+
+Тест, який можна проігнорувати, — це рекомендація, а не контроль якості. **Quality gate** (ворота якості) — це механізм,
+що **технічно** не пускає зміну далі, поки умови не виконані. Це місце, де QA-процес стає частиною інструмента, а не
+домовленістю.
+
+## Концепція
+
+### Що таке quality gate
+
+Gate — умова, яку зміна має пройти, щоб потрапити в захищену гілку. Типовий набір:
+
+| Умова | Приклад |
+|---|---|
+| Зелені автоматичні перевірки | lint + unit + API-тести пройшли |
+| Рев'ю | мінімум одне схвалення |
+| Актуальність | гілка не відстає від `main` |
+| Розмова | усі коментарі рев'ю закриті |
+| Власники коду | зміни в тестовій інфраструктурі схвалює відповідальний (CODEOWNERS) |
+
+Мета: `main` **завжди** у стані, з якого можна зробити реліз.
+
+### Branch protection rule
+
+Налаштовується в Settings → Branches (або через Rulesets, див. нижче). Ключові опції для QA-процесу:
+
+- **Require a pull request before merging** — прямий push у `main` заборонено;
+- **Require status checks to pass before merging** — вибір **обов'язкових перевірок** (required checks);
+- **Require branches to be up to date before merging** — перевірки мають пройти на актуальній базі;
+- **Require approvals** — кількість схвалень;
+- **Require conversation resolution** — всі треди рев'ю закриті;
+- **Do not allow bypassing the settings** / включити правила й для адміністраторів — щоб правило діяло й для власників репозиторію.
+
+Назви опцій в інтерфейсі можуть трохи відрізнятися: орієнтуйся на сенс і перевір актуальний вигляд у документації.
+
+<Aside type="note" title="Приватні репозиторії та тарифи">
+Захист гілок у публічних репозиторіях доступний безкоштовно. Для приватних частину можливостей обмежено тарифом: перевір
+актуальні умови в документації GitHub.
+</Aside>
+
+### Rulesets: сучасна альтернатива
+
+**Rulesets** — новіший механізм (Settings → Rules → Rulesets): правила можна застосовувати до кількох гілок за шаблоном,
+в режимі «лише оцінка» (evaluate) перед вмиканням, і складати кілька наборів правил. Концепції ті самі: вимагати PR,
+статус-перевірки, схвалення. Вибір між branch protection і rulesets — на твій розсуд; у портфоліо достатньо будь-якого,
+головне розуміти принцип.
+
+### Required status checks: як працює вибір
+
+Обов'язкова перевірка прив'язується до **імені перевірки** (job name), яке видно внизу PR. Не до workflow, а саме до
+імені job-а (для reusable або матриці — до повного імені, наприклад `test (chromium)`).
+
+Практично:
+
+1. Workflow має хоч раз **запуститись**, щоб його job з'явився у списку для вибору.
+2. Обираєш його в «Require status checks to pass».
+3. Тепер кнопка Merge заблокована, поки статус не `success` (пропущений `skipped` теж вважається пройденим).
+
+Якщо перейменуєш job — стара обов'язкова перевірка «зникне», а нова не обрана: gate мовчки відкриється. Тож
+**змінюючи імена job-ів, оновлюй налаштування захисту**.
+
+### Gate-job: одна перевірка замість п'яти
+
+Матриця з 12 job-ів — це 12 імен у налаштуваннях, які змінюються разом із матрицею. Елегантніше: один
+підсумковий job, що збирає результат решти, і саме **його** робимо обов'язковим.
+
+```yaml
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "lint"
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - run: echo "shard ${{ matrix.shard }}"
+
+  gate:
+    name: PR gate
+    if: ${{ always() }}
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any needed job failed or was cancelled
+        run: |
+          echo "lint: ${{ needs.lint.result }}"
+          echo "test: ${{ needs.test.result }}"
+          [ "${{ needs.lint.result }}" = "success" ] && [ "${{ needs.test.result }}" = "success" ]
+```
+
+Розбір:
+
+- `needs: [lint, test]` — gate чекає всіх;
+- `if: ${{ always() }}` — **критично**: без цього при падінні залежного job-а gate буде `skipped`, а skipped
+  вважається пройденим, і ворота відкриваються!
+- `needs.<id>.result` — підсумок job-а: `success`, `failure`, `cancelled`, `skipped`;
+- крок завершується ненульовим кодом, якщо хоч один не `success`.
+
+Тепер у required checks лише `PR gate`: додавати чи перейменовувати shard-и можна вільно.
+
+<Aside type="caution" title="Skipped проходить як успіх">
+Job зі статусом `skipped` (через `needs` на впалий job чи умову `if`) **задовольняє** вимогу required check. Тому gate
+обов'язково має `if: always()` і сам явно перевіряє результати залежностей.
+</Aside>
+
+### Пастка зі `paths` і обов'язковими перевірками
+
+Урок 2 застерігав: якщо workflow із фільтром `paths` обов'язковий, а PR не зачепив ці шляхи, workflow не стартує, статус
+не з'являється, і PR вічно «очікує перевірку». Рішення:
+
+- або прибрати фільтр `paths` з workflow і зробити фільтрацію **всередині** (крок вирішує, чи пропускати роботу),
+  лишивши сам gate-job завжди запущеним;
+- або використати окремий «порожній» workflow із тим самим іменем job-а, що завжди успішний для інших шляхів.
+
+Перший варіант простіший і надійніший.
+
+### Рев'ю й CODEOWNERS
+
+Файл `.github/CODEOWNERS` призначає відповідальних за шляхи:
+
+```text
+# Тестова інфраструктура схвалюється власником
+/.github/workflows/   @your-github-login
+/packages/framework/  @your-github-login
+```
+
+Разом з опцією «Require review from Code Owners» зміна у вказаних шляхах не зіллється без схвалення власника. Для
+робочих команд це спосіб захистити **сам пайплайн** від випадкової правки: змінити workflow, щоб «обійти» gate, теж має
+потребувати рев'ю. Для одиночного портфоліо власником можеш бути ти сам, а потренуватись на механіці.
+
+### Мерж-черга (merge queue)
+
+У завантажених репозиторіях PR-и, що проходять перевірку окремо, можуть разом зламати `main`. **Merge queue** збирає
+PR-и в чергу й перевіряє їх у комбінації. Для цього workflow має слухати подію `merge_group`:
+
+```yaml
+on:
+  pull_request:
+  merge_group:
+```
+
+Для навчального проєкту це перебір, але знати термін і навіщо він потрібен — частина лексикону Senior.
+
+### Що робити з флейками й адмінами
+
+Gate не повинен ставати «воротами, які всі обходять». Якщо через нестабільний тест доводиться постійно
+перезапускати перевірку, **чини причину** (quarantine/ремонт тесту), а не знімай обов'язковість. Право
+обходити правила залиш мінімальній групі, і кожен обхід має лишати слід (issue з поясненням).
+
+### Перевірка, що gate справді працює
+
+Налаштування захисту легко зробити «для галочки». Завжди перевіряй **негативним тестом**:
+
+1. Відкрий PR із навмисно червоним тестом.
+2. Переконайся, що кнопка Merge заблокована («Required statuses must pass»).
+3. Спробуй `git push origin main` напряму: має бути відмова.
+4. Виправ тест, дочекайся зеленого, перевір, що merge став доступний.
+
+Це те саме, що й тест на тест: gate — програмна система, яку теж треба перевірити.
+
+## Типові помилки
+
+1. **Захист налаштований, але required check не обрано** → merge доступний при червоному. Перевір негативним PR.
+2. **Gate-job без `if: always()`** → при падінні залежностей gate `skipped` і вважається пройденим. Додай `always()` і перевіряй `needs.*.result`.
+3. **Обов'язковою зроблено перевірку з `paths`** → PR поза цими шляхами завис. Використай gate-job без фільтра.
+4. **Перейменували job і не оновили налаштування** → стара обов'язкова перевірка «зникла». Оновлюй захист разом із YAML.
+5. **Правило не діє на адміністраторів** → власник усе одно зливає червоне. Увімкни застосування правил і до адмінів.
+6. **Постійний «Re-run» через флейки** → gate перетворюється на лотерею. Карантинь і лагодь тести; не відключай gate.
+
+## Документація та ресурси
+
+1. [About protected branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches) —
+   опції захисту й required status checks.
+2. [About rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) — сучасна альтернатива.
+3. [About code owners](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners) — синтаксис `CODEOWNERS`.
+4. [Managing a merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) — для знайомства з поняттям.
+5. [Workflow syntax: needs і контекст needs](https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions) — довідник `needs`.
+
+Якщо якусь сторінку переїхали, знайди її за назвою через пошук на docs.github.com.
+
+## Практика
+
+Працюй у портфоліо-репозиторії ([Портфоліо-проєкт](/track/portfolio/)). Налаштування захисту виконуються в Settings
+репозиторію (потрібні права власника).
+
+### 🟢 Розминка: прочитай статус
+
+Відкрий свій PR і запиши, як називаються всі перевірки внизу сторінки (повні імена). Яка з них мала б бути обов'язковою?
+
+**Критерій готовності:** у `docs/ci-notes.md` — список імен перевірок і обґрунтування вибору одного-двох обов'язкових.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме «видно» налаштуванню захисту: назву workflow чи job-а?
+2. Блок Checks внизу PR.
+3. Чи має сенс вимагати кожен shard окремо, якщо є підсумковий job?
+
+</details>
+
+### 🟡 Основне: gate-job
+
+Додай до PR-workflow job `PR gate` з `needs`, `if: always()` та перевіркою `needs.*.result`.
+
+**Критерій готовності:** якщо один із залежних job-ів червоний, `PR gate` теж червоний (а не `skipped`); якщо всі зелені, він зелений.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який статус отримує job із `needs`, якщо залежність упала й немає `always()`?
+2. Контекст `needs` і поле `result`.
+3. Крок із `[ "${{ needs.test.result }}" = "success" ]` повертає ненульовий код, якщо умова хибна.
+
+</details>
+
+### 🟡 Основне: захист `main`
+
+Налаштуй branch protection (або ruleset) для `main`: потрібен PR, обов'язкова перевірка `PR gate`, гілка актуальна, правила
+діють і для адмінів.
+
+**Критерій готовності:** `git push origin main` напряму відхиляється; PR із червоним тестом не має активної кнопки Merge.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому workflow має хоч раз виконатись перед тим, як з'явиться у списку обов'язкових перевірок?
+2. Документація «About protected branches».
+3. Для тестування захисту створи нову гілку з навмисно зламаним тестом і відкрий PR.
+
+</details>
+
+### 🟡 Основне: негативний тест gate
+
+Задокументуй у `docs/` чотири кроки перевірки з розділу «Перевірка, що gate справді працює» зі скриншотом або описом результатів.
+
+**Критерій готовності:** кожен крок має «очікувалось / фактично»; на червоному PR merge заблоковано.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що ти очікуєш побачити на кнопці Merge?
+2. Повідомлення «Required statuses must pass before merging» чи подібне.
+3. Скриншот не повинен містити приватних даних.
+
+</details>
+
+### 🔴 Виклик: CODEOWNERS для пайплайну
+
+Додай `.github/CODEOWNERS`, що закриває `.github/workflows/` та конфіг тестів. Увімкни «Require review from Code Owners». Поясни, чому
+правка workflow мусить мати рев'ю навіть від автора тестів.
+
+**Критерій готовності:** PR, що чіпає `.github/workflows/`, просить рев'ю власника; у `docs/ci-notes.md` — 3–4 речення про
+ризик «обхід gate через зміну самого workflow».
+
+### У портфоліо
+
+- Job `PR gate` у PR-workflow та налаштований захист `main` (опиши налаштування в `docs/ci-notes.md`, бо їх немає в коді).
+- `docs/quality-gates.md`: які ворота діють, кому дозволено обхід і як перевірити gate негативним тестом.
+- За бажанням — `.github/CODEOWNERS`.
+
+## Самоперевірка
+
+<details>
+<summary>Що таке quality gate і навіщо він технічно, а не «за домовленістю»?</summary>
+
+Це автоматична умова, без якої зміна не потрапляє в захищену гілку. Домовленість можна проігнорувати в поспіху;
+технічне обмеження — ні.
+</details>
+
+<details>
+<summary>До чого прив'язується required status check: до workflow чи до job-а?</summary>
+
+До імені перевірки, тобто job-а (для матриці — повного імені). Перейменування job-а без оновлення налаштувань відкриває gate.
+</details>
+
+<details>
+<summary>Чому gate-job потребує `if: always()`?</summary>
+
+Якщо залежність упала, а `always()` немає, gate буде `skipped`, а skipped вважається пройденим для required check. З `always()`
+gate виконується і сам завершується помилкою.
+</details>
+
+<details>
+<summary>Чому required check із фільтром `paths` небезпечний?</summary>
+
+PR, що не зачепив шляхи, не запускає workflow, статус не зʼявляється, merge залишається заблокованим. Роби gate-job без фільтра.
+</details>
+
+<details>
+<summary>Як переконатись, що захист справді працює?</summary>
+
+Негативним тестом: PR із червоним тестом не зливається, прямий push у `main` відхиляється, після виправлення merge стає доступним.
+</details>
+
+<details>
+<summary>Навіщо CODEOWNERS для `.github/workflows/`?</summary>
+
+Щоб gate не можна було обійти, змінивши сам workflow: правка пайплайну потребує рев'ю відповідального.
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+- Як ви гарантуєте, що зміна з червоними тестами не потрапить у `main`?
+- Що таке required status checks і як їх вибирають?
+- Для чого підсумковий gate-job у матриці?
+- Чим branch protection відрізняється від rulesets?
+- Що таке CODEOWNERS і як він пов'язаний із якістю?
+- Що ви робите з нестабільним тестом, який блокує merge?
+- **З пасткою:** «Gate-job із `needs` на всі тести зелений, хоча один shard упав. Як таке можливо?» (Скоріше за все, gate без `if: always()` отримав `skipped`, що вважається пройденим, або перевіряє лише деякі залежності. Потрібні `always()` і явна перевірка `needs.*.result`.)
+</TabItem>
+<TabItem label="English">
+- How do you guarantee that a change with failing tests can't reach `main`?
+- What are required status checks and how are they selected?
+- Why add a summary gate job to a matrix?
+- How do branch protection and rulesets differ?
+- What is CODEOWNERS and how does it relate to quality?
+- What do you do with a flaky test that blocks merging?
+- **Trap:** "The gate job with `needs` on all test jobs is green even though one shard failed. How is that possible?" (Most likely the gate had no `if: always()`, so it was `skipped`, which counts as passing, or it only checks some of its dependencies. You need `always()` and explicit checks of `needs.*.result`.)
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Заборонити push у main | branch protection / ruleset | «Require a pull request» |
+| Блокувати червоне | required status checks | обрати job `PR gate` |
+| Свіжа база | опція | «Require branches to be up to date» |
+| Одна обов'язкова перевірка | gate-job | `needs: [lint, test]` + `if: always()` |
+| Результат залежності | контекст | `needs.test.result` |
+| Захист пайплайну | CODEOWNERS | `/.github/workflows/ @login` |
+| Merge queue | подія | `on: merge_group` |
+| Перевірка захисту | негативний PR | червоний тест → Merge заблоковано |
+
+**Золоті правила:**
+1. Gate = технічна заборона, а не домовленість; перевіряй її негативним тестом.
+2. Обов'язкова — одна підсумкова перевірка без `paths`, з `if: always()`.
+3. Флейк лікуй, а не обходь: gate, який усі обходять, гірший за відсутність gate.
+
+<LessonProgress module="t09-github-actions" lesson="09-quality-gates" />

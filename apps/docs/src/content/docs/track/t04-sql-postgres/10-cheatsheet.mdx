@@ -1,0 +1,243 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зводиш усе про SQL і PostgreSQL в одну шпаргалку, відпрацьовуєш наскрізну задачу й перевіряєш себе чеклістом та питаннями співбесіди."
+sidebar:
+  order: 10
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [БД у тестах: node-postgres, seed, очищення, ізоляція](/track/t04-sql-postgres/09-db-in-tests/).
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+Схема клубу переглядів: `members`, `movies` (+ `genres`), `events`, `votes`, `rsvps`. Звертайся до уроків за деталями.
+
+### Запуск і psql ([урок 01](/track/t04-sql-postgres/01-relational-setup/))
+
+| Задача | Команда |
+|---|---|
+| Підключитися | `psql -h localhost -U postgres -d movieclub` |
+| Виконати файл | `psql -d movieclub -f db/schema.sql` |
+| Таблиці / структура | `\dt`, `\d members` |
+| Docker (необов'язково) | `docker run --name movieclub-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgres:17` |
+
+### Вибірка і NULL ([урок 02](/track/t04-sql-postgres/02-select-filter/))
+
+```sql
+SELECT title, COALESCE(g.name, 'unknown') AS genre
+FROM movies m LEFT JOIN genres g ON g.id = m.genre_id
+WHERE m.rating IS NOT NULL AND m.release_year BETWEEN 2000 AND 2020
+ORDER BY m.rating DESC NULLS LAST, m.id
+LIMIT 3 OFFSET 0;
+```
+
+`NULL` порівнюємо лише через `IS [NOT] NULL` / `IS DISTINCT FROM`. Пагінація без `ORDER BY` — баг.
+
+### JOIN і підзапити ([урок 03](/track/t04-sql-postgres/03-joins/))
+
+```sql
+-- осиротілі: фільми без подій
+SELECT m.title FROM movies m LEFT JOIN events e ON e.movie_id = m.id WHERE e.id IS NULL;
+-- не існує
+SELECT name FROM members m WHERE NOT EXISTS (SELECT 1 FROM votes v WHERE v.member_id = m.id);
+```
+
+Фільтр приєднуваної таблиці — в `ON`. Після `LEFT JOIN` рахуй `count(права.id)`. `NOT EXISTS`, не `NOT IN`.
+
+### Агрегати і вікна ([урок 04](/track/t04-sql-postgres/04-group-by/))
+
+```sql
+SELECT event_id, count(*) AS votes, round(avg(score), 2) AS avg_score
+FROM votes GROUP BY event_id HAVING count(*) >= 2;
+
+SELECT * FROM (
+  SELECT *, row_number() OVER (PARTITION BY member_id ORDER BY event_id DESC) AS rn FROM votes
+) t WHERE rn = 1;
+```
+
+`WHERE` — рядки до групування, `HAVING` — групи. Вікно лишає рядки; «найновіший на ключ» = `row_number()` + `rn = 1`.
+
+### Зміна даних і обмеження ([урок 05](/track/t04-sql-postgres/05-dml-constraints/))
+
+```sql
+INSERT INTO votes (event_id, member_id, score) VALUES (1, 1, 2)
+ON CONFLICT (event_id, member_id) DO UPDATE SET score = EXCLUDED.score RETURNING *;
+```
+
+`UPDATE`/`DELETE` — завжди з `WHERE`. Обмеження: `NOT NULL`, `UNIQUE`, `CHECK`, `FOREIGN KEY`. SQLSTATE: `23505`, `23503`, `23514`, `23502`.
+
+### Схема ([урок 06](/track/t04-sql-postgres/06-schema-design/))
+
+`timestamptz` для моментів, `numeric` для грошей, сурогатний PK + `UNIQUE` на природний ключ, M:N через проміжну таблицю, 3NF
+(«залежить від ключа, всього ключа й тільки від ключа»), зміна схеми — міграцією в транзакції.
+
+### Індекси і EXPLAIN ([урок 07](/track/t04-sql-postgres/07-indexes-explain/))
+
+```sql
+CREATE INDEX votes_event_idx ON votes (event_id);
+EXPLAIN (ANALYZE, BUFFERS) SELECT … ;
+```
+
+Індекс допомагає на вибіркових умовах; ламається функцією над стовпцем; у складеному важливий лівий префікс; на FK індекс створюй сам; індекс має ціну.
+`EXPLAIN ANALYZE` виконує запит (DML — у `BEGIN … ROLLBACK`).
+
+### Транзакції ([урок 08](/track/t04-sql-postgres/08-transactions/))
+
+```sql
+BEGIN;
+SELECT capacity FROM events WHERE id = 5 FOR UPDATE;
+-- перевірка + INSERT
+COMMIT;
+```
+
+ACID; за замовчуванням `READ COMMITTED`; `REPEATABLE READ` = знімок; `FOR UPDATE` проти гонки; `40001`/`40P01` — повтори транзакцію.
+
+### node-postgres у тестах ([урок 09](/track/t04-sql-postgres/09-db-in-tests/))
+
+```ts
+const result = await pool.query<Member>('SELECT id, name, email, phone FROM members WHERE email = $1', [email]);
+```
+
+Параметри `$n`; `count(*)::int`; транзакція на одному клієнті з `pool.connect()` і `release()` у `finally`; фабрики з унікальними даними; окрема тестова БД; `pool.end()`.
+
+## Типові помилки модуля
+
+1. `= NULL` замість `IS NULL`; `<>` «втрачає» рядки з `NULL` ([02](/track/t04-sql-postgres/02-select-filter/)).
+2. Пагінація без `ORDER BY` і без тай-брейкера ([02](/track/t04-sql-postgres/02-select-filter/)).
+3. `INNER JOIN` замість `LEFT` і фільтр правої таблиці у `WHERE` ([03](/track/t04-sql-postgres/03-joins/)).
+4. Fan-out: `count(*)`/`sum` після JOIN «один-до-багатьох» ([03](/track/t04-sql-postgres/03-joins/), [04](/track/t04-sql-postgres/04-group-by/)).
+5. `NOT IN` із підзапитом, що може повернути `NULL` ([03](/track/t04-sql-postgres/03-joins/)).
+6. `UPDATE`/`DELETE` без `WHERE`; зміни без транзакції ([05](/track/t04-sql-postgres/05-dml-constraints/)).
+7. Цілісність лише в коді, без `UNIQUE`/`CHECK`/FK ([05](/track/t04-sql-postgres/05-dml-constraints/)).
+8. Гроші у `float`, час без зони ([06](/track/t04-sql-postgres/06-schema-design/)).
+9. Міряти запити на 10 рядках; індекс «про запас»; функція над індексованим стовпцем ([07](/track/t04-sql-postgres/07-indexes-explain/)).
+10. «Перевір, потім запиши» без блокування й тести без реальної конкурентності ([08](/track/t04-sql-postgres/08-transactions/), [09](/track/t04-sql-postgres/09-db-in-tests/)); забуті `release()`/`pool.end()`.
+
+## Підсумкова практика
+
+Мета: зібрати «звіт клубу» — SQL і TS-модуль із тестами, що спираються на все пройдене. Працюй у портфоліо, починай із чистої бази:
+`psql -d movieclub_test -f db/schema.sql` і `-f db/seed.sql`.
+
+### 🟡 Основне: набір запитів у `db/report.sql`
+
+Напиши п'ять запитів і записуй очікуваний результат у коментарі:
+
+1. **Рейтинг фільмів клубу:** назва фільму, кількість голосів, середня оцінка (два знаки); тільки фільми, що мають щонайменше 2 голоси; від найвищої.
+2. **Хто не голосував:** учасники без жодного голосу (двома способами).
+3. **Остання оцінка кожного учасника:** `row_number()`.
+4. **Вільні місця:** для кожної події — місць, зайнятих (`rsvps`), вільних; включно з подіями без реєстрацій.
+5. **Подвійні голоси (контроль якості даних):** пари (подія, учасник) із кількома голосами — запит має повертати 0 рядків на справній схемі.
+
+**Готово, коли** на чистому seed: (1) Inception 3 / 4.67, Amelie 3 / 4.67, The Matrix 3 / 4.00 (перші два — за будь-яким тай-брейком); (2) Eve; (3) чотири рядки, останній голос Alice — подія 3; (4) 4 рядки, для події 4 вільних 9, для інших відповідно 10, 8, 8; (5) 0 рядків.
+
+<details>
+<summary>Підказки</summary>
+
+1. Умова на кількість голосів — це `WHERE` чи `HAVING`? Який JOIN потрібен між `votes`, `events`, `movies`?
+2. Уроки 03 і 04: anti-join, `row_number() OVER (PARTITION BY …)`.
+3. Для вільних місць: `LEFT JOIN rsvps` і `count(r.member_id)`; `capacity` додай у `GROUP BY` через PK події.
+
+</details>
+
+### 🟡 Основне: TS-модуль `src/db/report.ts`
+
+Для кожного запиту — типізована функція (`topMovies()`, `membersWithoutVotes()`, `lastVotePerMember()`, `freeSeats()`), що повертає camelCase-об'єкти з числами (не рядками). Напиши по тесту на кожну на `node:test`.
+
+**Готово, коли:** `node --env-file=.env --import tsx --test "test/**/*.test.ts"` зелений; `npx tsc --noEmit` без помилок; тести не залежать від порядку й не залишають за собою даних.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що повертає драйвер для `count` і `avg`? Як це виправити?
+2. Урок 09: «Пастка типів» і фабрики.
+3. Для ізоляції — «транзакція на тест» або унікальні дані з очищенням.
+
+</details>
+
+### 🔴 Виклик: повільний запит і гонка
+
+1. Згенеруй 500 тис. голосів у таблиці `big_votes`, знайди найповільніший із запитів звіту, покращ його індексом і задокументуй «до/після» в `docs/db-explain.md`.
+2. Додай функцію `rsvp()` із `FOR UPDATE` і тест паралельної реєстрації, який **впаде**, якщо блокування прибрати (перевір мутацією).
+
+**Готово, коли:** у звіті є два плани (до/після) з числами; тест гонки зелений із блокуванням і червоний (хоч би раз із 20) без нього.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який вузол плану найдорожчий? Чи відрізняється `rows` оцінки від фактичного?
+2. Уроки 07 й 08.
+3. Збільш число паралельних спроб і повторюй тест у циклі.
+
+</details>
+
+## Чекліст: що я маю вміти після модуля
+
+Основні вміння (з контрольних пунктів модуля):
+
+- [ ] Я пишу JOIN на 3 таблиці й GROUP BY з HAVING без підглядання.
+- [ ] Я читаю EXPLAIN і знаю, коли індекс допоможе, а коли ні.
+- [ ] Я поясню ACID та що таке dirty/non-repeatable read.
+- [ ] Я готую й очищаю дані в БД з TS-тесту.
+
+Деталізація:
+
+- [ ] Запустити PostgreSQL і працювати в `psql` (`\dt`, `\d`, `\i`).
+- [ ] Пояснити три значення логіки з `NULL` і написати `IS DISTINCT FROM`.
+- [ ] Знайти «осиротілі» рядки двома способами й пояснити, чому не `NOT IN`.
+- [ ] Побачити fan-out у результаті JOIN і виправити агрегат.
+- [ ] Написати віконний запит «найновіший запис на ключ».
+- [ ] Додати `UNIQUE`, `CHECK`, FK з `ON DELETE` і розпізнати SQLSTATE 23xxx.
+- [ ] Обрати типи (`timestamptz`, `numeric`) і пояснити 3NF на прикладі.
+- [ ] Показати `EXPLAIN ANALYZE` до і після індексу.
+- [ ] Відтворити гонку у двох сесіях і вилікувати `FOR UPDATE`.
+- [ ] Написати типізований модуль `src/db` і ізольовані тести з фабриками.
+
+## Міні-завдання для портфоліо
+
+Додай `db/schema.sql` + `db/seed.sql` для домену «клуб переглядів фільмів» (events, members, votes) і TS-модуль `src/db` з типізованими запитами. По кроках:
+
+1. **Схема:** `db/schema.sql` з `DROP TABLE IF EXISTS … CASCADE` і таблицями `members`, `movies`, `genres`, `events`, `votes`, `rsvps`; усі обмеження (`UNIQUE`, `CHECK`, FK) іменовані.
+2. **Seed:** `db/seed.sql`, що безпечно запускається повторно (скидає й заливає дані).
+3. **Індекси:** `db/indexes.sql` з коментарями, який запит кожен прискорює.
+4. **Модуль `src/db`:** `pool.ts`, `queries.ts`, `factories.ts`, `rsvp.ts`, `report.ts` — типізовані функції, без `SELECT *`.
+5. **Тести:** `test/` — позитивні, негативні (SQLSTATE), транзакційні й гонка.
+6. **Документація:** `docs/db-schema.md` (Mermaid `erDiagram`), `docs/db-explain.md` (до/після), README з командами запуску (інсталятор або Docker) і `.env.example`.
+7. **Перевірка «з нуля»:** склонуй репозиторій у нову теку, виконай інструкції з README й переконайся, що тести зелені.
+
+## Співбесіда
+
+<Tabs>
+  <TabItem label="Українською">
+
+1. **Поясни різницю між INNER і LEFT JOIN та напиши запит «фільми без подій».** Anti-join: `LEFT JOIN … WHERE e.id IS NULL`.
+2. **`WHERE` проти `HAVING`.** Рядки до групування проти груп після; агрегати лише в `HAVING`.
+3. **Що таке індекс, коли він допомагає, а коли ні?** B-tree; допомагає на вибіркових умовах; марний при великій частці рядків, функції над стовпцем, невалідному порядку складеного індексу.
+4. **Як читаєш `EXPLAIN ANALYZE`?** Вузли знизу вгору, оцінка проти фактичних `rows`, `Seq Scan` проти індексного, `Execution Time`.
+5. **Що таке ACID і рівні ізоляції?** Атомарність, узгодженість, ізольованість, довговічність; `READ COMMITTED` за замовчуванням, `REPEATABLE READ`, `SERIALIZABLE`.
+6. **Як уникнути гонки при бронюванні останнього місця?** `SELECT … FOR UPDATE`, атомарний `UPDATE … WHERE`, унікальні обмеження або `SERIALIZABLE` з retry.
+7. **Як ізолювати тести, що працюють із БД?** Окрема БД, фабрики з унікальними даними, транзакція-на-тест, база на worker.
+8. **Як у TS безпечно виконати SQL із користувацьким введенням?** Параметризовані запити `$1`.
+9. **Пастка: чому `count(*)` приходить рядком із node-postgres?** `bigint` → рядок; `::int`.
+10. **Пастка: чи вистачить перевірки унікальності в коді API?** Ні, при гонці або обході API лише `UNIQUE` в БД гарантує унікальність.
+
+  </TabItem>
+  <TabItem label="English">
+
+1. **Explain INNER vs LEFT JOIN and write a query for movies with no events.** An anti-join: `LEFT JOIN … WHERE e.id IS NULL`.
+2. **WHERE vs HAVING.** Row filter before grouping vs group filter after it; aggregates only in HAVING.
+3. **What is an index; when does it help and when not?** A B-tree; it helps with selective predicates and not with a large share of rows, functions on the column, or the wrong column order in a composite index.
+4. **How do you read `EXPLAIN ANALYZE`?** Nodes bottom-up, estimated vs actual rows, Seq Scan vs index scan, execution time.
+5. **What is ACID and what are isolation levels?** Atomicity, consistency, isolation, durability; READ COMMITTED by default, REPEATABLE READ, SERIALIZABLE.
+6. **How do you prevent a race when booking the last seat?** `SELECT … FOR UPDATE`, an atomic conditional UPDATE, unique constraints, or SERIALIZABLE with retry.
+7. **How do you isolate tests that use a database?** A dedicated DB, factories with unique data, transaction-per-test, a database per worker.
+8. **How do you run SQL with user input safely in TypeScript?** Parameterized queries with `$1`.
+9. **Trap: why does node-postgres return `count(*)` as a string?** It is a `bigint`; cast it with `::int`.
+10. **Trap: is a uniqueness check in the API code enough?** No; under a race or a bypass only a database `UNIQUE` constraint guarantees it.
+
+  </TabItem>
+</Tabs>
+
+<LessonProgress module="t04-sql-postgres" lesson="10-cheatsheet" />

@@ -1,0 +1,358 @@
+---
+title: "Сервіси в CI: PostgreSQL як service, Compose у пайплайні"
+description: "Ти піднімаєш базу даних і весь стек застосунку прямо в CI, чекаєш їхньої готовності й запускаєш проти них API-тести."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Секрети, змінні й environments](/track/t09-github-actions/04-secrets-environments/) · [docker-compose: сервіси, залежності, env](/track/t08-docker/04-compose/) · [Healthchecks і profiles](/track/t08-docker/06-healthchecks-profiles/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Твої API-тести ходять у реальну базу. Локально в тебе є PostgreSQL у Docker, а в CI її нема: тести падають
+з `ECONNREFUSED`. «Рішення» — тестувати проти спільного staging: тепер тести залежать від чужих даних, падають
+через те, що колега щось змінив, і не відтворюються.
+
+Правильний підхід: **кожен запуск CI піднімає власне ізольоване середовище** — чисту базу, застосунок, залежності, —
+проганяє тести й знищує. Жодних спільних даних, жодного «вчора працювало». Для цього в Actions є два шляхи:
+`services` і Docker Compose.
+
+## Концепція
+
+### Що таке `services`
+
+`services` у job-і — контейнери, які GitHub запускає **поруч із job-ом** і зупиняє після нього. Ідеально для бази, Redis, брокера.
+
+```yaml
+jobs:
+  api-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app_password   # заглушка для тимчасової тестової бази
+          POSTGRES_DB: movieclub_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U app -d movieclub_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run test:api
+        env:
+          DATABASE_URL: postgresql://app:app_password@localhost:5432/movieclub_test
+```
+
+Розберімо ключове:
+
+- `postgres:` — довільне ім'я сервісу (label);
+- `image` — образ із Docker Hub; **закріплюй тег** (`postgres:16`, не `latest`);
+- `env` — змінні всередині контейнера бази;
+- `ports: 5432:5432` — прокидає порт контейнера на хост runner-а, тому з кроків база доступна як `localhost:5432`;
+- `options` — довільні прапорці `docker create`. Тут це healthcheck.
+
+Пароль тут — свідома заглушка для одноразової бази, що живе кілька хвилин всередині runner-а. Реальних секретів
+у такому прикладі немає; для чужих сервісів використовуй `secrets` з уроку 4.
+
+### Healthcheck: чому «контейнер запущений» ≠ «база готова»
+
+Postgres стартує за секунди, але ще кілька секунд ініціалізується. Якщо тест стартує миттєво, ти отримаєш
+«connection refused» через гонку (race). Тому в `options` додано `--health-cmd`: GitHub **чекає, поки сервіс стане
+healthy**, перш ніж виконувати кроки job-а. Ти вже знаєш цю ідею з Compose (`healthcheck`, `depends_on:
+condition: service_healthy`); тут той самий принцип у форматі прапорців.
+
+Без healthcheck часто «лікують» `sleep 10`. Це погано: або забагато очікування, або недостатньо (і флейк). Перевіряй готовність
+умовою, а не часом.
+
+### Адреса сервісу: `localhost` чи ім'я?
+
+Залежить від того, **де працює job**:
+
+| Job виконується | Як звертатись до сервісу |
+|---|---|
+| прямо на runner (`runs-on` без `container`) | `localhost:<прокинутий порт>` |
+| у контейнері (`container: ...`) | за ім'ям сервісу: `postgres:5432`, `ports` не потрібні |
+
+Типова помилка: у job-і в контейнері писати `localhost` — і не підключитись, бо `localhost` це сам контейнер job-а, а не
+сервіс.
+
+### Міграції й тестові дані
+
+Порожня база нікому не потрібна: застосунок очікує схему. Перед тестами додай крок міграцій — тією командою,
+яку використовує твій проєкт (наприклад, Prisma чи TypeORM-міграції; **точну команду бери з документації своєї
+версії ORM**):
+
+```yaml
+- run: npm run db:migrate
+  env:
+    DATABASE_URL: postgresql://app:app_password@localhost:5432/movieclub_test
+- run: npm run db:seed
+  env: ...
+```
+
+Порядок кроків: **міграції → (за потреби) seed → запуск застосунку → тести**. Seed-дані тримай мінімальними й
+відтворюваними (див. тему тестових даних у модулі про фреймворк).
+
+### Запуск самого застосунку в CI
+
+API-тести потребують працюючого API. Є два варіанти:
+
+1. **Запустити застосунок процесом у тому ж job-і** і почекати відповіді:
+
+```yaml
+- run: npm run start:test &
+- name: Wait for API
+  run: npx wait-on http://localhost:3000/health --timeout 60000
+- run: npm run test:api
+```
+
+Амперсанд `&` пускає процес у фон, а `wait-on` (npm-пакет, ставиться як dev-залежність або через `npx`) чекає, поки
+URL відповість. Знову ж: чекаємо **умову**, а не час. Якщо в API немає ендпоінта `/health` — додай його (це
+хороша практика й для Docker).
+
+2. **Підняти все Compose-ом** — коли стек складніший за «база + процес».
+
+### Docker Compose у пайплайні
+
+На runner-ах `ubuntu-latest` Docker і Compose уже встановлені. Тож стек, який ти зібрав у модулі Docker, піднімається
+однією командою:
+
+```yaml
+steps:
+  - uses: actions/checkout@v7
+
+  - name: Start stack
+    run: docker compose up -d --build --wait
+
+  - uses: actions/setup-node@v7
+    with:
+      node-version-file: .nvmrc
+      cache: npm
+  - run: npm ci
+  - run: npm run test:api
+    env:
+      BASE_URL: http://localhost:3000
+
+  - name: Compose logs on failure
+    if: failure()
+    run: docker compose logs --no-color
+
+  - name: Stop stack
+    if: always()
+    run: docker compose down -v
+```
+
+Що важливо:
+
+- `--wait` змушує `docker compose up -d` **чекати, поки сервіси стануть healthy** (потрібні `healthcheck` у
+  `docker-compose.yml`). Перевір у документації Compose, що твоя версія підтримує цей прапорець;
+- `--build` збирає образи з локального коду, тож тестується саме поточний коміт;
+- `docker compose logs` при падінні — найкращий артефакт для діагностики; його можна також зберегти у файл
+  й завантажити як artifact (`docker compose logs --no-color > compose.log`);
+- `down -v` у `always()` — прибирає контейнери й томи. На одноразовому runner-і це не критично, але при
+  self-hosted runner-ах чистота обов'язкова.
+
+### `services` чи Compose: що вибрати
+
+| | `services` | Compose |
+|---|---|---|
+| Складність | дуже проста | трохи більше YAML |
+| Підходить для | одна-дві залежності (БД, Redis) | повний стек (API + БД + UI + моки) |
+| Схожість на локальне середовище | окремий конфіг | **той самий файл**, що локально |
+| Збірка твого коду в образ | ні | так (`--build`) |
+
+Практичне правило: тестуєш свій API проти бази — `services` + процес застосунку. Хочеш, щоб CI і локальна
+розробка запускали **той самий стек з одним `docker-compose.yml`** — Compose. Для портфоліо розумно мати обидва
+варіанти й порівняти час.
+
+### Ізоляція й паралельність
+
+Кожен job (і кожен shard у матриці) має **свої** сервіси: база не спільна, тож паралельні jobs не заважають
+одне одному. Це велика перевага над спільним staging. Вартість — міграції й seed виконуються в кожному job-і.
+
+## Типові помилки
+
+1. **`sleep 10` замість healthcheck** → флейк при повільному старті або марне очікування. Використовуй health-cmd / `--wait` / `wait-on`.
+2. **`latest`-образи** → у середу CI «раптом» зламався через нову мажорну версію бази. Закріплюй тег.
+3. **`localhost` у job-і в контейнері** → не з'єднається. Звертайся за ім'ям сервісу.
+4. **Немає кроку міграцій** → тести падають із «relation does not exist». Міграції перед тестами.
+5. **Не збираються логи при падінні** → «застосунок не стартував», а чому — невідомо. `docker compose logs` у `if: failure()`.
+6. **Реальні секрети в `docker-compose.yml` для CI** → тестові значення тримай одноразовими, а все справжнє —
+   у secrets.
+
+## Документація та ресурси
+
+1. [Creating PostgreSQL service containers](https://docs.github.com/en/actions/using-containerized-services/creating-postgresql-service-containers) —
+   офіційний приклад, у т.ч. дві форми (на runner-і й у контейнері).
+2. [About service containers](https://docs.github.com/en/actions/using-containerized-services/about-service-containers) —
+   як працюють мережа й порти.
+3. [Docker Compose: up](https://docs.docker.com/reference/cli/docker/compose/up/) — прапорці `--wait`, `--build`
+   (перевір актуальний синтаксис для твоєї версії Compose).
+4. [Docker Compose: documentation](https://docs.docker.com/compose/) — healthcheck і `depends_on`.
+5. [wait-on на npm](https://www.npmjs.com/package/wait-on) — очікування HTTP/TCP-ресурсів.
+
+## Практика
+
+Працюй у портфоліо-репозиторії ([Портфоліо-проєкт](/track/portfolio/)); підстав команди свого застосунку.
+Якщо власного бекенду ще немає, використовуй `playground/` із маленьким Node-скриптом, що підключається до Postgres (пакет `pg`), і шукай
+готовий «Hello World» у документації.
+
+### 🟢 Розминка: порожня база в CI
+
+Додай до job-а `services: postgres` із healthcheck. У кроці виконай `pg_isready -h localhost -p 5432 -U app` (клієнт
+`pg_isready` є на runner-ах `ubuntu-latest`; якщо ні, поставте `postgresql-client` через apt).
+
+**Критерій готовності:** крок друкує «accepting connections»; змінивши порт у `options` на неправильний, ти бачиш падіння.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що означає `ports: 5432:5432` і як із кроку потрапити в контейнер?
+2. Сторінка «Creating PostgreSQL service containers».
+3. Скелет: `services:` → `postgres:` → `image`, `env`, `ports`, `options` (health-cmd).
+
+</details>
+
+### 🟡 Основне: API-тести проти бази в CI
+
+Зроби workflow: `services: postgres` → міграції → запуск застосунку у фоні → очікування `/health` → `npm run test:api`.
+
+**Критерій готовності:** на чистому runner-і API-тести проходять зеленими; якщо прибрати крок міграцій — падають зрозумілою
+помилкою про відсутню таблицю.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як дізнатись, що застосунок уже слухає порт, не гадаючи часом?
+2. Документація `wait-on` або власний цикл `curl` із `--retry`.
+3. `curl --retry 20 --retry-connrefused --retry-delay 2 http://localhost:3000/health` теж вміє чекати (перевір прапорці у `man curl`).
+
+</details>
+
+### 🟡 Основне: той самий стек через Compose
+
+Для того самого прогону зроби workflow з `docker compose up -d --build --wait`, тести й `docker compose logs` у `if: failure()`.
+
+**Критерій готовності:** workflow зелений; навмисно зламавши команду старту застосунку, ти в логу кроку
+«Compose logs on failure» бачиш причину.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи потрібні `healthcheck` у `docker-compose.yml`, щоб `--wait` мав сенс?
+2. Модуль Docker, урок про healthchecks; документація `docker compose up`.
+3. Не забудь `down -v` у кроці з `if: always()`.
+
+</details>
+
+### 🔴 Виклик: порівняння й логи як артефакт
+
+Порівняй два підходи (services + процес проти Compose): час кожного job-а, кількість YAML-рядків, схожість на локальний запуск.
+Додай збереження `compose.log` як артефакт при падінні.
+
+**Критерій готовності:** у `docs/ci-notes.md` — таблиця порівняння з реальними цифрами з твоїх запусків і висновок,
+який варіант за замовчуванням ти обираєш і чому; артефакт `compose.log` є у запуску з навмисним падінням.
+
+### У портфоліо
+
+- `.github/workflows/api-tests.yml` — API-тести з PostgreSQL (`services` або Compose), міграціями й очікуванням готовності.
+- Крок збору логів при падінні (`docker compose logs`) і артефакт.
+- Розділ у `docs/ci-notes.md`: «services чи Compose» із цифрами.
+
+## Самоперевірка
+
+<details>
+<summary>Чому недостатньо просто запустити контейнер бази й одразу тести?</summary>
+
+Контейнер запущений не означає, що база готова приймати з'єднання. Потрібно чекати health-стану (healthcheck),
+інакше тести падають через гонку при старті.
+</details>
+
+<details>
+<summary>Як звернутись до сервісу, якщо job виконується прямо на runner-і?</summary>
+
+`localhost` і порт, прокинутий через `ports`. Якщо job у контейнері — за ім'ям сервісу.
+</details>
+
+<details>
+<summary>Для чого `--wait` у `docker compose up`?</summary>
+
+Команда повертається, лише коли сервіси стали healthy (за їхніми healthcheck). Це дає детерміновану готовність
+замість `sleep`.
+</details>
+
+<details>
+<summary>Чому тегу `latest` для образу бази в CI слід уникати?</summary>
+
+Він змінюється без твоєї участі; пайплайн може зламатись через нову версію бази. Закріплений тег робить прогони відтворюваними.
+</details>
+
+<details>
+<summary>Чому тести проти власної бази в CI кращі за тести проти спільного staging?</summary>
+
+Дані повністю контрольовані й чисті, прогони ізольовані й повторювані, немає залежності від чужих змін і доступності
+стенду.
+</details>
+
+<details>
+<summary>Які кроки мають відбуватись між стартом бази й запуском тестів API?</summary>
+
+Міграції схеми, за потреби seed, запуск застосунку та очікування його готовності (`/health`).
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+- Як ви організовуєте інтеграційні тести з базою даних у CI?
+- Що таке service containers у GitHub Actions? Як у них працює мережа?
+- Чому healthcheck важливіший за `sleep`?
+- Коли ви оберете Compose, а коли `services`?
+- Що ви збираєте при падінні тестів, коли в стеку кілька контейнерів?
+- Як ізолювати паралельні прогони, щоб вони не псували дані одне одному?
+- **З пасткою:** «Тести в job-і з `container:` не підключаються до Postgres на `localhost:5432`, хоча порт прокинуто. Чому?» (У job-і в контейнері `localhost` це сам контейнер; сервіс доступний за ім'ям, наприклад `postgres:5432`.)
+</TabItem>
+<TabItem label="English">
+- How do you organize database-backed integration tests in CI?
+- What are service containers in GitHub Actions? How does networking work for them?
+- Why is a healthcheck better than a `sleep`?
+- When do you choose Compose over `services`?
+- What do you collect when tests fail and the stack has several containers?
+- How do you isolate parallel runs so they don't corrupt each other's data?
+- **Trap:** "Tests in a job with `container:` can't connect to Postgres on `localhost:5432` even though the port is mapped. Why?" (Inside a container job, `localhost` is the job container itself; the service is reachable by its label, e.g. `postgres:5432`.)
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| База поруч із job-ом | `services` | `services: postgres: image: postgres:16` |
+| Доступ із кроків | порт | `ports: ['5432:5432']` → `localhost:5432` |
+| Чекати готовності сервісу | healthcheck | `options: --health-cmd "pg_isready ..."` |
+| Чекати API | утиліта | `npx wait-on http://localhost:3000/health` |
+| Весь стек | Compose | `docker compose up -d --build --wait` |
+| Логи при падінні | `if: failure()` | `docker compose logs --no-color` |
+| Прибрати за собою | `if: always()` | `docker compose down -v` |
+| Job у контейнері | ім'я замість localhost | `postgres:5432` |
+
+**Золоті правила:**
+1. Кожен прогін має власне, одноразове середовище.
+2. Чекай готовності умовою (healthcheck, `--wait`, `/health`), а не `sleep`.
+3. При падінні збирай логи всіх сервісів: це 80% діагностики.
+
+<LessonProgress module="t09-github-actions" lesson="05-services-ci" />

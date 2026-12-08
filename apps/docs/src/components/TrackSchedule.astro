@@ -1,0 +1,57 @@
+---
+import { trackModules, scheduleTrack, totalTrackHours, weekStart, WEEKLY_HOURS } from '../data/track';
+import { lessonUrl, localeOf } from '../lib/site';
+
+const locale = localeOf(Astro.url);
+const items = scheduleTrack();
+const lastWeek = Math.max(...items.map((i) => i.week));
+const fmt = new Intl.DateTimeFormat(locale === 'en' ? 'en-GB' : 'uk-UA', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+
+const titles = new Map(
+	trackModules.flatMap((m) => m.lessons.map((ls) => [`${m.id}/${ls.id}`, { module: m.title[locale], lesson: ls.title[locale] }] as const)),
+);
+
+const weeks = Array.from({ length: lastWeek }, (_, i) => i + 1).map((w) => ({
+	week: w,
+	lessons: items.filter((i) => i.week === w),
+}));
+---
+
+<p class="not-content summary">
+	{totalTrackHours()} {locale === 'en' ? 'hours in total' : 'годин загалом'} · {WEEKLY_HOURS} {locale === 'en' ? 'h/week' : 'год/тиждень'} ≈ {lastWeek}{' '}
+	{locale === 'en' ? 'weeks' : 'тижнів'}
+</p>
+
+<div class="not-content weeks">
+	{
+		weeks.map((w) => (
+			<details>
+				<summary>
+					<strong>{locale === 'en' ? 'Week' : 'Тиждень'} {w.week}</strong>
+					<span class="date">{fmt.format(weekStart(w.week))}</span>
+					<span class="mods">{[...new Set(w.lessons.map((l) => titles.get(`${l.moduleId}/${l.lessonId}`)!.module))].join(' · ')}</span>
+				</summary>
+				<ul>
+					{w.lessons.map((l) => {
+						const tt = titles.get(`${l.moduleId}/${l.lessonId}`)!;
+						return (
+							<li>
+								<a href={lessonUrl(locale, l.moduleId, l.lessonId)}>{tt.lesson}</a> <span class="h">({l.hours} {locale === 'en' ? 'h' : 'год'})</span>
+							</li>
+						);
+					})}
+				</ul>
+			</details>
+		))
+	}
+</div>
+
+<style>
+	.summary { font-weight: 600; }
+	details { border-bottom: 1px solid var(--sl-color-hairline); padding: 0.4rem 0; }
+	summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: baseline; }
+	.date { color: var(--sl-color-gray-3); font-size: var(--sl-text-sm); }
+	.mods { color: var(--sl-color-gray-2); font-size: var(--sl-text-sm); }
+	ul { margin: 0.4rem 0 0.4rem 1.25rem; }
+	.h { color: var(--sl-color-gray-3); font-size: var(--sl-text-sm); }
+</style>

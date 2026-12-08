@@ -1,0 +1,543 @@
+---
+title: "Англійська на співбесіді: розповідь про проєкти й поведінкові питання"
+description: "Вмітимеш за 5 хвилин англійською пояснити архітектуру свого фреймворку, відповідати на поведінкові питання за схемою STAR і вести розмову, коли чогось не розумієш."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Технічна співбесіда](/track/t13-launch/05-technical-interview/) · [README англійською](/track/t13-launch/02-readme-english/) · [Англійська для співбесіди (курс)](/modules/14-interview/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Ти знаєш свою тему, але на співбесіді англійською відповідь розсипається: довгі паузи, пошук слів,
+переклад в голові з української. Інтервʼюер чує не «глибоке розуміння», а «невпевнений».
+
+Інша ситуація: на поведінкове питання «Tell me about a time you disagreed with a developer»
+кандидат відповідає загальними словами — «we always communicate well». Конкретної історії нема, тож
+відповідь нічого не доводить.
+
+Обидві проблеми лікуються **заготовленою структурою й тренуванням уголос**. Для технічної розмови
+тобі не потрібна ідеальна граматика, а потрібна зрозуміла мова, структура й готові «каркаси» фраз.
+Цей урок дає їх.
+
+## Концепція
+
+### Принцип: структура рятує, коли не вистачає слів
+
+Коли думаєш англійською повільніше, ніж українською, допомагає **фіксований каркас відповіді**:
+ти не вигадуєш композицію на ходу, а підставляєш зміст у знайому форму. Три каркаси цього уроку:
+
+1. Розповідь про проєкт (project walkthrough) — для «Tell me about your framework».
+2. STAR — для поведінкових питань.
+3. Каркас технічної відповіді — для питань «чому».
+
+### Каркас 1. Розповідь про проєкт за 5 хвилин
+
+Мета з чекпоінта: **за 5 хвилин англійською пояснити архітектуру свого фреймворку**. Розкладемо
+на 6 блоків по ~50 секунд.
+
+| Блок | Час | Що сказати | Фраза-шаблон |
+|---|---|---|---|
+| 1. Context | 40 с | Що тестується, для кого | `The project tests a movie-club web app: members vote for movies in events.` |
+| 2. Problem | 40 с | Яку проблему вирішував | `The goal was fast and reliable feedback on every pull request.` |
+| 3. Architecture | 90 с | Шари, відповідальності | `The framework has three layers: tests, fixtures and clients.` |
+| 4. Key decisions | 70 с | 2–3 рішення + чому | `I chose X over Y because Z.` |
+| 5. Results | 40 с | Що вийшло (правдиві факти) | `As a result, the suite runs in parallel and the CI feedback is fast.` |
+| 6. Next steps | 20 с | Чого ще нема, що далі | `Next, I would add ...` |
+
+#### Шаблон-заглушка повного тексту
+
+Підстав **свої** факти замість `[…]`. Це текст-каркас, а не готова відповідь.
+
+```text
+"Let me walk you through my test framework.
+
+Context. It tests a movie-club web application: members join events, vote for movies and see
+the results. There is a REST API, a web client and a PostgreSQL database.
+
+Problem. I wanted quick and reliable feedback on every pull request, and tests that new people can
+read and extend.
+
+Architecture. The framework has three layers. At the top are the tests, which describe scenarios in
+business language. Below them are fixtures, which prepare data and provide page objects and API
+clients. At the bottom are the API clients and the page objects, which are the only places that
+know about HTTP and selectors. If an endpoint or a selector changes, I update one place.
+
+Key decisions. First, each test creates its own data with builders, so tests are independent and
+can run in parallel. Second, I use typed API clients, so contract changes show up at compile time.
+Third, the CI runs a smoke set on pull requests and the full suite nightly.
+
+Results. [One or two true facts you can explain, for example: the suite runs in parallel in CI and
+produces an HTML report with traces for every failure.]
+
+Next steps. I would add [honest next step, for example contract tests or visual checks]."
+```
+
+Усі речення короткі й прості: такий текст легше казати й легше розуміти. Зверни увагу на структуру
+**«Firstly / Second / Third»** і **сигнальні слова**: *Context, Problem, Architecture, Key decisions,
+Results* — вони допомагають слухачеві стежити за думкою.
+
+#### Глибина на запитання
+
+Після 5 хвилин будуть уточнення. Готуй відповіді на типові:
+
+| Питання | Каркас відповіді |
+|---|---|
+| `Why did you choose Playwright?` | Критерії → порівняння → компроміс |
+| `How do you handle flaky tests?` | Причини → що зробив → як перевірив |
+| `How do you manage test data?` | Створення → ізоляція → очищення |
+| `What would you change if you started again?` | Чесно: що б змінив і чому |
+| `How would it scale to a bigger team?` | Конвенції, ревʼю, документація, спільні бібліотеки |
+
+### Каркас 2. STAR для поведінкових питань
+
+STAR — це чотири частини: **S**ituation (ситуація), **T**ask (завдання), **A**ction (дія), **R**esult
+(результат). Додай п'яту — **L**earning (що виніс), і відповідь стане сильнішою для Senior.
+
+| Частина | Питання до себе | Частка відповіді |
+|---|---|---|
+| Situation | Який контекст? | ~15% |
+| Task | Що саме треба було зробити тобі? | ~10% |
+| Action | Що **ти** зробив (я, а не «ми»)? | ~50% |
+| Result | До чого це призвело? | ~15% |
+| Learning | Чого навчився? | ~10% |
+
+Відповідь триває 1,5–2 хвилини. Говори про **себе**, а не лише «ми»: інтервʼюер оцінює твій вклад.
+
+#### Приклад (вигадана нейтральна історія)
+
+Питання: `Tell me about a time you dealt with flaky tests.`
+
+```text
+Situation. In my team, about a [part] of failures in the CI came from flaky tests, and developers
+had started to ignore red builds.
+
+Task. I was asked to make the test results trustworthy again.
+
+Action. First I collected the failures and grouped them by cause. Most of them were shared test
+data and fixed waits. I changed the tests to create their own data, replaced the fixed waits with
+assertions that wait for a condition, and put the remaining unstable tests into a quarantine
+with an owner and a deadline.
+
+Result. The number of random failures went down from [X] to [Y], and the team started to trust the
+build again.
+
+Learning. I learned to measure first and to treat a flaky test as a bug with a root cause, not as
+noise.
+```
+
+Заглушки `[part]`, `[X]`, `[Y]` — підстав **реальні** значення зі свого досвіду. Не вигадуй цифри: якщо
+виміру нема, опиши якісний результат.
+
+#### Типові поведінкові питання Senior-ролі
+
+| Тема | Питання (англійською) |
+|---|---|
+| Конфлікт | `Tell me about a time you disagreed with a developer or a product owner.` |
+| Помилка | `Tell me about a mistake you made and what you did about it.` |
+| Вплив | `Describe a time you improved a process in your team.` |
+| Лідерство | `Tell me about a time you mentored someone.` |
+| Невизначеність | `Describe a project with unclear requirements. What did you do?` |
+| Пріоритети | `How do you decide what to automate first?` |
+| Якість під тиском | `A release is tomorrow and a critical bug is found. What do you do?` |
+| Мотивація | `Why do you want to move to this role?` |
+
+Підготуй **5–6 власних історій**, кожна з яких може відповісти на кілька питань: одна про
+нестабільні тести, одна про конфлікт, одна про помилку, одна про покращення процесу, одна про
+менторство, одна про роботу в умовах невизначеності. Запиши їх у STAR (ключові слова, не повний
+текст) і тренуй уголос.
+
+<Aside type="caution" title="Чесність і конфіденційність">
+Історії мають бути **правдивими**. Не називай колишніх роботодавців, колег і внутрішні дані: говори
+«in my previous team», «a developer», «the product». Це професійно й безпечно.
+</Aside>
+
+### Каркас 3. Технічна відповідь: Position → Reason → Example
+
+Для питань «чому» і «як»:
+
+```text
+Position: "I prefer API tests for business rules."
+Reason:   "They are faster and more stable than UI tests, and they point to the failing layer."
+Example:  "For example, a duplicate vote rule is checked through the API in milliseconds, without a browser."
+Trade-off (Senior): "The downside is that they do not cover the user interface, so I keep a few UI journeys."
+```
+
+### Корисні фрази
+
+#### Структура розмови
+
+| Мета | Фрази |
+|---|---|
+| Почати відповідь | `Let me explain.` / `That's a good question.` / `Let me think for a moment.` |
+| Структурувати | `There are three parts.` / `First ... Second ... Finally ...` |
+| Перейти | `Moving on to ...` / `Let me give an example.` |
+| Підсумувати | `To sum up ...` / `In short ...` |
+| Висловити компроміс | `The trade-off is ...` / `On the other hand ...` |
+| Зізнатись, що не знаєш | `I haven't worked with that directly, but I understand it as ...` |
+
+#### Коли чогось не розумієш
+
+Це нормально, і сильні кандидати саме так і роблять:
+
+| Ситуація | Що сказати |
+|---|---|
+| Не почув | `Sorry, could you repeat that, please?` |
+| Не зрозумів питання | `Could you rephrase the question?` / `Do you mean X or Y?` |
+| Перевірити розуміння | `Let me check I understood: you are asking about ...` |
+| Потрібен час | `Give me a moment to think about it.` |
+| Не знаєш відповіді | `I'm not sure. My assumption would be ..., and I would verify it by ...` |
+| Забув слово | `... the thing that runs tests in parallel — I mean a worker.` (опиши навколо) |
+
+Ніколи не вдавай, що зрозумів. Перепитати — ознака впевненості.
+
+#### Технічна лексика (мінімум, у твоєму домені)
+
+| Тема | Слова |
+|---|---|
+| Архітектура | `layer, responsibility, dependency, abstraction, fixture, page object, builder` |
+| Тести | `flaky, stable, isolated, deterministic, regression, smoke, coverage, assertion` |
+| CI | `pipeline, job, artifact, cache, parallel, sharding, quality gate` |
+| Дані | `test data, seed, cleanup, environment, staging` |
+| Процес | `code review, pull request, release, rollback, hotfix` |
+
+Вимова: вивчи вголос ключові слова, які ти часто вживаєш (наприклад, *architecture*, *database*,
+*asynchronous*, *deterministic*), і дивись транскрипцію в словнику.
+
+### Як тренуватись, щоб справді покращити мову
+
+Тренуватись треба **казаючи**, а не лише читаючи.
+
+| Практика | Як | Результат |
+|---|---|---|
+| Запис-прослуховування | Запиши 5-хвилинну розповідь на диктофон, послухай, відзнач паузи й слова-паразити | Бачиш реальні проблеми |
+| Shadowing | Слухай коротке технічне відео/подкаст і повторюй за мовцем у тому ж темпі | Ритм і інтонація |
+| Скрипт → тези | Спершу напиши відповідь, потім залиш лише 5–6 ключових слів і розповідай із них | Вільна мова без читання з аркуша |
+| Mock-співбесіда | З партнером (знайомий QA, спільнота, мовний партнер) або з ШІ в режимі інтервʼюера | Живий діалог і стрес-тренування |
+| Щоденні 10 хвилин | Одне питання на день: запис, прослуховування, одна правка | Стабільний прогрес |
+
+Безкоштовні ресурси: технічні доповіді та документація англійською, мовні обміни, спільноти QA. Для
+тренування з ШІ дай йому роль інтервʼюера й попроси оцінити: структуру, ясність, граматичні
+помилки, що заважають розумінню; не вставляй секрети чи дані компаній.
+
+<Aside type="tip" title="Мета — зрозумілість">
+Акцент і дрібні помилки нормальні. Оцінюють, чи інтервʼюер **розуміє** тебе без зусиль. Говори
+повільніше, ніж здається потрібним, і роби короткі паузи між блоками.
+</Aside>
+
+### Співбесіда онлайн: практичні дрібниці
+
+- Перевір камеру, мікрофон і звʼязок заздалегідь; закрий зайві програми й сповіщення.
+- Тримай під рукою аркуш із тезами (не повний текст) і воду.
+- Для live coding підготуй редактор і шрифт, який видно при демонстрації екрана.
+- Починай із короткого привітання й self-introduction на 1 хвилину:
+
+```text
+"Hello, I'm a QA automation engineer. I build test frameworks in TypeScript with Playwright and CI,
+with a focus on stable, fast feedback. Recently I built [a portfolio framework] that [one concrete
+thing]. I'm looking for a Senior QA Automation / SDET role where I can [your goal]."
+```
+
+- Наприкінці став питання про команду й процес (див. [урок про пошук](/track/t13-launch/04-job-search/)) і подякуй.
+
+## Типові помилки
+
+1. **Учити відповідь напам'ять дослівно.** Звучить неприродно, а при збої губишся. Вчи структуру й
+   ключові слова, а не текст.
+2. **Загальні фрази замість історії.** «I always communicate well» нічого не доводить. Потрібна
+   конкретна ситуація за STAR.
+3. **«Ми» замість «я».** Інтервʼюер не знає, що зробив саме ти. У розділі Action кажи «I».
+4. **Надто довгі речення й складна лексика.** Помилки множаться. Пиши й кажи короткими простими
+   реченнями.
+5. **Робити вигляд, що зрозумів питання.** Відповідь виходить не на тему. Перепитай: `Could you
+   rephrase that?`
+6. **Нарікати на колишніх колег чи компанії.** Це сигнал ризику. Говори про ситуацію й урок
+   без особистих оцінок.
+7. **Вигадані цифри й досягнення.** Перше ж уточнення викриває. Лише правдиві факти й чесні
+   якісні результати.
+8. **Не тренуватись уголос.** Читати текст і казати його — різні навички. Записуй себе.
+
+## Документація та ресурси
+
+1. [Курс: Англійська для співбесіди](/modules/14-interview/) — матеріали курсу з лексики та фраз.
+2. [Курс: Поведінкові питання](/modules/14-interview/) — додаткові питання й приклади (розділ про
+   поведінкові запитання в модулі підготовки).
+3. [roadmap.sh: QA](https://roadmap.sh/qa) — англійські терміни навичок і тем, зручні для словника.
+4. [Playwright docs](https://playwright.dev/docs/intro) — читай англійською, щоб звикнути до
+   технічного стилю й термінів.
+5. [GitHub Docs](https://docs.github.com/en) — приклади чіткої технічної англійської для нотаток і README.
+6. [MDN Web Docs](https://developer.mozilla.org/en-US/) — читай англійські версії статей про теми, які ти
+   поясниш на співбесіді.
+
+## Практика
+
+Усі артефакти зберігай у портфоліо-репозиторії ([портфоліо](/track/portfolio/)) або в `playground/`.
+Записи голосу тримай **локально**, не в публічному репозиторії.
+
+### 🟢 Розминка: self-introduction на 1 хвилину
+
+Напиши й озвуч розповідь про себе англійською (4–6 речень): роль, експертиза, один результат, ціль.
+
+**Критерій готовності:** запис триває 50–70 секунд; є всі 4 елементи; без читання з аркуша (лише 3–4
+тези).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме рекрутер має запамʼятати про тебе?
+2. Подивись на шаблон self-introduction у розділі «Співбесіда онлайн».
+3. Каркас: `I'm a [role]. I work with [stack]. Recently I [result]. I'm looking for [goal].`
+
+</details>
+
+### 🟡 Основне 1: 5-хвилинна розповідь про фреймворк
+
+Напиши скрипт, зведи його до тез і запиши відео/аудіо 5-хвилинної розповіді про свій фреймворк за
+шести блоками.
+
+**Критерій готовності:** запис 4:30–5:30; кожен із 6 блоків присутній; є 2–3 рішення з поясненням
+«why» і одним компромісом; ти не читаєш текст. Це перший чекпоінт модуля.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який блок займає найбільше часу й чи вкладаєшся?
+2. Подивись у таблицю «Розповідь про проєкт за 5 хвилин» і свій README (розділи Architecture і Design decisions).
+3. Скористайся сигнальними словами: `Context. Problem. Architecture. Key decisions. Results. Next steps.`
+
+</details>
+
+### 🟡 Основне 2: п'ять історій у форматі STAR
+
+Підготуй 5 історій (нестабільні тести, конфлікт, помилка, покращення процесу, менторство). Для
+кожної запиши тези STAR+L англійською, потім озвуч.
+
+**Критерій готовності:** кожна історія 1,5–2 хв; в Action — займенник `I`; у Result правдивий
+факт або чесний якісний ефект; жодних імен колег чи компаній.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка історія найкраще показує Senior-якість — вплив, лідерство, ініціативу?
+2. Одну історію можна повернути під різні питання: яку частину виділити?
+3. Каркас для кожної: `Situation: ... Task: ... Action: I ... Result: ... Learning: ...`
+
+</details>
+
+### 🟡 Основне 3: розбір запису
+
+Послухай обидва записи й заповни таблицю: паузи довше 3 секунд, слова-паразити, нечіткі місця,
+граматичні помилки, що ламають зміст. Виправ і перезапиши.
+
+**Критерій готовності:** у таблиці ≥ 5 конкретних спостережень; другий запис краще за перший
+щонайменше за двома пунктами (наприклад, менше пауз і чіткіші переходи).
+
+<details>
+<summary>Підказки</summary>
+
+1. Де ти замовкав, і чому?
+2. Допомагають shadowing і скрипт-тези з розділу «Як тренуватись».
+3. Додай «шпаргалку фраз-переходів»: `First... Second... In short...`
+
+</details>
+
+### 🔴 Виклик: повна mock-співбесіда англійською
+
+Проведи mock-співбесіду (45–60 хв) англійською: self-introduction, розповідь про проєкт, 4 поведінкові
+питання, 1 технічне питання з «чому», твої запитання до інтервʼюера. Роль інтервʼюера — партнер або ШІ.
+Запиши й проаналізуй.
+
+**Критерій готовності:** є запис і відгук (письмовий) за критеріями: структура, ясність, конкретика,
+впевненість; складено план із 3 виправлень і через тиждень проведена друга mock-співбесіда, де
+виправлені слабкі місця. Це третій чекпоінт модуля.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які критерії оцінки ти дасиш інтервʼюеру наперед?
+2. Попроси ШІ ставити по одному питанню й не підказувати відповіді, потім оцінити за критеріями.
+3. Приклад запиту: `Act as an interviewer for a Senior QA Automation role. Ask one question at a time, wait for my answer, then give feedback on structure, clarity and concrete details.`
+
+</details>
+
+### У портфоліо
+
+- `docs/project-walkthrough-en.md` — тези 5-хвилинної розповіді англійською (без персональних даних).
+- Секція `Interview talking points` у README або у `docs/`: 3 ключові рішення з компромісами.
+- Шаблон історій STAR (лише структура й ключові слова, без реальних назв компаній).
+
+## Самоперевірка
+
+<details>
+<summary>З яких блоків складається 5-хвилинна розповідь про проєкт?</summary>
+
+Context, Problem, Architecture, Key decisions, Results, Next steps.
+
+</details>
+
+<details>
+<summary>Що означає STAR і яка частина найважливіша?</summary>
+
+Situation, Task, Action, Result. Найбільше уваги — на Action, бо там видно твій особистий вклад.
+
+</details>
+
+<details>
+<summary>Чому в STAR варто казати «I», а не «we»?</summary>
+
+Інтервʼюер оцінює твій вклад; «we» не показує, що саме зробив ти.
+
+</details>
+
+<details>
+<summary>Що робити, якщо не зрозумів питання?</summary>
+
+Ввічливо перепитати або переформулювати: `Could you rephrase that?` або `Let me check I understood...`.
+
+</details>
+
+<details>
+<summary>Як відповісти на питання, відповіді на яке не знаєш?</summary>
+
+Чесно сказати, що не працював із цим безпосередньо, і показати хід думки: припущення й спосіб перевірки.
+
+</details>
+
+<details>
+<summary>Чому не варто вчити відповідь напам'ять дослівно?</summary>
+
+Звучить неприродно і ламається при збої. Краще вчити структуру й ключові слова.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Розкажи про свій фреймворк за 5 хвилин.** Context, Problem, Architecture, Key decisions,
+   Results, Next steps; англійською.
+2. **Розкажи про конфлікт у команді.** STAR: ситуація, що я зробив, результат, висновок; без
+   особистих оцінок.
+3. **Розкажи про помилку.** Чесно, з відповідальністю, що виправив і що змінив у процесі.
+4. **Як ти пояснюєш технічну тему людині без досвіду?** Простими словами й аналогією, через
+   ризик і користь.
+5. **Як ти поводишся, коли не розумієш питання англійською?** Перепитую, переформульовую й
+   перевіряю розуміння.
+6. **Які питання ти ставиш інтервʼюеру?** Про процес якості, CI, нестабільні тести, розвиток.
+7. **З пасткою: «Яка твоя найбільша слабкість?»** Реальна, не «я перфекціоніст»: слабкість + що
+   роблю, щоб її покращити.
+8. **З пасткою: «Чому ти пішов із попередньої роботи?»** Без негативу: ріст, інші завдання,
+   потреба в більшому впливі.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Walk me through your test framework in five minutes.** Context, problem, architecture, key
+   decisions, results and next steps, in short clear sentences.
+2. **Tell me about a conflict in your team.** I use STAR: the situation, what I did, the result and
+   what I learned. I stay factual and do not blame anyone.
+3. **Tell me about a mistake you made.** I own it, explain what I fixed and what I changed in the
+   process so it does not happen again.
+4. **How do you explain a technical topic to a non-technical person?** Plain words, an analogy
+   and the focus on risk and value.
+5. **What do you do when you do not understand a question?** I ask the interviewer to rephrase it
+   and check my understanding before I answer.
+6. **What questions do you have for us?** How quality is handled, how CI works, how flaky tests
+   are managed and how the team grows.
+7. **Trap: "What is your biggest weakness?"** A real one, not "I'm a perfectionist". I say what it
+   is and what I do to improve it.
+8. **Trap: "Why did you leave your previous job?"** I stay positive: growth, new challenges and
+   more impact. I do not criticise former colleagues.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Каркас | Фраза |
+|---|---|---|
+| Розповідь про проєкт | Context → Problem → Architecture → Decisions → Results → Next | `Let me walk you through my framework.` |
+| Поведінкове питання | STAR + Learning | `The situation was ... I decided to ...` |
+| Технічне «чому» | Position → Reason → Example → Trade-off | `I prefer X because ... The trade-off is ...` |
+| Не зрозумів | перепитати | `Could you rephrase that, please?` |
+| Не знаєш | припущення + перевірка | `I'm not sure, but I would check ...` |
+| Підсумок | коротко | `To sum up, ...` |
+
+**Золоті правила**
+
+1. Структура важливіша за красу мови: короткі прості речення.
+2. Конкретна правдива історія краще за загальні слова; говори «I».
+3. Тренуйся уголос із записом: це єдиний спосіб відчути реальний прогрес.
+
+## Чекліст: що я маю вміти після модуля
+
+Перевір себе за чеклістом. Перші три пункти — контрольні навички модуля; решта — їх
+деталізація.
+
+**Контрольні навички**
+
+- [ ] Я за 5 хвилин англійською пояснюю архітектуру свого фреймворку.
+- [ ] Моє резюме показує результати з виміряними даними, а не перелік технологій.
+- [ ] Я пройшов mock-співбесіду й виправив слабкі місця.
+
+**Портфоліо** ([урок 1](/track/t13-launch/01-portfolio-polish/), [урок 2](/track/t13-launch/02-readme-english/))
+
+- [ ] У корені репозиторію є лише потрібні файли; `.gitignore`, `.env.example`, `LICENSE` на місці.
+- [ ] У репозиторії й історії немає секретів і персональних даних.
+- [ ] Останні коміти мають осмислені повідомлення англійською (Conventional Commits).
+- [ ] CI зелений, бейдж у README веде на запуски workflow.
+- [ ] README англійською: one-liner, Architecture з діаграмою, Quick start, Design decisions, Known limitations.
+- [ ] Quick start перевірено на чистому клоні.
+- [ ] Є демо (GIF або відео) і тег `v1.0.0` із нотатками релізу.
+- [ ] Репозиторій закріплений на профілі GitHub, заповнені About і topics.
+
+**Резюме й LinkedIn** ([урок 3](/track/t13-launch/03-resume-linkedin/))
+
+- [ ] Кожен рядок досвіду має формулу «дія + масштаб + метод + результат».
+- [ ] Для кожної цифри я можу пояснити джерело за 30 секунд.
+- [ ] Резюме адаптовано під конкретну вакансію, формат простий і читається системами відбору.
+- [ ] LinkedIn: Headline, About, Featured узгоджені з резюме.
+
+**Пошук** ([урок 4](/track/t13-launch/04-job-search/))
+
+- [ ] Я веду приватний трекер із етапами й наступними кроками.
+- [ ] Я підбиваю щотижневі підсумки воронки й змінюю підхід за даними.
+- [ ] Маю набір питань до компанії.
+
+**Технічна співбесіда** ([урок 5](/track/t13-launch/05-technical-interview/))
+
+- [ ] Я розвʼязую live-coding задачу за схемою й тестую власне рішення.
+- [ ] Я проводжу дизайн тестової системи за 8 кроками й називаю компроміси.
+- [ ] Я можу скласти тест-кейси для ендпоінта за категоріями.
+
+**Англійська й поведінкові** (цей урок)
+
+- [ ] Маю self-introduction на 1 хвилину.
+- [ ] Маю 5 історій у форматі STAR+L, готові до різних питань.
+- [ ] Вмію перепитати й переформулювати, коли не зрозумів питання.
+
+## Міні-завдання для портфоліо
+
+Фінал портфоліо: **відео-демо або GIF, бейджі CI, README англійською, тег релізу `v1.0` і закріплений
+репозиторій у профілі GitHub.** Розгорни це в кроки.
+
+1. **Демо.** Запиши 30–90 секунд: запуск `npm test`, паралельний прогін, відкриття звіту. Збережи
+   як `docs/demo.gif` або додай посилання на відео. Критерій: файл відкривається з README.
+2. **Бейджі CI.** Додай 2–4 корисних бейджі; переконайся, що CI на `main` зелений. Критерій: усі
+   бейджі клікабельні й актуальні.
+3. **README англійською.** Заверши розділи: one-liner, Demonstrates, Tech stack, Architecture
+   (Mermaid), Quick start, Design decisions (3 записи), Known limitations. Критерій: «холодне читання»
+   стороннім читачем проходить за 10 хвилин.
+4. **Релізний тег.** `git tag -a v1.0.0 -m "Portfolio release v1.0.0"`, `git push origin v1.0.0`, створи GitHub Release з нотатками.
+   Критерій: на сторінці репозиторію видно Release.
+5. **Закріплення.** Закріпи репозиторій на профілі GitHub, заповни About і topics. Критерій: репозиторій
+   відображається першим на сторінці профілю.
+6. **Фінальний прогін.** Клонуй у чисту теку й виконай Quick start; запиши 5-хвилинну розповідь за
+   README. Критерій: усе працює без підказок, а розповідь вкладається в 5 хвилин.
+
+<LessonProgress module="t13-launch" lesson="06-english-interview" />

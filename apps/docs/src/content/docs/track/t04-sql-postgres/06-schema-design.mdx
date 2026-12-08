@@ -1,0 +1,370 @@
+---
+title: "Проєктування схеми: типи, ключі, нормалізація"
+description: "Обираєш типи даних і ключі, розумієш нормалізацію до 3NF та проєктуєш зв'язки «один до багатьох» і «багато до багатьох»."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [INSERT, UPDATE, DELETE та обмеження цілісності](/track/t04-sql-postgres/05-dml-constraints/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Баг «ціна 0.30000000000000004» у звіті: розробник зберіг гроші у `real`/`double precision`. Знаючи типи, ти знайдеш причину
+  за хвилину, а не за день.
+- Баг «подія відбулась о 19:00, а в профілі показує 17:00»: час збережено без часової зони. Це дефект схеми, а не UI.
+- Коли ти рецензуєш схему нового сервісу (а Senior SDET це робить), ти питаєш: «де унікальність? які FK? що буде з даними при
+  видаленні? чи не дублюється інформація?» — це все тема уроку.
+
+## Концепція
+
+### Типи даних: що обирати
+
+| Дані | Тип у PostgreSQL | Примітка |
+|---|---|---|
+| Текст довільної довжини | `text` | у PostgreSQL `text` і `varchar(n)` однакові за швидкістю; `varchar(n)` потрібен лише для обмеження довжини |
+| Ціле | `integer` (±2,1 млрд), `bigint`, `smallint` | для лічильників, що можуть перерости 2 млрд, бери `bigint` |
+| Гроші, точні десяткові | `numeric(p, s)` | **ніколи** `real`/`double precision` для грошей |
+| Наближені дробові | `double precision` | вимірювання, де похибка припустима |
+| Так/ні | `boolean` | не `integer 0/1` |
+| Дата без часу | `date` | день народження, дата вступу |
+| Момент у часі | `timestamptz` | зберігає абсолютний момент (UTC), показує в зоні сесії |
+| Унікальний ідентифікатор без лічильника | `uuid` | коли id генерує клієнт або треба «непрогнозований» id |
+| Гнучка структура | `jsonb` | для справді невизначеної форми; не заміна колонок |
+
+Правила, що рятують від багів:
+
+- **`timestamptz`, а не `timestamp`.** `timestamp` (без зони) зберігає «годинник на стіні» без контексту, і два сервіси в різних зонах
+  розуміють його по-різному. Для моментів подій завжди `timestamptz`.
+- **Гроші — у `numeric(12, 2)`** або у цілих копійках (`integer`/`bigint`). Приклад проблеми: у `double precision` вираз `0.1 + 0.2` дає `0.30000000000000004`.
+- **`NOT NULL` за замовчуванням.** Стовпець має допускати `NULL` тільки з причиною (як `phone`: «невідомо»).
+
+Перевір сам: `SELECT 0.1::double precision + 0.2::double precision, 0.1::numeric + 0.2::numeric;`
+
+### Ключі: surrogate і natural
+
+- **Природний ключ (natural key)** — значення з предметної області (email, ISBN). Вони бувають непостійними: людина змінює
+  email, і довелося б оновлювати всі посилання.
+- **Сурогатний ключ (surrogate key)** — штучний `id`, що не несе сенсу: `integer GENERATED ALWAYS AS IDENTITY` або `uuid`.
+  Стабільний, компактний, не змінюється.
+
+Звичний підхід: сурогатний `id` як PK, а природний ідентифікатор захищаємо `UNIQUE` (як `members.email`).
+
+**Складений ключ** — PK з кількох стовпців — природний для проміжних таблиць (див. нижче).
+
+### Типи зв'язків
+
+| Зв'язок | Як реалізується | Приклад у клубі |
+|---|---|---|
+| Один до багатьох (1:N) | FK на стороні «багатьох» | `events.movie_id → movies.id` |
+| Багато до багатьох (M:N) | проміжна таблиця з двома FK | учасники ↔ події: `rsvps` |
+| Один до одного (1:1) | FK з `UNIQUE` або спільний PK | профіль учасника (рідко) |
+
+Дивись, як `votes` теж є проміжною таблицею між `members` та `events`, але з власними даними (`score`).
+
+### Реєстрації на події: проміжна таблиця rsvps
+
+Додамо «запис на подію» (RSVP) — основу для уроку про транзакції:
+
+```sql
+CREATE TABLE rsvps (
+  event_id   integer NOT NULL REFERENCES events (id)  ON DELETE CASCADE,
+  member_id  integer NOT NULL REFERENCES members (id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (event_id, member_id)
+);
+
+INSERT INTO rsvps (event_id, member_id) VALUES (4, 1), (4, 2), (4, 3);
+```
+
+Складений PK `(event_id, member_id)` одразу гарантує: один учасник записується на подію один раз. Окремий `id` тут не потрібен.
+Скільки вільних місць на подіях:
+
+```sql
+SELECT e.id, e.capacity - count(r.member_id) AS free
+FROM events e
+LEFT JOIN rsvps r ON r.event_id = e.id
+GROUP BY e.id
+ORDER BY e.id;
+```
+
+### Нормалізація: навіщо й до яких меж
+
+**Нормалізація** — спосіб розкласти дані по таблицях так, щоб кожен факт зберігався **в одному місці**. Це прибирає аномалії:
+оновлення (змінив у одному рядку, в інших лишилось старе), вставки та видалення.
+
+Три перші нормальні форми (спрощено):
+
+| Форма | Правило | Порушення |
+|---|---|---|
+| 1NF | у клітинці одне значення, без списків і повторюваних груп | `genres = 'sci-fi, thriller'` |
+| 2NF | усі неключові стовпці залежать від **усього** ключа (актуально для складених ключів) | у `rsvps` зберігати `member_name` — залежить лише від `member_id` |
+| 3NF | неключові стовпці не залежать один від одного (немає транзитивних залежностей) | у `events` зберігати `movie_title` поряд із `movie_id` |
+
+Запам'ятай одним реченням: *«кожен неключовий стовпець залежить від ключа, від усього ключа й тільки від ключа»*.
+
+#### Приклад: виносимо жанр
+
+У `movies.genre` лежить текст `'sci-fi'`, що повторюється. Помилка в написанні (`'sci fi'`) створить «ще один жанр», а перейменувати жанр — це
+`UPDATE` багатьох рядків. Нормалізуємо: окрема таблиця `genres` і FK у `movies`. Зміну схеми роби **міграцією** — скриптом, що змінює
+наявну БД, не втрачаючи даних, і виконується в транзакції:
+
+```sql
+BEGIN;
+
+CREATE TABLE genres (
+  id   integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name text NOT NULL UNIQUE
+);
+
+INSERT INTO genres (name) SELECT DISTINCT genre FROM movies WHERE genre IS NOT NULL;
+
+ALTER TABLE movies ADD COLUMN genre_id integer REFERENCES genres (id);
+UPDATE movies m SET genre_id = g.id FROM genres g WHERE g.name = m.genre;
+ALTER TABLE movies DROP COLUMN genre;
+
+COMMIT;
+```
+
+Порядок важливий: створили нове → перенесли дані → лише тоді прибрали старе. Тепер читаємо через JOIN:
+
+```sql
+SELECT m.title, g.name AS genre
+FROM movies m
+LEFT JOIN genres g ON g.id = m.genre_id
+ORDER BY m.id;
+```
+
+`LEFT JOIN`, бо в «Untitled Draft» жанру немає. У портфоліо-схемі `genres` вже **частина `schema.sql`**, а перенесення
+показано для розуміння міграцій; у фінальному `seed.sql` вставляй жанри перед фільмами й посилайся на `genre_id`.
+
+<Aside type="note" title="Старі запити">
+Запити з уроків 02–04, що використовували `movies.genre`, після міграції треба переписати через `JOIN genres` (`g.name` замість `genre`). Це гарна
+вправа й нагадування, чому зміна схеми зачіпає всі залежні запити, а в реальному проєкті — і тести.
+</Aside>
+
+#### Коли денормалізація виправдана
+
+Іноді дублюють дані свідомо: зберігають `votes_count` в `events`, щоб не рахувати щоразу. Ціна — дані можуть розійтись, тому потрібен
+механізм оновлення. Правило: **спершу нормалізуй, денормалізуй тільки коли виміряв проблему** (урок 07).
+
+### Перелічувані значення: enum, CHECK чи довідник
+
+Для статусу реєстрації (`going`, `waitlist`, `cancelled`) є три шляхи:
+
+```sql
+-- 1. CHECK — просто, легко змінити
+status text NOT NULL DEFAULT 'going' CHECK (status IN ('going', 'waitlist', 'cancelled'))
+
+-- 2. ENUM — тип; компактний, але важче видаляти/перейменовувати значення
+CREATE TYPE rsvp_status AS ENUM ('going', 'waitlist', 'cancelled');
+ALTER TABLE rsvps ADD COLUMN status rsvp_status NOT NULL DEFAULT 'going';
+
+-- 3. Довідникова таблиця з FK — коли значення мають власні атрибути або змінюються без релізу
+```
+
+Для більшості випадків достатньо `CHECK`; обирай довідник, якщо значення додають адміни під час роботи системи.
+
+### Іменування і дрібні правила
+
+- Таблиці — множина в `snake_case` (`members`, `rsvps`), стовпці — `snake_case`, FK — `<таблиця_однина>_id` (`event_id`).
+- Давай обмеженням осмислені імена (`votes_event_member_key`): їх видно в помилках і зручно ловити в тестах.
+- Індекс на кожен FK — окрема тема, детально в уроці [07](/track/t04-sql-postgres/07-indexes-explain/): PostgreSQL **не** створює його автоматично.
+
+<Aside type="tip" title="Мала діаграма — велика користь">
+Перед написанням SQL намалюй 4–5 прямокутників (таблиці) й стрілки FK (наприклад, у Mermaid `erDiagram` або на папері). Якщо складно пояснити
+зв'язки вголос, схема, скоріше за все, потребує переробки.
+</Aside>
+
+## Типові помилки
+
+1. **Гроші в `float`/`double precision`.** Накопичується похибка. Бери `numeric(12, 2)` або цілі копійки.
+2. **`timestamp` без зони для подій.** Різні зони дають різні моменти. Використовуй `timestamptz`.
+3. **Список значень в одній клітинці** (`'sci-fi,thriller'`). Не можна фільтрувати, індексувати й підтримувати цілісність. Роби M:N-таблицю.
+4. **Копія даних замість посилання** (назва фільму в `events`). Розходження при зміні. Зберігай FK.
+5. **Немає `UNIQUE` на природний ідентифікатор** (email). Дублікати акаунтів. Сурогатний PK не замінює унікальність email.
+6. **Стовпець `NULL` «про всяк випадок».** Три значення замість двох і купа пасток з уроку 02. Став `NOT NULL`, а відсутнє — окремою таблицею/`DEFAULT`.
+7. **Міграція, що спершу видаляє старе, а потім переносить.** Дані втрачені. Додай нове → перенеси → видали старе, усе в транзакції.
+
+## Документація та ресурси
+
+1. [PostgreSQL: Data Types](https://www.postgresql.org/docs/current/datatype.html) — огляд типів; детально прочитай `numeric`, `timestamptz`, `text`.
+2. [PostgreSQL: Table Basics і Data Definition](https://www.postgresql.org/docs/current/ddl.html) — `CREATE TABLE`, `ALTER TABLE`, обмеження, зв'язки.
+3. [PostgreSQL: Date/Time Types](https://www.postgresql.org/docs/current/datatype-datetime.html) — чому `timestamptz` і як працюють зони.
+4. [PostgreSQL Wiki: Don't Do This](https://wiki.postgresql.org/wiki/Don%27t_Do_This) — коротка збірка поширених поганих рішень (типи, `timestamp`, `money` тощо).
+5. [Mermaid: Entity Relationship Diagram](https://mermaid.js.org/syntax/entityRelationshipDiagram.html) — як намалювати схему в Markdown.
+
+## Практика
+
+### 🟢 Розминка
+
+Виконай `SELECT 0.1::double precision + 0.2::double precision AS a, 0.1::numeric + 0.2::numeric AS b;` і поясни різницю в `db/NOTES.md`.
+
+**Готово, коли:** бачиш `0.30000000000000004` проти `0.3` і можеш пояснити, чому гроші зберігають у `numeric`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як комп'ютер зберігає `0.1` у двійковій системі?
+2. Сторінка Numeric Types у документації.
+3. Порівняй `real`, `double precision` і `numeric`.
+
+</details>
+
+### 🟡 Основне: RSVP
+
+Додай таблицю `rsvps` зі складеним PK і FK із каскадом; запиши в seed три реєстрації на подію 4. Напиши запит «вільні місця по подіях».
+
+**Готово, коли:** спроба записати той самий `(event_id, member_id)` двічі падає з `23505`; для події 4 вільних місць `9` (12 − 3).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме має бути унікальним у реєстрації?
+2. «Реєстрації на події» в цьому уроці та PRIMARY KEY у розділі Constraints.
+3. `PRIMARY KEY (event_id, member_id)`
+
+</details>
+
+### 🟡 Основне: нормалізація жанрів
+
+Зроби міграцію `movies.genre` → таблиця `genres` + `movies.genre_id` у транзакції. Адаптуй `schema.sql` і `seed.sql` так, щоб свіжа база мала відразу нову структуру.
+
+**Готово, коли:** запит із `LEFT JOIN genres` повертає 6 фільмів, комедій — 2, а `\d movies` більше не показує стовпця `genre`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який порядок кроків гарантує, що дані не загубляться?
+2. «Приклад: виносимо жанр» вище.
+3. `INSERT INTO genres (name) SELECT DISTINCT genre FROM movies WHERE genre IS NOT NULL;`
+
+</details>
+
+### 🟡 Основне: аудит типів
+
+Пройдись по `schema.sql` і для кожного стовпця запиши, чи тип і `NOT NULL` правильні. Додай `CHECK (rating BETWEEN 0 AND 10)` для `movies.rating` і статус до `rsvps`.
+
+**Готово, коли:** вставка рейтингу `11` дає помилку `23514`, статус `'maybe'` відхиляється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які стовпці можуть бути `NULL` і чи це справді потрібно?
+2. «Перелічувані значення».
+3. `ALTER TABLE movies ADD CONSTRAINT movies_rating_range CHECK (rating BETWEEN 0 AND 10);`
+
+</details>
+
+### 🔴 Виклик: дизайн нової функції
+
+Клуб хоче «обговорення»: учасники лишають коментарі до подій, коментар можна відповісти іншим коментарем, а також ставити лайки коментарям. Спроєктуй таблиці
+(`comments`, `comment_likes`), типи, ключі, обмеження, і намалюй `erDiagram` у Mermaid.
+
+**Готово, коли:** у схемі є FK на `events` і `members`, самопосилання `parent_id`, складений PK у лайків, і ти можеш за 2 хвилини пояснити кожну таблицю й чому вона в 3NF.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який тип зв'язку між учасниками та лайкованими коментарями?
+2. «Типи зв'язків» і приклад із `rsvps`.
+3. `parent_id integer REFERENCES comments (id)` — стовпець допускає `NULL` для коментаря верхнього рівня.
+
+</details>
+
+### У портфоліо
+
+- `db/schema.sql`: усі шість таблиць (`members`, `movies`, `genres`, `events`, `votes`, `rsvps`) з обмеженнями.
+- `db/seed.sql`, оновлений під нову схему.
+- `docs/db-schema.md` з Mermaid `erDiagram` і коротким поясненням зв'язків.
+
+## Самоперевірка
+
+<details>
+<summary>Чому для грошей не `double precision`?</summary>
+
+Це двійкове наближене число: `0.1 + 0.2` не точно `0.3`. `numeric` зберігає точне десяткове значення.
+
+</details>
+
+<details>
+<summary>Чим `timestamptz` кращий за `timestamp`?</summary>
+
+`timestamptz` зберігає абсолютний момент часу, тому однаково однозначний для будь-якої часової зони клієнта; `timestamp` не має контексту зони.
+
+</details>
+
+<details>
+<summary>Як реалізувати зв'язок «багато до багатьох»?</summary>
+
+Проміжною таблицею з двома зовнішніми ключами (часто зі складеним PK із них).
+
+</details>
+
+<details>
+<summary>Сформулюй 3NF одним реченням.</summary>
+
+Неключові стовпці залежать від ключа, всього ключа й нічого, крім ключа.
+
+</details>
+
+<details>
+<summary>Навіщо сурогатний ключ, якщо є `UNIQUE (email)`?</summary>
+
+Email може змінитись, а PK має бути стабільним, компактним і не залежати від бізнес-правил; `UNIQUE` лишається для унікальності email.
+
+</details>
+
+<details>
+<summary>Коли `CHECK`, а коли довідникова таблиця для статусів?</summary>
+
+`CHECK` — для невеликого стабільного набору значень; таблиця — якщо набір змінюється без релізу або значення мають додаткові атрибути.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+  <TabItem label="Українською">
+
+1. **Що таке нормалізація і до якої форми ти зазвичай доводиш схему?** Усунення дублювання через розкладання по таблицях; зазвичай до 3NF.
+2. **Сурогатний чи природний ключ?** Сурогатний як PK, природний — під `UNIQUE`.
+3. **`timestamp` чи `timestamptz`?** `timestamptz` для моментів подій; `timestamp` лише для «годинника на стіні» без зони.
+4. **Як зберігати гроші?** `numeric(p, s)` або цілі мінімальні одиниці (копійки).
+5. **Коли денормалізація виправдана?** Коли виміряли проблему продуктивності й готові підтримувати узгодженість (тригери, перерахунок).
+6. **Як змінити схему на живій БД без втрати даних?** Міграцією в транзакції: додати → перенести → видалити, зі зворотною сумісністю для застосунку.
+7. **Пастка: PostgreSQL автоматично створює індекс на FK?** Ні, тільки на PK і `UNIQUE`; індекс на FK створюють вручну.
+
+  </TabItem>
+  <TabItem label="English">
+
+1. **What is normalization and how far do you usually take a schema?** Removing duplication by splitting data across tables; typically to 3NF.
+2. **Surrogate or natural keys?** A surrogate PK, with the natural identifier protected by a UNIQUE constraint.
+3. **`timestamp` or `timestamptz`?** `timestamptz` for event instants; plain `timestamp` has no zone context.
+4. **How do you store money?** `numeric(p, s)` or integer minor units (cents).
+5. **When is denormalization justified?** After you measured a performance problem and can maintain consistency.
+6. **How do you change a live schema without losing data?** A migration in a transaction: add, backfill, then remove, keeping the app backward compatible.
+7. **Trap: does PostgreSQL index foreign key columns automatically?** No, only primary keys and unique constraints; add FK indexes yourself.
+
+  </TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Точні гроші | `numeric(p, s)` | `price numeric(12,2) NOT NULL` |
+| Момент часу | `timestamptz` | `starts_at timestamptz NOT NULL` |
+| Сурогатний ключ | `IDENTITY` | `id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY` |
+| Природний ідентифікатор | `UNIQUE` | `email text NOT NULL UNIQUE` |
+| M:N | проміжна таблиця | `PRIMARY KEY (event_id, member_id)` |
+| Набір значень | `CHECK` / `ENUM` | `CHECK (status IN ('going','waitlist','cancelled'))` |
+| Нормалізація | 3NF | «від ключа, всього ключа, нічого крім ключа» |
+| Змінити схему | міграція в транзакції | `BEGIN; … ALTER …; COMMIT;` |
+
+**Золоті правила:** (1) час — `timestamptz`, гроші — `numeric`; (2) кожен факт в одному місці; (3) змінюй схему міграцією: додати, перенести, потім видалити.
+
+<LessonProgress module="t04-sql-postgres" lesson="06-schema-design" />

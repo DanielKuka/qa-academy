@@ -1,0 +1,219 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зведена шпаргалка по NestJS + Prisma, топ-10 помилок, наскрізна задача на нову можливість API і чекліст умінь модуля."
+sidebar:
+  order: 12
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** усі попередні уроки модуля, особливо [Тести бекенду: unit, e2e з supertest](/track/t05-nestjs/11-nest-testing/)
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+### Структура й життєвий цикл ([Знайомство](/track/t05-nestjs/01-nest-intro/))
+
+| Що | Як |
+|---|---|
+| Новий проєкт / ресурс | `nest new api` / `nest g resource events` |
+| Запуск | `npm run start:dev` |
+| Порядок обробки | middleware → guard → interceptor → pipe → handler → interceptor → exception filter |
+| Де що | контролер — HTTP; сервіс — логіка; модуль — склад |
+
+### Маршрути ([Controllers](/track/t05-nestjs/02-controllers/))
+
+| Що | Як |
+|---|---|
+| Префікс і метод | `@Controller('events')`, `@Get(':id')`, `@Post()` |
+| Параметри | `@Param('id', ParseIntPipe) id: number`, `@Query() q: Dto`, `@Body() dto: Dto` |
+| Статус | `@HttpCode(204)` |
+| Пастка | `params`/`query` — рядки; конкретні маршрути раніше за `:id` |
+
+### DI й модулі ([Providers](/track/t05-nestjs/03-providers-di/), [Модулі](/track/t05-nestjs/04-modules/))
+
+| Що | Як |
+|---|---|
+| Провайдер | `@Injectable()` + `providers: [X]` |
+| Залежність | `constructor(private readonly x: X) {}` |
+| Токен/підміна | `{ provide: TOKEN, useValue/useClass/useFactory }`, `@Inject(TOKEN)` |
+| Між модулями | власник: `exports`; споживач: `imports` |
+| Наскрізне | `@Global()` — обережно |
+
+### Валідація ([DTO](/track/t05-nestjs/05-dto-validation/))
+
+| Що | Як |
+|---|---|
+| Глобально | `new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true })` |
+| Правила | `@IsString() @MinLength(3)`, `@IsOptional()`, `@IsEmail()`, `@Type(() => Number)` |
+| PATCH | `PartialType(CreateDto)` |
+
+### Prisma ([Prisma](/track/t05-nestjs/06-prisma-setup/), [CRUD](/track/t05-nestjs/07-crud-relations/))
+
+| Що | Команда / код |
+|---|---|
+| Міграція (dev / CI) | `prisma migrate dev --name x` / `prisma migrate deploy` |
+| Клієнт, Studio | `prisma generate`, `prisma studio` |
+| Запити | `findMany`, `findUnique`, `create`, `update`, `delete`, `count`, `groupBy` |
+| Зв'язки | `include`, `select`, `@relation`, `@@unique([a, b])` |
+| Пагінація | `skip`, `take`, `orderBy: [{ x: 'asc' }, { id: 'asc' }]` |
+| Коди помилок | `P2002` → `409`; `P2025` → `404` |
+
+### Безпека ([Auth](/track/t05-nestjs/08-auth-guards/))
+
+| Що | Як |
+|---|---|
+| Пароль | `bcrypt.hash` / `bcrypt.compare` |
+| Токен | `jwt.signAsync(payload)`, `jwt.verifyAsync(token)` |
+| Захист | `@UseGuards(JwtAuthGuard)`, `@Roles('ADMIN')` + `RolesGuard` |
+| Правило | особа — із токена; `401` — хто ти, `403` — що можна |
+
+### Помилки, конфіг, документація ([Помилки](/track/t05-nestjs/09-errors-logging/), [Конфіг і Swagger](/track/t05-nestjs/10-config-swagger/))
+
+| Що | Як |
+|---|---|
+| Виняток | `throw new NotFoundException('msg')` |
+| Єдиний формат | `@Catch()` фільтр + `useGlobalFilters` |
+| Логи | `new Logger(X.name)`, interceptor із `tap`, `x-request-id` |
+| Конфіг | `ConfigModule.forRoot({ isGlobal: true, validate })`, `ConfigService` |
+| Swagger | `SwaggerModule.setup('docs', app, document)`, `@ApiProperty` |
+
+### Тести ([Тести бекенду](/track/t05-nestjs/11-nest-testing/))
+
+| Що | Як |
+|---|---|
+| Unit | `Test.createTestingModule` + `useValue(fake)` |
+| E2E | `createNestApplication()` + `configureApp(app)` + `supertest` |
+| Ізоляція | окрема БД, `TRUNCATE`, унікальні дані, `--runInBand` |
+
+## Типові помилки модуля
+
+1. **Довіряти TS-типам як валідації.** Без `ValidationPipe` DTO нічого не перевіряє.
+2. **`params`/`query` без перетворення.** Це рядки; потрібні `ParseIntPipe`/`@Type`.
+3. **Провайдер не експортовано або продубльовано в `providers`.** Помилка resolve чи два екземпляри зі своїм станом.
+4. **Інваріанти лише в коді, а не в БД.** Перевірка «чи є голос» перед вставкою → гонка. Потрібен `@@unique`.
+5. **Пагінація без детермінованого сортування.** Дублі й пропуски на межах сторінок.
+6. **Віддавати модель цілком** (`passwordHash`) і не обмежувати зайві поля (mass assignment).
+7. **`500` на передбачувану помилку** (дубль, не знайдено); різний формат помилок.
+8. **Конфіг і секрети розкидані й не перевіряються;** `.env` у git; одна БД для dev і тестів.
+9. **E2E не повторює конфіг `main.ts`** і ділить дані між тестами; залежність від порядку.
+10. **«Лікувати» нестабільність `sleep`** замість пошуку причини (гонка, дані, повільний хеш).
+
+## Підсумкова практика
+
+Наскрізна задача: **«Результати голосування»**. Додаємо в API нову можливість, проходячи всі шари: схема, сервіс, DTO, auth, помилки, Swagger, тести.
+
+Вимоги до фічі:
+
+- Адмін (або ведучий події) може **закрити голосування**: `POST /events/:id/close`. Після закриття нові голоси відхиляються (`409`).
+- Будь-який автентифікований учасник бачить **результати**: `GET /events/:id/results` — список фільмів з кількістю голосів, відсортований за спаданням голосів, а за рівності — за `movieId` (детермінований порядок).
+- Подія зберігає, коли голосування закрито (`votingClosedAt`, необов'язкове).
+
+### 🟡 Крок 1. Схема й міграція
+
+Додай `votingClosedAt DateTime?` до `Event`, створи міграцію, онови seed.
+
+**Критерій готовності:** `prisma migrate deploy` на чистій БД застосовує всі міграції; у `migration.sql` видно нову колонку; існуючі події мають `NULL`.
+
+### 🟡 Крок 2. Сервіс, DTO, права
+
+Реалізуй `close` і `results` (через `groupBy` або `include` + підрахунок), правила доступу (ведучий або адмін), помилки (`404`, `403`, `409` при повторному закритті — вирішіть: ідемпотентно `200` чи `409`; зафіксуй рішення в README).
+
+**Критерій готовності:** матриця «маршрут × роль» для двох нових ендпоінтів заповнена й перевірена вручну.
+
+### 🟡 Крок 3. Swagger і формат помилок
+
+Задокументуй нові маршрути (`@ApiTags`, `@ApiResponse` для `200/401/403/404/409`), онови `openapi.json`.
+
+**Критерій готовності:** у Swagger UI «Try it out» працює для обох ендпоінтів; `openapi.json` оновлено в git.
+
+### 🔴 Крок 4. Тести
+
+Напиши:
+- unit-тести правил сервісу (закрити може лише ведучий/адмін; повторне закриття);
+- e2e: голос після закриття → `409`; результати правильно відсортовані й узгоджені з голосами; чужий учасник не закриє → `403`;
+- гонка: закриття паралельно з голосуванням не повинно залишити голос, доданий після `votingClosedAt` (подумай, як це гарантувати: перевірка в одній транзакції; опиши обмеження підходу в README, навіть якщо повного рішення немає).
+
+**Критерій готовності:** `npm run test` і `npm run test:e2e` зелені з чистої БД; «ручна мутація» (прибрати перевірку закриття) червонить принаймні один тест.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де саме виконується перевірка «голосування закрите» і що буде, якщо між перевіркою й вставкою голосування закрили?
+2. Prisma docs: `$transaction`, інтерактивні транзакції; нагадай собі [Транзакції, ACID](/track/t04-sql-postgres/08-transactions/).
+3. Одна з ідей: умовне оновлення в БД (`updateMany` з умовою `votingClosedAt: null`) і перевірка кількості змінених рядків.
+
+</details>
+
+## Чекліст: що я маю вміти після модуля
+
+- [ ] Я поясню DI в Nest і чому провайдери, а не `new`
+  - [ ] Можу показати, як підмінити залежність у тесті
+  - [ ] Розумію наслідки singleton-провайдерів
+- [ ] Я розкладаю API на модулі, DTO і сервіси
+  - [ ] Контролер тонкий; валідація в DTO; логіка в сервісі
+  - [ ] Знаю різницю `imports`/`exports`/`providers`
+- [ ] Я пишу міграції Prisma й зв'язки між моделями
+  - [ ] Відрізняю `migrate dev` / `deploy` / `reset`
+  - [ ] Моделюю унікальні обмеження й `onDelete`
+  - [ ] Роблю детерміновану пагінацію й фільтри
+- [ ] Я захищаю маршрути через JWT guard і ролі
+  - [ ] Розрізняю `401` і `403`; не довіряю id з тіла
+  - [ ] Не віддаю `passwordHash`; одна помилка для неправильного входу
+- [ ] Я покриваю власний API e2e-тестами
+  - [ ] Окрема БД, чищення, унікальні дані, `--runInBand`
+  - [ ] Тестую негативні випадки, ролі, гонки
+  - [ ] Перевіряю, що тести червоніють при поломці коду
+- [ ] Маю єдиний формат помилок, логи з контекстом і Swagger, що збігається з поведінкою
+
+## Міні-завдання для портфоліо
+
+Мета: `apps/api` — NestJS + PostgreSQL + Prisma («клуб переглядів»: реєстрація, події, голосування) зі Swagger і e2e-тестами. Кроки:
+
+1. **Структура:** модулі `auth`, `members`, `movies`, `events`, `votes`, `prisma`; `AppModule` лише збирає їх.
+2. **Дані:** `schema.prisma`, міграції в git, `seed.ts` (фільми, адмін), `.env.example` без секретів.
+3. **Безпека:** реєстрація, вхід, JWT-guard, ролі; матриця доступу в README.
+4. **Якість API:** `ValidationPipe` із `whitelist`, єдиний формат помилок, логи з `x-request-id`.
+5. **Документація:** Swagger на `/docs`, файл `openapi.json` у репозиторії, розділ «Як запустити» (БД, міграції, seed, тести).
+6. **Тести:** unit для сервісів, e2e-набір, що запускається однією командою на чистій тестовій БД; таблиця «мутація → тест».
+7. **Нотатка в README** (5–8 речень): що в API ризикованіше за все й як це перевіряється — основа для твоїх майбутніх Playwright і k6 тестів.
+
+Подробиці про структуру репозиторію — у [Портфоліо](/track/portfolio/).
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Поясни dependency injection у Nest і чому це важливо для тестування.
+2. Як влаштований життєвий цикл запиту в Nest? Що виконується раніше: guard чи pipe?
+3. Які обов'язкові налаштування `ValidationPipe` ти вмикаєш і чому?
+4. Як у Prisma гарантувати «один голос на подію» й що буде, якщо перевіряти це лише в коді?
+5. У чому різниця між `migrate dev` і `migrate deploy`? Що запускаєш у CI?
+6. Як реалізувати ролі й чим `401` відрізняється від `403`?
+7. Як побудувати стабільний e2e-набір із БД? Що з ізоляцією, порядком і паралельністю?
+8. Яка різниця між unit і e2e для API? Що ти не мокатимеш і чому?
+9. Як ти перевіриш, що документація Swagger не розходиться з реальним API?
+10. **З пасткою.** Усі тести зелені, але на CI реєстрація повертає `500`. Назви три причини, які ти перевіриш першими.
+    (Не застосовані міграції / відсутня змінна конфігу чи секрет / невідповідна версія БД або не повторена конфігурація застосунку; почати з логів і request id.)
+
+</TabItem>
+<TabItem label="English">
+
+1. Explain dependency injection in Nest and why it matters for testing.
+2. How does the request lifecycle work? Which runs first, guards or pipes?
+3. Which `ValidationPipe` options do you always enable and why?
+4. How do you guarantee “one vote per event” in Prisma, and what happens if you only check in code?
+5. What is the difference between `migrate dev` and `migrate deploy`? Which one runs in CI?
+6. How do you implement roles, and how do `401` and `403` differ?
+7. How do you build a stable DB-backed e2e suite? What about isolation, ordering and parallelism?
+8. What is the difference between unit and e2e tests for an API? What would you not mock, and why?
+9. How would you verify the Swagger docs match the real API?
+10. **Trap.** All tests are green, but registration returns `500` in CI. Name three causes you'd check first.
+    (Migrations not applied / missing config value or secret / DB version mismatch or app config not replicated in tests; start from the logs and the request id.)
+
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t05-nestjs" lesson="12-cheatsheet" />

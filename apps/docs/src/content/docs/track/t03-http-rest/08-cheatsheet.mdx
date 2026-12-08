@@ -1,0 +1,249 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Ти зводиш знання про HTTP і REST в одну шпаргалку, закріплюєш їх наскрізною задачею й готуєш портфоліо-артефакт."
+sidebar:
+  order: 8
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Дизайн REST і контракт OpenAPI](/track/t03-http-rest/07-rest-openapi/)
+> **Час:** ≈ 2 год
+
+## Шпаргалка модуля
+
+### Модель HTTP ([урок 1](/track/t03-http-rest/01-http-basics/))
+
+| Тема | Суть |
+|---|---|
+| Ланцюжок виклику | DNS → TCP → TLS → запит → відповідь → keep-alive/закриття |
+| Запит | метод + шлях + версія, заголовки, порожній рядок, тіло |
+| Відповідь | версія + код, заголовки, тіло |
+| `fetch` | не кидає помилку на 4xx/5xx; тіло читається один раз |
+| URL | `new URL()` + `searchParams`; `#fragment` на сервер не йде |
+| Версії | 1.1 текст; 2 бінарний multiplexing; 3 поверх QUIC; семантика спільна |
+
+### Методи й ідемпотентність ([урок 2](/track/t03-http-rest/02-methods-idempotency/))
+
+| Метод | Safe | Idempotent |
+|---|---|---|
+| GET / HEAD / OPTIONS | так | так |
+| PUT / DELETE | ні | так |
+| POST | ні | ні |
+| PATCH | ні | залежить |
+
+`PUT` — повна заміна, `PATCH` — часткова зміна. Ідемпотентність — про **стан**, не про код. Для `POST` — idempotency key.
+
+### Статус-коди ([урок 3](/track/t03-http-rest/03-status-codes/))
+
+| Ситуація | Код |
+|---|---|
+| Успіх / створено / без тіла | 200 / 201 + `Location` / 204 |
+| Поганий синтаксис / невалідні дані | 400 / 422 |
+| Не автентифікований / немає прав | 401 / 403 |
+| Немає ресурсу / метод не дозволено | 404 / 405 + `Allow` |
+| Конфлікт зі станом | 409 |
+| Забагато запитів | 429 + `Retry-After` |
+| Помилка сервера / недоступний | 500 / 503, 504 |
+
+### Заголовки й кеш ([урок 4](/track/t03-http-rest/04-headers-content/))
+
+| Задача | Як |
+|---|---|
+| Формат тіла | `Content-Type: application/json` (порівнюй префікс) |
+| Домовитись про формат | `Accept`, `Accept-Language`, `Accept-Encoding` |
+| Не зберігати | `Cache-Control: no-store`; `no-cache` = «перевіряй» |
+| Умовний запит | `ETag` ↔ `If-None-Match` → 304 |
+| Захист від перезапису | `If-Match` → 412 |
+
+### Cookies, сесії, CORS ([урок 5](/track/t03-http-rest/05-cookies-cors/))
+
+| Тема | Суть |
+|---|---|
+| Cookie | `Set-Cookie` у відповіді → `Cookie` у запитах; у Node `fetch` jar немає |
+| Атрибути | `HttpOnly`, `Secure`, `SameSite`, `Max-Age` |
+| CORS | лише браузер; `Allow-Origin`, preflight `OPTIONS`; з credentials — без `*` |
+
+### Автентифікація ([урок 6](/track/t03-http-rest/06-auth-jwt-oauth/))
+
+| Тема | Суть |
+|---|---|
+| Basic / Bearer | Base64 не шифрує; токен пред'являють у `Authorization` |
+| JWT | `header.payload.signature`; payload читається всіма; перевіряй підпис, `exp`, `aud` |
+| OAuth 2.0 | делегований доступ; Authorization Code + PKCE, Client Credentials |
+| 401 / 403 | хто ти / що тобі можна |
+
+### REST і OpenAPI ([урок 7](/track/t03-http-rest/07-rest-openapi/))
+
+| Тема | Суть |
+|---|---|
+| Дизайн | іменники, методи як дії, вкладення, пагінація, узгоджені формати |
+| OpenAPI | `paths`, `parameters`, `requestBody`, `responses`, `components/schemas`, `security` |
+| Контракт | звіряй спеку з реальною відповіддю автоматично |
+
+## Типові помилки модуля
+
+1. Вважати, що `fetch` відхиляється на 4xx/5xx, і перевіряти лише `res.ok` замість точного коду.
+2. Читати тіло відповіді двічі й клеїти URL рядками.
+3. Перевіряти ідемпотентність за кодами замість стану; тестувати лише одноразовий `POST`.
+4. Плутати 401 і 403, 400 і 422, 409 і 422; приймати 500 на невалідний ввід.
+5. Порівнювати `content-type` через `===` (ігнорувати `charset`).
+6. Думати, що `no-cache` забороняє кеш; відповіді з персональними даними без `private`/`no-store`.
+7. Довіряти CORS «в Postman» і вважати, що CORS захищає API.
+8. Вважати Base64 і JWT-payload зашифрованими; класти в токен чутливе.
+9. Довіряти декодованому JWT без перевірки підпису й `exp`; не тестувати прострочені й підроблені токени.
+10. Специфікація OpenAPI відстала від коду; описано лише «щасливий» шлях.
+
+## Підсумкова практика
+
+Наскрізна задача: **«HTTP-перевірка клубу»**. Ти збираєш міні-стенд і набір перевірок, що зачіпає всі теми модуля.
+Роби в `playground/t03/capstone/` ([портфоліо](/track/portfolio/)).
+
+### 🟡 Крок 1: стенд
+
+Збери один сервер `club-server.ts` на `node:http`, що поєднує попередні уроки: ресурси `events` (CRUD із правильними
+методами й кодами), `POST /login` (JWT), захищені маршрути з ролями, `ETag` на `GET /events/:id`, CORS з allowlist,
+пагінація `GET /events?limit=&offset=`. Порт і секрет — з env (`PORT`, `JWT_SECRET`), без значень у коді.
+
+**Готово, коли:** `node --experimental-strip-types club-server.ts` стартує, а `curl -i` на кожен сценарій
+показує очікувані код і заголовки.
+
+<details>
+<summary>Підказки</summary>
+
+1. Розбий сервер на невеликі функції-обробники: маршрутизація, автентифікація, CORS. Що спільне для всіх запитів?
+2. Скористайся своїми серверами з уроків 2–6: це збирання, а не нове проєктування.
+3. Фрагмент: `const port = Number(process.env.PORT ?? 3500);`
+
+</details>
+
+### 🟡 Крок 2: набір перевірок
+
+Напиши `club.test.ts` на `node:test` із **мінімум 20 перевірками**, згрупованими за темами: методи й ідемпотентність
+(4), коди (6), заголовки й кеш (4), cookie/CORS (3), токени (5). Кожна перевірка має повідомлення, що пояснює
+очікування. Використай параметризацію там, де сценарії схожі.
+
+**Готово, коли:** `node --test` дає 20+ зелених тестів; для трьох обраних вручну поломок сервера (наприклад,
+прибрати перевірку підпису, змінити 404 на 200, прибрати `Vary`) відповідні тести падають.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як сервер запускати й зупиняти в `before`/`after`, щоб тести не залежали від зовнішнього процесу?
+2. [Node.js: node:test](https://nodejs.org/docs/latest/api/test.html) — хуки `before`, `after`, `describe`.
+3. Фрагмент: `const server = createServer(handler); await new Promise<void>(r => server.listen(0, r));` — порт 0 дає вільний порт.
+
+</details>
+
+### 🔴 Крок 3: проти публічного API
+
+Адаптуй частину перевірок (заголовки, коди, форма відповіді) для `https://jsonplaceholder.typicode.com` і
+`https://httpbin.org`. Для зовнішніх сервісів додай таймаут, одну повторну спробу на мережеву помилку й окремий
+статус «SKIP» при недоступності (щоб падіння чужого сервісу не червонило твій набір).
+
+**Готово, коли:** набір проходить за наявності інтернету й дає SKIP, а не FAIL, якщо хост недоступний; у коментарі
+описано, чому fake-API не доводить поведінку справжнього бекенду.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як відрізнити «мережа недоступна» від «відповідь неправильна» в коді перевірки?
+2. Згадай урок про [Async у Node](/track/t02-nodejs/06-async-patterns/): таймаути й повтори.
+3. Фрагмент: у `node:test` є `t.skip('причина')` та опція `skip` у `test(name, { skip }, fn)`.
+
+</details>
+
+### 🔴 Крок 4: специфікація й перевірка контракту
+
+Опиши `club-server.ts` у `docs/openapi.yaml` і додай `contract-check.ts`: для кожної операції звіряє описані коди з
+реальними відповідями на 5+ сценаріїв. Знайди й виправ щонайменше одну розбіжність між спекою та сервером
+(така майже завжди знайдеться).
+
+**Готово, коли:** скрипт повертає код виходу 0, а в `docs/api-notes.md` записано, яку розбіжність знайдено й де
+виправлено — у коді чи в специфікації.
+
+<details>
+<summary>Підказки</summary>
+
+1. З чого почати: з тих кодів, що є в спеці, чи з тих, що реально повертає сервер?
+2. Повернись до практики [уроку 7](/track/t03-http-rest/07-rest-openapi/).
+3. Фрагмент: `process.exitCode = mismatches.length > 0 ? 1 : 0;`
+
+</details>
+
+## Чекліст: що я маю вміти після модуля
+
+Базові вміння (checkpoints модуля):
+
+- [ ] Я поясню різницю між `PUT`, `PATCH`, `POST` та ідемпотентність, і перевірю її тестом за станом.
+- [ ] Я знаю, коли очікувати 401, 403, 404, 409, 422 і 429, і не приймаю 500 на невалідний ввід.
+- [ ] Я розбираю JWT (header, payload, signature) і знаю, що в ньому не можна зберігати.
+- [ ] Я прочитаю специфікацію OpenAPI й знайду в ній невідповідності з реальним API.
+
+Деталізація:
+
+- [ ] Я вмію розкласти один `fetch`-виклик на DNS, TCP, TLS, запит і відповідь.
+- [ ] Я збираю URL через `URL`/`searchParams` і читаю тіло відповіді один раз.
+- [ ] Я розрізняю safe й idempotent методи й тестую повторний `POST`.
+- [ ] Я знаю, що `no-cache` не забороняє кеш, і перевіряю `ETag` / `If-None-Match` / `If-Match`.
+- [ ] Я розумію атрибути cookie (`HttpOnly`, `Secure`, `SameSite`) і preflight у CORS.
+- [ ] Я пояснюю, чому «в Postman працює» не доводить, що CORS налаштований.
+- [ ] Я пишу негативні тести токенів: прострочений, підроблений, `alg: none`, без прав.
+- [ ] Я знаю схеми Authorization Code з PKCE та Client Credentials і де які застосовують.
+- [ ] Я оцінюю дизайн REST: іменники, методи, коди, пагінація, узгодженість форматів.
+- [ ] Я не зберігаю токени й секрети в коді, а беру з env/CI secrets.
+
+## Міні-завдання для портфоліо
+
+Додай `docs/api-notes.md` у портфоліо-репозиторій ([портфоліо](/track/portfolio/)): перелік методів, кодів і
+заголовків майбутнього бекенду + перші HTTP-перевірки на публічному API через `fetch`. Крок за кроком:
+
+1. **Скелет `docs/api-notes.md`.** Розділи: «Ресурси й шляхи», «Методи й ідемпотентність», «Коди відповідей»,
+   «Заголовки й кеш», «Cookies і CORS», «Автентифікація», «Помилки (формат тіла)». Об'єднай нотатки з практик
+   попередніх уроків (вони вже підписані «У портфоліо»).
+2. **Таблиця ресурсів клубу.** Для `events`, `members`, `votes`, `movies`: шляхи, методи, успішні коди, коди помилок,
+   чи потрібна автентифікація й яка роль.
+3. **Формат помилки.** Один стандартний JSON помилки (наприклад, у стилі Problem Details) із прикладом для 422 і 409.
+4. **Політика безпеки.** Cookie-атрибути, строк життя токена, список claims, що не потраплять у JWT.
+5. **Перші HTTP-перевірки.** Перенеси в `tests/http/` (або `playground/t03/`) мінімум 5 перевірок проти
+   `jsonplaceholder.typicode.com` і/або `httpbin.org` через `fetch` (код, `content-type`, форма відповіді, негативний
+   сценарій, таймаут). Додай у `package.json` скрипт `test:http`.
+6. **Спека.** Поклади `docs/openapi.yaml` і згадай у нотатках, що саме нею описано.
+
+**Критерій готовності:** документ читається без твого коментаря; `npm run test:http` проходить локально.
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Опиши, що відбувається від `fetch` до відповіді сервера.** — DNS, TCP, TLS, запит, відповідь; помилка `fetch` лише без відповіді.
+2. **`PUT` чи `PATCH` для зміни одного поля?** — `PATCH`; `PUT` замінює ресурс повністю й затре решту полів.
+3. **Як перевірити ідемпотентність `DELETE`?** — Викликати двічі й порівняти стан; коди можуть відрізнятись (204, 404).
+4. **401, 403, 404, 409, 422, 429: що кожен означає?** — Не автентифікований, немає прав, немає ресурсу, конфлікт зі станом, невалідні за змістом дані, ліміт запитів.
+5. **Як працює кешування з `ETag`?** — `If-None-Match` зі збереженим ETag; збіг → 304 без тіла.
+6. **Що таке CORS і чому Postman його «не бачить»?** — Це механізм браузера, що обмежує читання міжсайтових відповідей; Postman — не браузер.
+7. **Як влаштований JWT і що в ньому не можна зберігати?** — Header, payload, signature; payload читабельний, тож без паролів і чутливих даних.
+8. **Чим OAuth 2.0 відрізняється від автентифікації?** — Це делегований доступ; автентифікація поверх нього — OpenID Connect.
+9. **З пасткою: API повертає 200 і `{ "error": ... }` на помилки. Це проблема?** — Так, ламає клієнтів, ретраї й моніторинг; код має відображати результат.
+10. **З пасткою: специфікація каже 404, API повертає 403 на чужий ресурс. Хто правий?** — Потрібен розбір: може бути свідоме приховування існування (тоді оновити спеку) або баг (тоді виправити код).
+
+</TabItem>
+<TabItem label="English">
+
+1. **Walk me through a `fetch` call from start to the server's response.** — DNS, TCP, TLS, request, response; `fetch` rejects only when no response arrives.
+2. **PUT or PATCH to change one field?** — PATCH; PUT replaces the entire resource and would wipe the other fields.
+3. **How do you verify DELETE is idempotent?** — Call it twice and compare state; the codes may differ (204 then 404).
+4. **What do 401, 403, 404, 409, 422 and 429 mean?** — Unauthenticated, forbidden, not found, conflict with state, semantically invalid data, rate limit.
+5. **How does ETag-based caching work?** — The client sends `If-None-Match` with the stored ETag; a match returns 304 with no body.
+6. **What is CORS and why doesn't Postman see it?** — It's a browser mechanism limiting cross-origin reads; Postman isn't a browser.
+7. **How is a JWT built and what must never go into it?** — Header, payload, signature; the payload is readable, so no passwords or sensitive data.
+8. **How does OAuth 2.0 differ from authentication?** — OAuth is delegated authorization; authentication on top of it is OpenID Connect.
+9. **Trap: an API returns 200 with an error object on failures. Is that a problem?** — Yes, it breaks clients, retries and monitoring; the status code must reflect the outcome.
+10. **Trap: the spec says 404 but the API returns 403 for another user's resource. Who's right?** — It needs triage: it may be a deliberate choice to hide existence (update the spec) or a bug (fix the code).
+
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t03-http-rest" lesson="08-cheatsheet" />

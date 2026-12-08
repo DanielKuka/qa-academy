@@ -1,0 +1,355 @@
+---
+title: "Controllers і маршрутизація: параметри, query, body"
+description: "Вмітимеш описувати маршрути, читати params, query і body, задавати статус-коди та бачити, де ламається обробка запиту."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Знайомство: Nest CLI, структура проєкту, життєвий цикл запиту](/track/t05-nestjs/01-nest-intro/) · [Методи, безпечність та ідемпотентність](/track/t03-http-rest/02-methods-idempotency/) · [Статус-коди](/track/t03-http-rest/03-status-codes/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Ти пишеш тест на `GET /events/abc`. Очікуєш `400` (id має бути числом), а API повертає `500`, бо
+рядок `abc` дійшов до бази. Це реальний баг: клієнт помилився, а сервер «впав». Знати, **як контролер
+розбирає параметри**, — це знати, які негативні тести писати.
+
+Другий приклад: `POST /events` повертає `200` замість `201`, а `DELETE` повертає тіло, хоча має `204`.
+Контракт API порушено, і клієнти (фронтенд, мобільний застосунок, твої тести) почнуть робити
+хибні припущення. Статус-код — це частина контракту, і його задає контролер.
+
+Третій: `GET /events?limit=10&limit=20`. Що прийде: число, рядок чи масив? Query-параметри — завжди
+рядки (або масиви рядків), і саме тут ховаються найпростіші й найнеприємніші баги.
+
+## Концепція
+
+### Маршрут = клас + метод
+
+```ts
+import { Controller, Get } from '@nestjs/common';
+
+@Controller('events') // префікс усіх маршрутів цього класу
+export class EventsController {
+  @Get() // GET /events
+  findAll() {
+    return [{ id: 1, title: 'Вечір Кубрика' }];
+  }
+}
+```
+
+Фінальний шлях збирається з префікса контролера й шляху методу. Метод повертає значення — Nest сам
+перетворить його на JSON і поставить статус. Для коду, що повертає об'єкт чи масив, за замовчуванням
+`200` (для `POST` — `201`).
+
+Декоратори HTTP-методів: `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`. Вони відповідають
+методам з уроку [Методи, безпечність та ідемпотентність](/track/t03-http-rest/02-methods-idempotency/).
+
+| Дія клубу | HTTP | Шлях | Типовий успіх |
+|---|---|---|---|
+| Список подій | GET | `/events` | `200` |
+| Одна подія | GET | `/events/:id` | `200` або `404` |
+| Створити подію | POST | `/events` | `201` |
+| Оновити частково | PATCH | `/events/:id` | `200` |
+| Видалити | DELETE | `/events/:id` | `204` |
+
+### Параметри шляху: `@Param`
+
+```ts
+import { Controller, Get, Param } from '@nestjs/common';
+
+@Controller('events')
+export class EventsController {
+  @Get(':id')
+  findOne(@Param('id') id: string) {
+    // id — ЗАВЖДИ рядок, навіть якщо в URL число
+    return { id };
+  }
+}
+```
+
+Це перша пастка: `GET /events/5` дає `id === '5'` (рядок). Якщо ти порівняєш його з числом через `===`,
+пошук нічого не знайде.
+
+Перетворення й перевірка — справа **pipes**. Вбудований `ParseIntPipe` робить саме це:
+
+```ts
+@Get(':id')
+findOne(@Param('id', ParseIntPipe) id: number) {
+  return { id };
+}
+```
+
+Тепер `GET /events/abc` автоматично дає `400 Bad Request`, а `GET /events/5` — число `5`.
+Саме про такий негативний тест ми говорили на початку. Детально про pipes — в уроці 5.
+
+### Query-параметри: `@Query`
+
+```ts
+import { Get, Query } from '@nestjs/common';
+
+@Get()
+findAll(@Query('status') status?: string, @Query('limit') limit?: string) {
+  return { status, limit };
+}
+```
+
+`GET /events?status=planned&limit=10` дає `status === 'planned'`, `limit === '10'`.
+Знову рядки. Без перетворення ти не можеш робити `limit + 1` (вийде `'101'`).
+
+Усі query одним об'єктом:
+
+```ts
+@Get()
+findAll(@Query() query: Record<string, string>) { /* ... */ }
+```
+
+У вдалій архітектурі замість `Record<string, string>` використовують **DTO-клас** із валідацією — це урок 5.
+
+### Тіло запиту: `@Body`
+
+```ts
+import { Body, Post } from '@nestjs/common';
+
+@Post()
+create(@Body() body: { title: string; startsAt: string }) {
+  return { id: 1, ...body };
+}
+```
+
+Тип `{ title: string; ... }` — лише підказка для TypeScript. **Під час виконання** ніхто не перевіряє,
+що `title` справді рядок: TS-типи зникають після компіляції. Якщо клієнт надішле `{"title": 123}`, код
+отримає число. Захист — валідація (урок 5). Запам'ятай це розрізнення — воно один з головних SDET-висновків модуля:
+**типи не захищають від поганого вводу, це робить валідація**.
+
+### Статус-код і заголовки: `@HttpCode`, `@Header`
+
+```ts
+import { Delete, HttpCode, HttpStatus } from '@nestjs/common';
+
+@Delete(':id')
+@HttpCode(HttpStatus.NO_CONTENT) // 204
+remove(@Param('id', ParseIntPipe) id: number) {
+  // нічого не повертаємо
+}
+```
+
+`@HttpCode` змінює успішний статус. Статус помилки задається не тут, а викиданням винятків
+(`NotFoundException` тощо — урок 9).
+
+### Порядок маршрутів має значення
+
+```ts
+@Get('my')       // GET /events/my
+findMine() {}
+
+@Get(':id')      // GET /events/:id
+findOne(@Param('id') id: string) {}
+```
+
+Якби `:id` стояв **вище** за `my`, слово `my` потрапило б у параметр `id`. Конкретні маршрути
+оголошуй раніше за параметризовані. Це класичний «чомусь повертає 404/400 на валідний шлях».
+
+### Рівні «тонкого» контролера
+
+Нормальний контролер робить лише три речі: **прийняв вхід → викликав сервіс → повернув результат**.
+
+```ts
+@Post()
+create(@Body() dto: CreateEventDto) {
+  return this.eventsService.create(dto); // жодної логіки тут
+}
+```
+
+Сервіси й `this.eventsService` — предмет уроку 3. Поки що можеш повертати заглушки.
+
+### Генератор: `nest g resource`
+
+Щоб не друкувати вручну, CLI вміє генерувати шаблон:
+
+```sh
+nest g resource events
+```
+
+Він запитає тип транспорту (обери REST API) і чи генерувати CRUD-точки. Ти отримаєш модуль, контролер,
+сервіс і DTO. Генератор економить час, але **прочитай, що він створив** — ти відповідаєш за кожен рядок.
+
+## Типові помилки
+
+1. **Вважати, що `@Param('id')` — число.** Це рядок. Порівняння `event.id === id` не спрацює.
+   Рішення: `ParseIntPipe` (`@Param('id', ParseIntPipe) id: number`).
+2. **Довіряти типу `@Body() body: { title: string }`.** Типи не існують у runtime. Рішення: DTO-клас
+   + `ValidationPipe` (урок 5).
+3. **Не вказати `@HttpCode` і віддавати `200` на видалення.** Клієнт чекає `204`. Перевіряй статус у тесті явно.
+4. **Параметризований маршрут перед конкретним.** `:id` «з'їдає» `my`. Конкретні маршрути — першими.
+5. **Парсити query руками (`parseInt(limit)`) без перевірки на `NaN`.** `?limit=abc` дає `NaN`, і БД
+   отримує сміття. Використовуй pipe (`ParseIntPipe`, `DefaultValuePipe`) або DTO.
+6. **Повертати 200 з тілом `{ error: ... }`.** Помилка має бути помилковим статусом, інакше клієнтські
+   тести (і проксі, кеші, моніторинг) її не побачать.
+
+## Документація та ресурси
+
+- [Nest: Controllers](https://docs.nestjs.com/controllers) — декоратори запитів, `@Param`, `@Query`, `@Body`, `@HttpCode`, wildcards. Прочитай повністю.
+- [Nest: Pipes](https://docs.nestjs.com/pipes) — розділ про вбудовані pipes (`ParseIntPipe` та інші); решту залиш на урок 5.
+- [MDN: HTTP request methods](https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods) — коли який метод.
+- [MDN: HTTP response status codes](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status) — довідник кодів.
+- [Nest: CRUD generator](https://docs.nestjs.com/recipes/crud-generator) — що створює `nest g resource`.
+
+## Практика
+
+Працюй у `apps/api` портфоліо ([Портфоліо](/track/portfolio/)). Дані поки що тримай у масиві в пам'яті
+всередині контролера: БД буде в уроці 6.
+
+### 🟢 Розминка: GET-маршрути
+
+Створи `EventsController` з префіксом `events`: `GET /events` повертає масив із трьох подій
+(id, title, status), `GET /events/:id` повертає одну або `{}`.
+
+**Критерій готовності:** `curl -i localhost:3000/events` — `200` і масив; `curl -i localhost:3000/events/1` — об'єкт.
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки Nest знає, що `1` у шляху — це `id`?
+2. Розділ «Route parameters» у Controllers.
+3. `@Get(':id') findOne(@Param('id') id: string)`; пошук у масиві через `find`, порівняй `String(e.id) === id`.
+
+</details>
+
+### 🟡 Основне: усі п'ять операцій
+
+Реалізуй `POST`, `PATCH`, `DELETE` для `events` над масивом у пам'яті. Використай `ParseIntPipe`, `@HttpCode`
+для `DELETE` (204). Якщо події з таким id немає — поки що кидай `NotFoundException` (імпорт із `@nestjs/common`).
+
+**Критерій готовності (перевір `curl`-ом або Postman):**
+- `POST /events` → `201` і створений об'єкт з новим id;
+- `GET /events/abc` → `400`;
+- `GET /events/999` → `404`;
+- `DELETE /events/1` → `204` без тіла; повторний `DELETE /events/1` → `404`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що станеться з `DELETE`, якщо ресурс уже видалено: «успіх» чи «не знайдено»? Згадай урок про ідемпотентність.
+2. Розділ Exception filters / Built-in HTTP exceptions у документації Nest.
+3. `if (!event) throw new NotFoundException('Event not found');`
+
+</details>
+
+### 🟡 Основне: query-фільтр
+
+Додай до `GET /events` фільтр `?status=planned` і ліміт `?limit=2`. Ліміт має стати числом; якщо його не передали — за замовчуванням `10`.
+
+**Критерій готовності:** `?limit=2` повертає 2 елементи; `?limit=abc` → `400`; без `limit` повертається не більше 10.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який вбудований pipe задає значення за замовчуванням?
+2. Nest: Pipes, розділ про `DefaultValuePipe`.
+3. `@Query('limit', new DefaultValuePipe(10), ParseIntPipe) limit: number`
+
+</details>
+
+### 🔴 Виклик: таблиця негативних випадків
+
+Склади таблицю (у `apps/api/README.md`) із мінімум 10 негативних і граничних запитів до `events`:
+`id` від'ємний, `id` дуже великий, `id=1.5`, порожнє тіло, `limit=0`, `limit=-1`, зайвий query тощо. Для кожного запиши
+**очікуваний** статус із твого розуміння API і **фактичний** — після запуску. Розбіжності — це або баги, або
+рішення, які треба прийняти (наприклад, чи допустимий `limit=0`).
+
+**Критерій готовності:** у таблиці 10+ рядків, кожен перевірений реально; для розбіжностей є пояснення «баг» або «домовленість».
+
+### У портфоліо
+
+- `EventsController` із повним набором маршрутів і правильними статус-кодами.
+- Таблиця негативних випадків у `apps/api/README.md` — майбутня основа для тестів.
+
+## Самоперевірка
+
+<details>
+<summary>Якого типу значення приходить у `@Param('id')` для `GET /events/5`?</summary>
+
+Рядок `'5'`. Щоб отримати число, використовують `ParseIntPipe`, який заодно повертає `400` для нечислових значень.
+
+</details>
+
+<details>
+<summary>Чому тип `@Body() body: { title: string }` не захищає від числа в `title`?</summary>
+
+Типи TypeScript видаляються при компіляції. У runtime тіло — просто розібраний JSON. Для перевірки потрібні
+DTO-клас і `ValidationPipe`.
+
+</details>
+
+<details>
+<summary>Який статус зазвичай повертає успішне `DELETE` і як це задати?</summary>
+
+`204 No Content`. Задають через `@HttpCode(HttpStatus.NO_CONTENT)` (або `@HttpCode(204)`).
+
+</details>
+
+<details>
+<summary>Чому порядок оголошення маршрутів важливий?</summary>
+
+Маршрути зіставляються в порядку оголошення. `:id` збігається з будь-яким рядком, тому конкретний шлях
+на кшталт `my` має стояти раніше.
+
+</details>
+
+<details>
+<summary>Як отримати всі query-параметри разом і чому там усі значення — рядки?</summary>
+
+`@Query()` без аргументів дає об'єкт. Query-рядок в URL — текст, тому числа й булеві значення треба
+перетворювати (pipe або DTO з трансформацією).
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Як у Nest описати маршрут `GET /events/:id` і отримати параметр?
+2. Чим відрізняються `@Param`, `@Query` і `@Body`?
+3. Як змінити статус-код успішної відповіді?
+4. Що повертає `GET /events/abc`, якщо в тебе `ParseIntPipe`, а що — якщо його немає й у БД шукають за числовим id?
+5. Які негативні тести ти напишеш для ендпоінта `POST /events`?
+6. **З пасткою.** Тип у сигнатурі `@Body() dto: CreateEventDto` гарантує, що `dto.title` — рядок. Це правда?
+   (Ні: типи зникають у runtime; гарантію дає `ValidationPipe`.)
+
+</TabItem>
+<TabItem label="English">
+
+1. How do you declare a `GET /events/:id` route and read the parameter in Nest?
+2. What is the difference between `@Param`, `@Query` and `@Body`?
+3. How do you change the success status code of a handler?
+4. What does `GET /events/abc` return with `ParseIntPipe`, and what might happen without it?
+5. Which negative tests would you write for `POST /events`?
+6. **Trap.** “The type `CreateEventDto` in the handler signature guarantees `dto.title` is a string.” True?
+   (No — types are erased at runtime; the guarantee comes from `ValidationPipe`.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як |
+|---|---|
+| Префікс маршрутів | `@Controller('events')` |
+| Метод HTTP | `@Get()`, `@Post()`, `@Patch(':id')`, `@Delete(':id')` |
+| Параметр шляху як число | `@Param('id', ParseIntPipe) id: number` |
+| Query з типом і дефолтом | `@Query('limit', new DefaultValuePipe(10), ParseIntPipe) limit: number` |
+| Тіло запиту | `@Body() dto: CreateEventDto` |
+| Статус відповіді | `@HttpCode(HttpStatus.NO_CONTENT)` |
+| Згенерувати ресурс | `nest g resource events` |
+
+**Золоті правила**
+
+1. `params` і `query` — це рядки, доки їх не перетворено.
+2. Типи TS не валідують вхід у runtime.
+3. Конкретні маршрути — перед параметризованими; статус — частина контракту.
+
+<LessonProgress module="t05-nestjs" lesson="02-controllers" />

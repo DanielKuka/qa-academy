@@ -1,0 +1,354 @@
+---
+title: "Кеш і артефакти: швидкість і збереження результатів"
+description: "Ти прискорюєш пайплайн кешем залежностей і зберігаєш звіти, трейси та файли між кроками й jobs через artifacts."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Тригери й матриці: PR, push, schedule, matrix](/track/t09-github-actions/02-triggers-matrix/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Пайплайн, що виконується 15 хвилин, перестають чекати: розробники зливають «на свій страх», бо зелений
+чекати довго. Дві з цих 15 хвилин часто йдуть просто на `npm ci` і завантаження браузерів — щоразу з нуля,
+бо runner чистий. **Кеш (cache)** повертає ці хвилини.
+
+А коли тест упав лише в CI, без **артефактів (artifacts)** ти не маєш нічого, крім рядка «Timeout 30000ms
+exceeded». З трейсом Playwright, скриншотом і HTML-звітом ти відкриваєш причину за дві хвилини. Кеш робить
+пайплайн швидким, артефакти роблять падіння зрозумілими.
+
+## Концепція
+
+### Кеш проти артефактів: різні задачі
+
+| | Cache | Artifact |
+|---|---|---|
+| Навіщо | **прискорити** повторні запуски | **зберегти результат** запуску |
+| Що зберігає | залежності, завантажені файли | звіти, трейси, логи, збірки |
+| Хто читає | наступні запуски (і гілки) | людина або інший job того ж запуску |
+| Можна втратити? | так, це лише оптимізація | ні, це результат |
+| Ключ | `key` (хеш lock-файлу) | `name` |
+
+Якщо без кешу пайплайн усе одно працює (повільніше) — це кеш. Якщо без файлу ти «осліп» — це артефакт.
+
+### Найпростіший кеш: вбудований у `setup-node`
+
+```yaml
+- uses: actions/setup-node@v7
+  with:
+    node-version-file: .nvmrc
+    cache: npm
+```
+
+`cache: npm` кешує **глобальний кеш npm** (завантажені тарболи пакетів), ключ рахується з `package-lock.json`.
+Зміна lock-файлу → новий ключ → кеш збудується заново. Це покриває 90% потреб без жодного власного YAML.
+
+### Власний кеш: `actions/cache`
+
+```yaml
+- uses: actions/cache@v4          # версію актуальну дивись у Marketplace
+  with:
+    path: ~/.cache/some-tool
+    key: some-tool-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+    restore-keys: |
+      some-tool-${{ runner.os }}-
+```
+
+- `path` — що зберігати;
+- `key` — точний «відбиток» кешу: якщо збігається, кеш відновлюється (cache hit);
+- `restore-keys` — запасні префікси: якщо точного ключа немає, візьми найближчий старий кеш (частковий hit);
+- `hashFiles(...)` — хеш файлів; зміна вмісту дає новий ключ.
+
+Золоте правило ключа: **у ньому має бути все, від чого залежить вміст кешу** (ОС, lock-файл, версія інструмента).
+Забудеш ОС — Windows-кеш завантажиться на Linux.
+
+<Aside type="note" title="Правила кешу">
+Кеші живуть обмежений час, мають ліміт загального розміру на репозиторій, а запуск у PR бачить кеші своєї
+гілки й цільової. Актуальні цифри й правила доступу між гілками дивись у документації «Dependency caching».
+</Aside>
+
+### Браузери Playwright: кешувати чи ні?
+
+Завантаження браузерів (`npx playwright install --with-deps`) — це сотні мегабайтів. Спокуса закешувати
+`~/.cache/ms-playwright`. Але системні залежності (`--with-deps`) ставляться на **кожному** запуску через apt, і кеш
+не скорочує цей крок повністю. Офіційна позиція Playwright у CI-посібнику: кешувати браузери зазвичай не
+радять. Простіша альтернатива — запускати job у контейнері з офіційним образом, де все вже є (ти знаєш цей
+підхід з модуля Docker). Перевір актуальну рекомендацію на сторінці Playwright CI.
+
+Висновок: спершу **виміряй**, скільки часу займає крок, і лише тоді оптимізуй. У логу кожен крок має тривалість.
+
+### Артефакти: зберегти файли запуску
+
+```yaml
+- name: Run tests
+  run: npx playwright test
+
+- uses: actions/upload-artifact@v7
+  if: ${{ !cancelled() }}
+  with:
+    name: playwright-report
+    path: playwright-report/
+    retention-days: 14
+    if-no-files-found: warn
+```
+
+Розбір:
+
+- `name` — ім'я артефакта; воно з'явиться внизу сторінки запуску, звідки його можна завантажити як zip;
+- `path` — файл, тека або glob;
+- `retention-days` — скільки зберігати (економить квоту сховища);
+- `if-no-files-found` — що робити, якщо файлів нема: `warn` (за замовчуванням), `error` або `ignore`;
+- `if: ${{ !cancelled() }}` — **критично**: за замовчуванням наступні кроки пропускаються після падіння.
+  Без цієї умови артефакт із падінням тестів ніколи не завантажиться, а він і потрібен саме тоді.
+
+Різниця `always()` і `!cancelled()`: `always()` виконується навіть після скасування запуску, а `!cancelled()` — ні.
+Для завантаження звітів зазвичай використовують `!cancelled()`; `always()` теж працює, але може тримати скасований
+запуск довше.
+
+### Що варто зберігати
+
+| Артефакт | Коли |
+|---|---|
+| `playwright-report/` (HTML-звіт) | завжди, коли є UI-тести |
+| `test-results/` (трейси, відео, скриншоти) | при падінні |
+| `allure-results/` | для побудови Allure-звіту (урок 6) |
+| логи сервера/контейнерів | при падінні |
+| `coverage/` | для звіту покриття |
+
+Секретів, `.env` і дампів з персональними даними в артефактах бути не має: до артефактів відкритого
+репозиторію може мати доступ будь-хто.
+
+### Передача файлів між jobs
+
+Jobs працюють на різних машинах, тому «сховище між ними» — це артефакти:
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm ci && npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  e2e:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4   # версію дивись у Marketplace
+        with:
+          name: dist
+          path: dist/
+      - run: ls dist
+```
+
+`upload-artifact` кладе файли в сховище запуску, `download-artifact` забирає. Зверни увагу: в одному запуску
+імена артефактів мають бути унікальними — це важливо для матриць.
+
+### Артефакти в матриці: унікальні імена
+
+```yaml
+strategy:
+  matrix:
+    browser: [chromium, firefox]
+steps:
+  - run: npx playwright test --project=${{ matrix.browser }}
+  - uses: actions/upload-artifact@v7
+    if: ${{ !cancelled() }}
+    with:
+      name: report-${{ matrix.browser }}
+      path: playwright-report/
+```
+
+Якщо двоє jobs запишуть `name: playwright-report`, виникне конфлікт: в одному запуску ім'я артефакта має бути
+унікальним. Додавай до імені значення матриці. Зливати їх потім можна через `pattern` і `merge-multiple` у
+`download-artifact` — ми скористаємось цим в уроці про шардинг.
+
+### Результат тесту як «summary»
+
+Крім файлів, можна показати короткий текст прямо на сторінці запуску. У будь-якому кроці shell:
+
+```yaml
+- run: echo "Пройшло ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+```
+
+Усе, що дописане у файл `$GITHUB_STEP_SUMMARY`, відображається як markdown на сторінці запуску. Зручно для
+короткого резюме («12 тестів, 1 flaky»), не відкриваючи лог.
+
+## Типові помилки
+
+1. **Артефакт без `if: ${{ !cancelled() }}`** → після падіння тестів крок пропускається, звіту немає. Додавай умову.
+2. **Кеш без lock-файлу в ключі** → кеш не оновлюється при зміні залежностей, або навпаки оновлюється щоразу.
+   Ключ = ОС + хеш lock-файлу.
+3. **Однакове `name` в матриці** → конфлікт імен. Додай `${{ matrix.* }}` до імені.
+4. **Кешування `node_modules` цілком** → між версіями Node та ОС він ламається. Кешуй глобальний кеш менеджера
+   пакетів (це робить `cache: npm`), а `node_modules` відновлюй `npm ci`.
+5. **Артефакти без `retention-days`** → сховище швидко заповнюється. Став 7–14 днів для звітів.
+6. **Секрети чи `.env` у `path`** → вони стануть доступні для завантаження. Перевіряй вміст теки, яку вивантажуєш.
+
+## Документація та ресурси
+
+1. [Dependency caching](https://docs.github.com/en/actions/using-workflows/caching-dependencies-to-speed-up-workflows) —
+   принципи ключів, `restore-keys`, ліміти.
+2. [Storing workflow data as artifacts](https://docs.github.com/en/actions/using-workflows/storing-workflow-data-as-artifacts) —
+   upload/download, retention.
+3. [actions/cache на GitHub](https://github.com/actions/cache) — README з прикладами для різних екосистем і актуальною версією.
+4. [actions/upload-artifact на GitHub](https://github.com/actions/upload-artifact) — параметри й нюанси версій.
+5. [Playwright: CI — що вивантажувати](https://playwright.dev/docs/ci-intro) — пояснення про звіт і браузери в CI.
+
+## Практика
+
+Працюй у портфоліо-репозиторії ([Портфоліо-проєкт](/track/portfolio/)).
+
+### 🟢 Розминка: виміряй
+
+Відкрий останній запуск свого `pr-check` і випиши тривалість кожного кроку (checkout, setup-node, `npm ci`, тести).
+
+**Критерій готовності:** у `docs/ci-notes.md` — таблиця «крок → секунди» і висновок, який крок найдовший.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де в інтерфейсі показано час кроку?
+2. Розгорни крок у логу запуску.
+3. Запусти двічі й порівняй: чи прискорився `setup-node` на другий раз?
+
+</details>
+
+### 🟡 Основне: кеш залежностей
+
+Увімкни `cache: npm` у `setup-node` (якщо ще немає). Запусти workflow двічі поспіль.
+
+**Критерій готовності:** у логу кроку `setup-node` на другому запуску видно «Cache restored» (cache hit), а крок `npm ci`
+не довшає. Змінивши залежність у `package.json` + lock, ти бачиш новий кеш.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме кешує `cache: npm` і який файл визначає ключ?
+2. README `actions/setup-node`, розділ про caching.
+3. Параметр `cache-dependency-path` потрібен, якщо lock-файл лежить не в корені (monorepo).
+
+</details>
+
+### 🟡 Основне: звіт падіння як артефакт
+
+Додай після тестів крок `upload-artifact` для `playwright-report/` (або будь-якої теки з результатами) з `!cancelled()` і
+`retention-days`. Навмисно зламай тест у PR.
+
+**Критерій готовності:** на сторінці запуску внизу є артефакт `playwright-report`; ти скачуєш і відкриваєш `index.html`
+у браузері; після виправлення тесту артефакт усе одно є (бо `!cancelled()`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що станеться з кроком вивантаження, якщо попередній крок упав і немає умови?
+2. Функції статусу в розділі «Expressions».
+3. Мінімум: `if: ${{ !cancelled() }}`, `name`, `path`, `retention-days`.
+
+</details>
+
+### 🔴 Виклик: артефакт між jobs і matrix
+
+Зроби job `build` (виробляє будь-яку теку, наприклад `dist/` або файл `build-info.txt` із SHA коміту через `${{ github.sha }}`)
+і job `verify` із матрицею з двох значень, який завантажує артефакт, виводить його вміст і вивантажує власний
+артефакт з унікальним іменем.
+
+**Критерій готовності:** у запуску є артефакти `build-info`, `verify-a`, `verify-b`; `verify` показує у логу
+вміст файлу з `build`.
+
+### У портфоліо
+
+- `pr-check.yml` із кешем залежностей і артефактом звіту.
+- У `docs/ci-notes.md` — таблиця вимірів «до/після кешу» і пояснення, що кешуєш і чому.
+
+## Самоперевірка
+
+<details>
+<summary>Чим cache відрізняється від artifact?</summary>
+
+Cache — оптимізація швидкості для майбутніх запусків, його втрата ні на що не впливає, крім часу.
+Artifact — збережений результат запуску (звіти, збірки, трейси), який читає людина або інший job.
+</details>
+
+<details>
+<summary>З чого складається хороший ключ кешу?</summary>
+
+З усього, від чого залежить вміст: ОС, хеш lock-файлу (`hashFiles`), за потреби версія інструмента.
+</details>
+
+<details>
+<summary>Навіщо `restore-keys`?</summary>
+
+Якщо точного ключа немає, GitHub шукає кеш за префіксом і відновлює найближчий. Це дає частковий hit:
+залежності докачаються лише ті, що змінились.
+</details>
+
+<details>
+<summary>Чому звіт тестів завантажують з `if: ${{ !cancelled() }}`?</summary>
+
+За замовчуванням кроки після падіння пропускаються, а звіт потрібен саме при падінні. Умова змушує крок виконатись, але
+не запускає його при скасуванні.
+</details>
+
+<details>
+<summary>Як передати файл з одного job-а в інший?</summary>
+
+Через artifacts: перший job робить `upload-artifact`, другий (з `needs`) — `download-artifact`.
+</details>
+
+<details>
+<summary>Чому в матриці артефактам треба різні імена?</summary>
+
+В одному запуску ім'я артефакта має бути унікальним. Додавай до імені значення матриці, наприклад `report-${{ matrix.browser }}`.
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+- Як ви прискорюєте CI-пайплайн з тестами? Почніть із вимірювання.
+- Чим кеш відрізняється від артефактів?
+- Як будується ключ кешу і що таке `restore-keys`?
+- Які файли ви вивантажуєте як артефакти при падінні UI-тестів?
+- Як передати дані між jobs?
+- Чому зберігання `retention-days` має значення?
+- **З пасткою:** «Ми закешували `node_modules` за ключем `v1`. Після оновлення залежності тести ведуть себе дивно, у CI не те, що локально. Що не так?» (Ключ не залежить від lock-файлу, тож кеш застарів. Кешуй глобальний кеш пакетного менеджера з ключем на основі хеша lock-файлу.)
+</TabItem>
+<TabItem label="English">
+- How do you speed up a CI pipeline that runs tests? Where do you start?
+- What is the difference between cache and artifacts?
+- How is a cache key built, and what are `restore-keys`?
+- Which files do you upload as artifacts when UI tests fail?
+- How do you pass data between jobs?
+- Why does artifact retention matter?
+- **Trap:** "We cached `node_modules` under the key `v1`. After a dependency update CI behaves strangely, differently from local. What's wrong?" (The key doesn't depend on the lock file, so the cache is stale. Cache the package manager's global cache with a key derived from the lock file hash.)
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Кеш npm | вбудований | `setup-node` → `cache: npm` |
+| Власний кеш | `actions/cache` | `key: x-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}` |
+| Зберегти звіт | `upload-artifact` | `name: playwright-report`, `path: playwright-report/` |
+| Навіть при падінні | умова | `if: ${{ !cancelled() }}` |
+| Термін життя | параметр | `retention-days: 14` |
+| Між jobs | download | `download-artifact` у job з `needs` |
+| Матриця | унікальне ім'я | `name: report-${{ matrix.browser }}` |
+| Короткий текст у запуску | файл | `echo "..." >> "$GITHUB_STEP_SUMMARY"` |
+
+**Золоті правила:**
+1. Спершу виміряй, потім кешуй.
+2. Ключ кешу = усе, від чого залежить вміст.
+3. Артефакт-звіт завантажується завжди (`!cancelled()`), а без секретів.
+
+<LessonProgress module="t09-github-actions" lesson="03-cache-artifacts" />

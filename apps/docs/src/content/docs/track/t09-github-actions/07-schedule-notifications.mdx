@@ -1,0 +1,355 @@
+---
+title: "Нічні прогони й сповіщення про падіння"
+description: "Ти запускаєш повні набори за розкладом і робиш так, щоб про падіння команда дізнавалась сама, без ручного заглядання у вкладку Actions."
+sidebar:
+  order: 7
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Шардинг Playwright і публікація звітів (Pages)](/track/t09-github-actions/06-sharding-reports/) · [Секрети, змінні й environments](/track/t09-github-actions/04-secrets-environments/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Швидкий PR-набір перевіряє те, що змінилось. Але є речі, які ламаються без жодного коміту: протермінований
+сертифікат, зміна стороннього API, дані на staging, дрейф залежностей, повільна деградація. Їх ловить лише
+**регулярний повний прогін** — зазвичай уночі, коли ніхто не чекає на результат.
+
+Але нічний прогін корисний, лише якщо **хтось дізнається про падіння**. Червоний запуск, який ніхто не відкриває,
+гірший за відсутність прогону: він створює ілюзію контролю. Задача SDET — зробити так, щоб сигнал дійшов до людей,
+а шум не привчив їх ігнорувати повідомлення.
+
+## Концепція
+
+### Що саме запускати вночі
+
+| Швидкий набір (PR) | Нічний набір |
+|---|---|
+| lint, unit, швидкі API-тести | повний регресійний набір, усі браузери |
+| хвилини | десятки хвилин, шардинг |
+| блокує merge | не блокує, але сигналізує |
+| тільки змінене | smoke проти staging, довгі сценарії, перформанс-smoke |
+
+Нічні прогони — місце для того, що **занадто повільне або нестабільне** для PR, але важливе: повна матриця браузерів,
+перевірки зовнішніх інтеграцій, контрактні тести проти реального стенду.
+
+### Розклад + ручний запуск
+
+```yaml
+name: Nightly
+
+on:
+  schedule:
+    - cron: '0 1 * * *'     # 01:00 UTC щодня
+  workflow_dispatch:         # можна запустити вручну для перевірки
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+```
+
+З уроку 2 ти знаєш: час у UTC, запуск може запізнюватись, розклад читається лише з default-гілки. Додаткові
+факти для нічних прогонів:
+
+- у **публічному** репозиторії GitHub вимикає розклад, якщо в репо тривалий час нема активності (деталі й строк дивись у документації);
+  його можна ввімкнути знову вручну;
+- `workflow_dispatch` додавай **завжди** — інакше щоб перевірити нічний workflow, довелось би чекати ніч;
+- `cancel-in-progress: false` для нічного, щоб новий запуск не обривав довгий попередній.
+
+### Статус job-а: `success()`, `failure()`, `always()`
+
+Кроки сповіщення мають запускатись саме при падінні, але кроки після червоного за замовчуванням пропускаються. Умови:
+
+| Функція | Коли виконується |
+|---|---|
+| `success()` | усе попереднє успішне (за замовчуванням) |
+| `failure()` | щось у цьому job-і (або в `needs`) упало |
+| `cancelled()` | запуск скасовано |
+| `always()` | завжди, навіть при скасуванні |
+
+```yaml
+- name: Notify on failure
+  if: failure()
+  run: echo "Нічний прогін упав"
+```
+
+### Окремий job сповіщення
+
+Надійніший шаблон: окремий job, що чекає на тестові jobs і вирішує, чи слати сигнал.
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm ci
+      - run: npm run test:full
+
+  notify:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Є падіння, шлемо сповіщення"
+```
+
+`needs: test` + `if: failure()` означає: «запустись, якщо `test` (або будь-який із `needs`) упав». Для набору з
+кількома jobs (shard-и) перелічуй їх усі в `needs`.
+
+### Спосіб 1: вбудовані сповіщення GitHub
+
+Найпростіше: GitHub за замовчуванням надсилає e-mail і/або веб-сповіщення про провалені запуски **тому, хто останній змінив
+cron-рядок workflow** або ініціював запуск. Налаштовується в особистих Settings → Notifications → Actions. Для
+команди цього замало: сигнал потрапляє одній людині, яка до того ж може бути на відпустці.
+
+### Спосіб 2: повідомлення в канал через webhook
+
+Більшість чатів (Slack, Teams, Discord, Telegram-боти) приймають HTTP POST на **incoming webhook**. URL вебхука — це
+секрет: той, хто його знає, може писати в канал. Зберігай у `secrets`.
+
+```yaml
+  notify:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send message
+        env:
+          WEBHOOK_URL: ${{ secrets.CHAT_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl --fail --silent --show-error \
+            -X POST -H 'Content-Type: application/json' \
+            -d "{\"text\": \"Нічний прогін упав: $RUN_URL\"}" \
+            "$WEBHOOK_URL"
+```
+
+Деталі: формат JSON залежить від сервісу (поле `text` у Slack-подібних; перевір документацію свого чату). Посилання
+на запуск збираємо з контекстів `github.server_url`, `github.repository`, `github.run_id` — по ньому відкривається
+лог. Секрет передано через `env`, а не прямо в команду, за правилами уроку 4.
+
+### Спосіб 3: issue на падіння
+
+Повідомлення в чаті зникає в стрічці. **Issue** лишається, має відповідального й історію. Зручно для регулярних
+нічних падінь: створювати issue, якщо його ще немає.
+
+```yaml
+  report-issue:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "Nightly run failed" \
+            --body "Запуск: $RUN_URL"
+```
+
+`gh` (GitHub CLI) уже встановлений на runner-ах GitHub. Права `issues: write` додано **лише цьому job-у**
+(least privilege). Щоб не плодити дублі, перед створенням можна перевірити відкриті issue з таким заголовком
+(`gh issue list --search ...`) і додати коментар до наявного: ця логіка — хороша вправа нижче.
+
+### Борись із шумом
+
+Сповіщення, які приходять щоночі через нестабільний тест, швидко ігнорують («cry wolf»). Інструменти:
+
+- **retries** у Playwright (`retries: 1` у CI) — прибирають випадкові падіння, але подивись на «flaky»-позначки у
+  звіті: це борг, який треба закрити;
+- сповіщай про **підсумок** запуску, а не про кожен тест;
+- у повідомленні — коротко: що впало, посилання на звіт і на запуск;
+- розрізняй **червоне через баг** і **червоне через інфраструктуру** (не запустився runner, не відповів
+  staging): різні адресати.
+
+### Звіт про успіх теж корисний
+
+Не обов'язково слати «все добре» щоночі, але **тиша** не повинна бути єдиною ознакою життя пайплайну. Хороша
+практика — бейдж нічного прогону в `README` (його статус видно відразу) та короткий summary через
+`$GITHUB_STEP_SUMMARY` з підсумком (скільки пройшло, скільки flaky).
+
+## Типові помилки
+
+1. **Сповіщення без `if: failure()`** → воно приходить і при успіху, або (навпаки) пропускається після червоного кроку. Для повідомлення про падіння став `failure()`.
+2. **Сповіщення прямо в кроці після тестів** → після падіння тестового кроку наступні кроки job-а пропускаються. Роби окремий job із `needs`.
+3. **URL вебхука в коді або `vars`** → будь-хто зможе писати в канал. Тільки `secrets`.
+4. **Нічний прогін без `workflow_dispatch`** → щоб перевірити зміни, чекаєш ніч. Завжди додавай ручний запуск.
+5. **Cron «по Києву»** → розклад у UTC. Підписуй у коментарі, яку годину за місцевим часом це означає узимку й влітку.
+6. **Хронічно червоний нічний прогін** → усі звикають і не реагують. Або чини, або виведи нестабільні тести в окремий карантинний набір.
+
+## Документація та ресурси
+
+1. [Events that trigger workflows: schedule](https://docs.github.com/en/actions/using-workflows/events-that-trigger-workflows#schedule) —
+   синтаксис і нюанси розкладу (якщо якір не спрацював, відкрий сторінку й знайди розділ `schedule`).
+2. [Contexts](https://docs.github.com/en/actions/learn-github-actions/contexts) — `github.run_id`, `github.repository` та інші.
+3. [GitHub CLI: gh issue create](https://cli.github.com/manual/gh_issue_create) — опції створення issue.
+4. [Playwright: Retries](https://playwright.dev/docs/test-retries) — retries і flaky-тести.
+5. Документація вашого чату щодо **incoming webhooks** (шукай «incoming webhook» у документації свого сервісу).
+
+## Практика
+
+Працюй у портфоліо-репозиторії ([Портфоліо-проєкт](/track/portfolio/)). Для чату можна взяти безкоштовний сервіс із
+incoming webhook (наприклад, тестовий канал у Discord або Slack-workspace для себе). Якщо не хочеш чат, виконуй варіант з issue.
+
+### 🟢 Розминка: ручний нічний workflow
+
+Створи `.github/workflows/nightly.yml` із `workflow_dispatch` і `schedule` (cron на 01:00 UTC), що запускає повний
+тестовий набір. Запусти вручну кнопкою.
+
+**Критерій готовності:** workflow з'являється у списку Actions, ручний запуск проходить; у коментарі біля cron
+записано, яка це година за твоїм часом.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому в нічного workflow завжди має бути ручний тригер?
+2. Урок про тригери: розділ `schedule`.
+3. `on:` → `schedule:` → `- cron: '0 1 * * *'` та окремий ключ `workflow_dispatch:`.
+
+</details>
+
+### 🟡 Основне: окремий job сповіщення
+
+Додай job `notify` з `needs: test` та `if: failure()`, який просто друкує повідомлення із посиланням на запуск. Навмисно зламай
+тест і запусти вручну.
+
+**Критерій готовності:** при червоному `test` job `notify` виконується; при зеленому — позначений як `skipped`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому окремий job надійніший за крок після тестів?
+2. Розділ «Expressions» → функції статусів.
+3. Посилання складай з `github.server_url`, `github.repository`, `github.run_id`.
+
+</details>
+
+### 🟡 Основне: сигнал туди, де його побачать
+
+Зроби реальне сповіщення: webhook у чат (URL у `secrets`) **або** `gh issue create` із `permissions: issues: write`.
+
+**Критерій готовності:** після навмисного падіння ти отримуєш повідомлення в каналі (або з'являється issue) із посиланням на
+запуск; в логу значення вебхука не видно.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який вид секрету вимагає webhook-URL?
+2. Документація «gh issue create» або incoming webhook вашого сервісу.
+3. Скелет `curl --fail -X POST -H 'Content-Type: application/json' -d '...' "$WEBHOOK_URL"`; `WEBHOOK_URL` передай через `env`.
+
+</details>
+
+### 🔴 Виклик: без дублів
+
+Доповни варіант із issue: якщо відкрите issue «Nightly run failed» уже існує, додавай коментар із новим посиланням замість нового
+issue; коли прогін знову зелений, закривай issue автоматично.
+
+**Критерій готовності:** три нічні запуски підряд, що падають, дають **одне** issue з трьома коментарями; перший зелений запуск
+закриває його (перевір ручними запусками).
+
+<details>
+<summary>Підказки</summary>
+
+1. Як за `gh` знайти вже відкрите issue за заголовком?
+2. Довідка `gh issue list`, `gh issue comment`, `gh issue close`.
+3. Для зеленого запуску потрібен ще один job з `if: success()`.
+
+</details>
+
+### У портфоліо
+
+- `.github/workflows/nightly.yml`: розклад + ручний запуск, повний набір зі шардингом, окремий job сповіщення.
+- Секрет `CHAT_WEBHOOK_URL` (лише в Settings, не в коді) або workflow з issue.
+- Бейдж нічного workflow у `README.md` і абзац у `docs/ci-notes.md`: що перевіряє нічний прогін і хто реагує на падіння.
+
+## Самоперевірка
+
+<details>
+<summary>Навіщо нічний прогін, якщо є PR-перевірки?</summary>
+
+PR перевіряє лише змінене й має бути швидким. Нічний прогін ловить повільні сценарії, повну матрицю браузерів і
+зміни, що відбулися без коміту (зовнішні API, дані, сертифікати, дрейф залежностей).
+</details>
+
+<details>
+<summary>Чому сповіщення краще робити окремим job-ом?</summary>
+
+Після падіння кроку інші кроки того ж job-а пропускаються. Окремий job із `needs` та `if: failure()` запуститься незалежно й
+може збирати стан кількох job-ів.
+</details>
+
+<details>
+<summary>Чим `always()` відрізняється від `failure()`?</summary>
+
+`failure()` — лише при падінні попередніх кроків/jobs, `always()` — завжди, навіть при скасуванні запуску.
+</details>
+
+<details>
+<summary>Чому URL вебхука зберігають у `secrets`?</summary>
+
+Хто знає URL, може надсилати повідомлення в канал від імені інтеграції. Це не публічна інформація.
+</details>
+
+<details>
+<summary>Чим небезпечний хронічно червоний нічний прогін?</summary>
+
+До червоного звикають, і реальні регресії губляться в шумі. Нестабільне треба чинити або карантинити.
+</details>
+
+<details>
+<summary>У якому часовому поясі працює `cron` у Actions і що це означає для планування?</summary>
+
+У UTC. Час за місцевим поясом зсувається з переходом на літній/зимовий час, тож це слід враховувати й документувати.
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+- Що ви запускаєте за розкладом, а що на кожен PR?
+- Як гарантувати, що команда дізнається про падіння нічного прогону?
+- Як налаштувати сповіщення в чат із GitHub Actions? Де зберігати URL вебхука?
+- Які статус-функції ви знаєте в `if` і коли використовуєте кожну?
+- Як ви боретесь із «шумом» від нестабільних тестів у сповіщеннях?
+- Чому нічний workflow має `workflow_dispatch`?
+- **З пасткою:** «Я додав крок `curl` у webhook у кінець job-а з тестами, але повідомлення не приходить, коли тести падають. Чому?» (Після падіння кроку наступні кроки пропускаються. Потрібен `if: failure()` на кроці або окремий job із `needs`.)
+</TabItem>
+<TabItem label="English">
+- What do you run on a schedule versus on every pull request?
+- How do you make sure the team learns about a nightly failure?
+- How do you send a chat notification from GitHub Actions? Where do you keep the webhook URL?
+- Which status functions can you use in `if`, and when do you use each?
+- How do you keep notification noise from flaky tests under control?
+- Why should a nightly workflow also have `workflow_dispatch`?
+- **Trap:** "I added a webhook `curl` step at the end of the test job, but no message arrives when tests fail. Why?" (After a failing step, later steps are skipped. You need `if: failure()` on the step, or a separate job with `needs`.)
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Нічний запуск | `schedule` | `cron: '0 1 * * *'` (UTC) |
+| Перевірити вручну | `workflow_dispatch` | `on: workflow_dispatch` |
+| Лише при падінні | умова | `if: failure()` |
+| Незалежне сповіщення | окремий job | `notify: needs: test` |
+| Посилання на запуск | контексти | `${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}` |
+| Webhook у чат | secret + curl | `curl --fail -X POST -d '...' "$WEBHOOK_URL"` |
+| Створити issue | `gh` | `gh issue create --title ... --body ...` + `issues: write` |
+| Не обривати довгий прогін | `concurrency` | `cancel-in-progress: false` |
+
+**Золоті правила:**
+1. Нічний прогін без сповіщення не існує.
+2. Сповіщення — окремий job; URL — у secrets.
+3. Хронічно червоне — це несправний сигнал: чини або карантинь.
+
+<LessonProgress module="t09-github-actions" lesson="07-schedule-notifications" />

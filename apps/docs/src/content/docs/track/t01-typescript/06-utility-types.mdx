@@ -1,0 +1,361 @@
+---
+title: "Utility types: Partial, Pick, Omit, Record, ReturnType та ін."
+description: "Після уроку ти вироблятимеш нові типи з існуючих (Partial, Pick, Omit, Record, ReturnType, Awaited) замість копіювання описів."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Generics: параметри типів, обмеження, значення за замовчуванням](/track/t01-typescript/05-generics/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- API-ендпоінт `POST /members` приймає `name` і `email`, а повертає ще й `id`. Тип `Member` — повний. Для
+  запиту потрібен «без `id`». Копіювати поля в другий інтерфейс — значить, коли додадуть нове поле,
+  одну з копій забудуть. Utility types виводять другий тип із першого.
+- Тест оновлення профілю: `PATCH /members/1` приймає **частину** полів. Тип такого тіла — `Partial<Member>`.
+- Об'єкт «очікувані статус-коди для кожної дії» — `Record<Action, number>`: компілятор не дасть забути жодну дію.
+
+## Концепція
+
+### Ідея: типи з типів
+
+**Utility types** — вбудовані generic-типи, що перетворюють один тип в інший. Ти вже знаєш generics,
+тож це просто готові «функції над типами». Усі приклади на одному інтерфейсі:
+
+```ts
+interface Member {
+  id: number;
+  name: string;
+  email: string;
+  nickname?: string;
+}
+```
+
+### `Partial<T>`: усі поля необов'язкові
+
+```ts
+type MemberPatch = Partial<Member>;
+// { id?: number; name?: string; email?: string; nickname?: string }
+
+const patch: MemberPatch = { name: 'Нове' };
+```
+
+Ідеально для тіла `PATCH` і для `overrides` у фабриці тестових даних.
+
+Протилежність — `Required<T>`: усі поля обов'язкові.
+
+### `Readonly<T>`: усе тільки для читання
+
+```ts
+const m: Readonly<Member> = { id: 1, name: 'Оля', email: 'a@b.test' };
+m.name = 'Інша';   // помилка
+```
+
+### `Pick<T, Keys>`: взяти лише потрібні поля
+
+```ts
+type MemberPreview = Pick<Member, 'id' | 'name'>;
+// { id: number; name: string }
+```
+
+### `Omit<T, Keys>`: викинути зайві поля
+
+```ts
+type CreateMemberBody = Omit<Member, 'id'>;
+// { name: string; email: string; nickname?: string }
+```
+
+`Pick` — «візьми ці», `Omit` — «усе, крім цих». Обирай той, у якого **список коротший**.
+
+### `Record<Keys, Value>`: словник із відомими ключами
+
+```ts
+type Action = 'create' | 'update' | 'delete';
+
+const expectedStatus: Record<Action, number> = {
+  create: 201,
+  update: 200,
+  delete: 204,
+};
+```
+
+Якщо додати до `Action` новий варіант, `expectedStatus` перестане компілюватись, доки не додаси
+значення. Це страховка від «забули оновити таблицю».
+
+Для довільних ключів: `Record<string, number>`.
+
+### `ReturnType<F>` і `Parameters<F>`
+
+Тип результату й параметрів функції — **без дублювання**:
+
+```ts
+function createVote(movieId: number, memberId: number, value: number) {
+  return { movieId, memberId, value, createdAt: new Date() };
+}
+
+type Vote = ReturnType<typeof createVote>;
+// { movieId: number; memberId: number; value: number; createdAt: Date }
+
+type VoteArgs = Parameters<typeof createVote>;
+// [movieId: number, memberId: number, value: number]
+```
+
+Зверни увагу на `typeof createVote`: `ReturnType` приймає **тип** функції, а не саму функцію, тому
+`typeof` перетворює значення на тип.
+
+### `Awaited<T>`: розгорнути Promise
+
+```ts
+async function fetchMember(): Promise<Member> { /* ... */ throw new Error('stub'); }
+
+type Result = Awaited<ReturnType<typeof fetchMember>>;   // Member
+```
+
+Без `Awaited` результатом було б `Promise<Member>`. Комбінація `Awaited<ReturnType<...>>` — типова для
+асинхронних функцій.
+
+### `Exclude`, `Extract`, `NonNullable`
+
+Працюють з union:
+
+```ts
+type Status = 'open' | 'closed' | 'cancelled';
+
+type Active = Exclude<Status, 'cancelled'>;     // 'open' | 'closed'
+type OnlyOpen = Extract<Status, 'open' | 'x'>;  // 'open'
+type Defined = NonNullable<string | null | undefined>;   // string
+```
+
+- `Exclude<U, X>` — прибрати з union варіанти, сумісні з `X`.
+- `Extract<U, X>` — залишити лише їх.
+- `NonNullable<T>` — прибрати `null` і `undefined`.
+
+### Комбінування
+
+Utility types складаються як цеглинки:
+
+```ts
+// Для створення: без id, але nickname не потрібен у тесті
+type CreateMember = Omit<Member, 'id' | 'nickname'>;
+
+// Для оновлення: лише частина полів, id змінювати не можна
+type UpdateMember = Partial<Omit<Member, 'id'>>;
+
+// Тип, де обов'язкові лише name й email
+type MinimalMember = Pick<Member, 'name' | 'email'> & Partial<Pick<Member, 'nickname'>>;
+```
+
+Це і є «одне джерело правди»: змінюєш `Member`, а похідні типи оновлюються самі.
+
+### Mapped types (заглядаємо під капот)
+
+Utility types — це не магія, а **mapped types**: цикл по ключах типу. Ось, як міг би бути записаний `Partial`:
+
+```ts
+type MyPartial<T> = {
+  [K in keyof T]?: T[K];
+};
+```
+
+Читай: «для кожного ключа `K` з `T` зроби необов'язкове поле з тим самим типом». Зараз ти це **не мусиш**
+писати, але розуміння допоможе читати складні типи у бібліотеках. Див. «Mapped Types» у Handbook.
+
+### Таблиця-довідка
+
+| Utility | Що робить | Типове застосування |
+|---|---|---|
+| `Partial<T>` | усі поля необов'язкові | PATCH, overrides |
+| `Required<T>` | усі поля обов'язкові | нормалізований об'єкт |
+| `Readonly<T>` | усе readonly | константи, відповіді |
+| `Pick<T, K>` | лише вибрані поля | превʼю, вибірка |
+| `Omit<T, K>` | усе, крім вибраних | тіло створення без `id` |
+| `Record<K, V>` | словник із ключами K | таблиці очікувань |
+| `ReturnType<F>` | тип результату функції | не дублювати типи |
+| `Parameters<F>` | кортеж параметрів | обгортки над функціями |
+| `Awaited<T>` | тип після `await` | результат async-функції |
+| `Exclude/Extract` | фільтр union | підмножина варіантів |
+| `NonNullable<T>` | без null/undefined | після перевірки |
+
+## Типові помилки
+
+1. **Копіюють інтерфейс і правлять руками.** Дубль розійдеться з оригіналом. Виводь через `Omit`/`Pick`.
+2. **Використовують `Partial` там, де поля обов'язкові.** Тип перестає ловити пропущені поля. Для створення — `Omit`, не `Partial`.
+3. **`ReturnType<createVote>` без `typeof`.** Помилка: `createVote` — значення, а не тип. Пиши `ReturnType<typeof createVote>`.
+4. **Забувають `Awaited` для async-функцій.** Отримують `Promise<X>` замість `X`.
+5. **`Omit` з помилкою в назві ключа.** `Omit` не перевіряє, що ключ існує: `Omit<Member, 'idd'>` скомпілюється й нічого не прибере. Звіряй назви; для строгості використовуй `Pick` або власний `StrictOmit`.
+6. **Мутують `Readonly`-значення через приведення типів.** Не роби так: `readonly` — договір із командою.
+
+## Документація та ресурси
+
+1. [TypeScript Handbook: Utility Types](https://www.typescriptlang.org/docs/handbook/utility-types.html) — головна сторінка: повний список з прикладами; прочитай всі згадані в уроці.
+2. [TypeScript Handbook: Mapped Types](https://www.typescriptlang.org/docs/handbook/2/mapped-types.html) — як влаштовані utility types.
+3. [TypeScript Handbook: Indexed Access Types](https://www.typescriptlang.org/docs/handbook/2/indexed-access-types.html) — `T[K]`.
+4. [TypeScript Playground](https://www.typescriptlang.org/play) — наводь курсор на похідні типи, щоб побачити результат.
+
+## Практика
+
+### 🟢 Розминка: тіло створення
+
+Візьми `interface Member` (з `id`, `name`, `email`, необов'язковим `nickname`). Виведи `CreateMemberBody` (без `id`) і
+`MemberPreview` (лише `id` та `name`). Створи по одному об'єкту кожного типу.
+
+**Готово, коли:** об'єкт `CreateMemberBody` із полем `id` не компілюється, а `MemberPreview` містить лише два поля.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що простіше: перелічити поля, які **лишаємо**, чи ті, що **прибираємо**?
+2. Handbook, Utility Types → `Pick`, `Omit`.
+3. `type CreateMemberBody = Omit<Member, 'id'>;`
+
+</details>
+
+### 🟡 Основне: таблиця очікувань
+
+Опиши `type Action = 'create' | 'update' | 'delete'` і `Record<Action, number>` із очікуваними HTTP-кодами.
+Додай четверту дію `'archive'` у `Action` і подивись, що скаже компілятор. Потім додай значення.
+
+**Готово, коли:** після додавання нового варіанта в `Action` код **перестає** компілюватись, а після додавання значення — компілюється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який тип дозволяє вимагати значення для кожного ключа union?
+2. Handbook: `Record<Keys, Type>`.
+3. `const codes: Record<Action, number> = { create: 201, /* ... */ };`
+
+</details>
+
+### 🟡 Основне: похідні типи для API
+
+Для `Member` виведи типи `CreateMember`, `UpdateMember` (`Partial<Omit<...>>`) і `MemberResponse` (`Readonly<Member>`).
+Напиши функцію `updateMember(id: number, patch: UpdateMember): Member`, що «оновлює» об'єкт у масиві в пам'яті.
+
+**Готово, коли:** `updateMember(1, { name: 'Нове' })` працює, `updateMember(1, { id: 5 })` — не компілюється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які поля дозволено змінювати? Які — ні?
+2. Handbook: комбінування Utility Types; spread для злиття об'єктів.
+3. `return { ...existing, ...patch };`
+
+</details>
+
+### 🔴 Виклик: тип без дублювання
+
+Є функція `async function loadEvent(id: number)`, що повертає складний об'єкт (з вкладеним масивом учасників; напиши
+довільну реалізацію). **Не пишучи інтерфейс руками**, виведи `type LoadedEvent` і тип параметрів функції.
+Потім виведи `type Attendee = LoadedEvent['attendees'][number]`.
+
+**Готово, коли:** `LoadedEvent` показує повний об'єкт (не `Promise`) при наведенні курсора, а `Attendee` — тип одного учасника.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що треба зробити з типом результату async-функції, щоб побачити «що буде після `await`»?
+2. Handbook: `Awaited`, `ReturnType`, Indexed Access Types.
+3. `type LoadedEvent = Awaited<ReturnType<typeof loadEvent>>;`
+
+</details>
+
+### У портфоліо
+
+- `src/types/api.ts` з похідними типами (`CreateMember`, `UpdateMember` тощо) для двох-трьох сутностей клубу.
+- Короткий коментар над кожним, звідки він виводиться.
+
+## Самоперевірка
+
+<details>
+<summary>Чим `Pick` відрізняється від `Omit`?</summary>
+
+`Pick` залишає лише названі поля, `Omit` прибирає названі. Обирай той, де список коротший.
+
+</details>
+
+<details>
+<summary>Як отримати тип «що поверне async-функція після `await`»?</summary>
+
+`Awaited<ReturnType<typeof fn>>`.
+
+</details>
+
+<details>
+<summary>Навіщо `typeof` у `ReturnType<typeof fn>`?</summary>
+
+`ReturnType` очікує тип, а `fn` — значення; `typeof fn` перетворює значення на його тип.
+
+</details>
+
+<details>
+<summary>Яка перевага `Record<Action, number>` над `{ [k: string]: number }`?</summary>
+
+Ключі обмежені union, і компілятор вимагає значення для **кожної** дії.
+
+</details>
+
+<details>
+<summary>Чи перевіряє `Omit`, що ключ існує?</summary>
+
+Ні. Помилка в назві ключа лишається непоміченою, тож будь уважним.
+
+</details>
+
+<details>
+<summary>Для чого `Partial` у тесті оновлення?</summary>
+
+Тіло `PATCH` містить частину полів; `Partial<...>` описує саме це.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке utility types?** Вбудовані generic-типи, що створюють нові типи з існуючих.
+2. **Тип для тіла PATCH?** `Partial<Omit<Entity, 'id'>>`.
+3. **Як описати словник «дія → код» без пропусків?** `Record<Action, number>` з union-ключем.
+4. **Як не дублювати тип, що повертає функція?** `ReturnType<typeof fn>` (+ `Awaited` для async).
+5. **Що таке mapped type?** Тип, що перебирає ключі іншого типу: `[K in keyof T]: ...`.
+6. **З пасткою: `Omit<Member, 'idd'>` скомпілюється?** Так: `Omit` не перевіряє існування ключа,
+   тож помилка залишається непоміченою.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What are utility types?** Built-in generic types that derive new types from existing ones.
+2. **Type for a PATCH body?** `Partial<Omit<Entity, 'id'>>`.
+3. **How do you describe an "action to status code" map with no gaps?** `Record<Action, number>` with a union key.
+4. **How do you avoid duplicating a function's return type?** `ReturnType<typeof fn>` (plus `Awaited` for async).
+5. **What is a mapped type?** A type that iterates over another type's keys: `[K in keyof T]: ...`.
+6. **Trap: will `Omit<Member, 'idd'>` compile?** Yes. `Omit` doesn't check that the key exists, so the typo
+   goes unnoticed.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Потрібно | Запис |
+|---|---|
+| Усі поля необов'язкові | `Partial<T>` |
+| Без частини полів | `Omit<T, 'a' \| 'b'>` |
+| Лише частина полів | `Pick<T, 'a' \| 'b'>` |
+| Словник з відомими ключами | `Record<Key, Value>` |
+| Тип результату функції | `ReturnType<typeof fn>` |
+| Тип після await | `Awaited<ReturnType<typeof fn>>` |
+| Елемент масиву | `T[number]` |
+| Прибрати варіант union | `Exclude<U, 'x'>` |
+
+**Золоті правила**
+
+1. Один оригінальний тип, решта виводиться.
+2. `Omit` для створення, `Partial` для оновлення.
+3. Для функцій: `typeof` + `ReturnType`/`Parameters`/`Awaited`.
+
+<LessonProgress module="t01-typescript" lesson="06-utility-types" />

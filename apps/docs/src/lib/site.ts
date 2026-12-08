@@ -1,6 +1,7 @@
 import { getCollection } from 'astro:content';
 import type { Locale } from '../data/curriculum';
 import { localeFromPath } from '../data/ui';
+import { isTrackId } from '../data/track';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 
@@ -11,10 +12,13 @@ export const localeOf = (url: URL): Locale => localeFromPath(url.pathname, impor
 
 export const prefix = (locale: Locale) => (locale === 'en' ? 'en/' : '');
 
-export const moduleUrl = (locale: Locale, moduleId: string) => href(`${prefix(locale)}modules/${moduleId}/`);
+/** Модулі треку (`t01-…`) живуть у `track/`, модулі курсу — у `modules/`. */
+const section = (moduleId: string) => (isTrackId(moduleId) ? 'track' : 'modules');
+
+export const moduleUrl = (locale: Locale, moduleId: string) => href(`${prefix(locale)}${section(moduleId)}/${moduleId}/`);
 
 export const lessonUrl = (locale: Locale, moduleId: string, lessonId: string) =>
-	href(`${prefix(locale)}modules/${moduleId}/${lessonId}/`);
+	href(`${prefix(locale)}${section(moduleId)}/${moduleId}/${lessonId}/`);
 
 let cache: Set<string> | undefined;
 
@@ -25,8 +29,8 @@ export async function writtenLessons(): Promise<Set<string>> {
 		cache = new Set(
 			docs
 				.map((d) => d.id)
-				.filter((id) => id.startsWith('modules/') && !id.endsWith('/index') && id.split('/').length === 3)
-				.map((id) => id.replace(/^modules\//, '')),
+				.filter((id) => /^(modules|track)\//.test(id) && !id.endsWith('/index') && id.split('/').length === 3)
+				.map((id) => id.replace(/^(modules|track)\//, '')),
 		);
 	}
 	return cache;

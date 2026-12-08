@@ -1,0 +1,65 @@
+---
+import { lessonKey } from '../data/curriculum';
+import { phases, trackHours, trackModules, type TrackPhase } from '../data/track';
+import { localeOf, moduleUrl, writtenLessons } from '../lib/site';
+import { ui } from '../data/ui';
+import ProgressBar from './ProgressBar.astro';
+
+const locale = localeOf(Astro.url);
+const t = ui[locale];
+const written = await writtenLessons();
+const order: TrackPhase[] = ['foundation', 'backend', 'infra', 'finish'];
+---
+
+<div class="map not-content">
+	{
+		order.map((phase) => (
+			<section>
+				<h2>{phases[phase].title[locale]}</h2>
+				<p class="period">{phases[phase].period[locale]}</p>
+				<div class="grid">
+					{trackModules
+						.filter((m) => m.phase === phase)
+						.map((m) => {
+							const keys = m.lessons.map((ls) => lessonKey(m.id, ls.id));
+							const ready = keys.filter((k) => written.has(k)).length;
+							return (
+								<a class="card" href={moduleUrl(locale, m.id)}>
+									<span class="num">{String(m.step).padStart(2, '0')} · {trackHours(m)} {locale === 'en' ? 'h' : 'год'}</span>
+									<strong>{m.title[locale]}</strong>
+									<span class="outcome">{m.outcome[locale]}</span>
+									<ProgressBar moduleId={m.id} keys={keys} />
+									{ready < keys.length && (
+										<span class="written">
+											✍️ {ready}/{keys.length} — {t.soon}
+										</span>
+									)}
+								</a>
+							);
+						})}
+				</div>
+			</section>
+		))
+	}
+</div>
+
+<script>
+	import '../scripts/progress-ui';
+</script>
+
+<style>
+	h2 { margin-top: 2rem; margin-bottom: 0; font-size: var(--sl-text-h3); }
+	.period { margin: 0; color: var(--sl-color-gray-3); font-size: var(--sl-text-sm); }
+	.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 1rem; margin-top: 0.75rem; }
+	.card {
+		display: flex; flex-direction: column; gap: 0.5rem;
+		padding: 1rem; border-radius: 0.5rem;
+		border: 1px solid var(--sl-color-hairline-shade);
+		background: var(--sl-color-bg-nav);
+		color: var(--sl-color-text); text-decoration: none;
+	}
+	.card:hover { border-color: var(--sl-color-accent); }
+	.num { font-family: var(--sl-font-mono); font-size: var(--sl-text-xs); color: var(--sl-color-accent-high); }
+	.outcome { font-size: var(--sl-text-sm); color: var(--sl-color-gray-2); flex: 1; }
+	.written { font-size: var(--sl-text-xs); color: var(--sl-color-gray-3); }
+</style>

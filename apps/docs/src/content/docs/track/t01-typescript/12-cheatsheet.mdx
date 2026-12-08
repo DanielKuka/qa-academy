@@ -1,0 +1,253 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зведена шпаргалка з TypeScript, топ типових помилок, наскрізна практика й чекліст навичок модуля."
+sidebar:
+  order: 12
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** усі попередні уроки модуля, починаючи з [Проєкт на TS](/track/t01-typescript/01-setup-tsconfig/).
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+Тримай цей розділ відкритим, коли пишеш код. Кожна група веде в урок, де тему розібрано докладно.
+
+### Проєкт і запуск ([урок 1](/track/t01-typescript/01-setup-tsconfig/))
+
+| Задача | Як |
+|---|---|
+| Створити проєкт | `npm init -y`, `npm i -D typescript tsx @types/node`, `npx tsc --init` |
+| Запустити | `npx tsx src/index.ts` |
+| Перевірити типи | `npx tsc --noEmit` |
+| Обов'язкові опції | `strict`, `noUncheckedIndexedAccess`, `module`/`moduleResolution`: `NodeNext` |
+| Імпорт файлу | `import { x } from './file.js'` |
+
+### Базові типи ([урок 2](/track/t01-typescript/02-basic-types/))
+
+```ts
+let year = 1999;                              // inference
+const ids: number[] = [1, 2];                 // масив
+const pair: [number, string] = [200, 'OK'];   // кортеж
+type Status = 'open' | 'closed';              // union літералів
+const LEVELS = ['a', 'b'] as const;           // заморожений масив
+type Level = (typeof LEVELS)[number];         // тип з масиву
+```
+
+### Об'єкти ([урок 3](/track/t01-typescript/03-objects-interfaces/))
+
+```ts
+interface Member {
+  readonly id: number;
+  name: string;
+  nickname?: string;         // може бути відсутнє
+  note: string | null;       // є, але може бути null
+}
+interface Admin extends Member { permissions: string[] }
+type Entity = Member & { createdAt: Date };
+```
+
+### Функції ([урок 4](/track/t01-typescript/04-functions/))
+
+```ts
+function add(a: number, b = 0): number { return a + b; }
+type Predicate<T> = (value: T) => boolean;
+function create({ name, email }: { name: string; email: string }) { /* ... */ }
+```
+
+### Generics ([урок 5](/track/t01-typescript/05-generics/))
+
+```ts
+function first<T>(items: T[]): T | undefined { return items[0]; }
+function byId<T extends { id: number }>(items: T[], id: number): T | undefined { return items.find((i) => i.id === id); }
+function pluck<T, K extends keyof T>(items: T[], key: K): T[K][] { return items.map((i) => i[key]); }
+interface ApiResponse<T = unknown> { status: number; data: T }
+```
+
+### Utility types ([урок 6](/track/t01-typescript/06-utility-types/))
+
+| Потрібно | Запис |
+|---|---|
+| Усе необов'язкове | `Partial<T>` |
+| Без полів | `Omit<T, 'id'>` |
+| Лише поля | `Pick<T, 'id' \| 'name'>` |
+| Словник | `Record<Key, Value>` |
+| Результат функції | `Awaited<ReturnType<typeof fn>>` |
+| Елемент масиву | `T[number]` |
+
+### Звуження ([урок 7](/track/t01-typescript/07-narrowing/))
+
+```ts
+if (typeof x === 'string') { /* x: string */ }
+if (x instanceof Error) { /* x: Error */ }
+if ('id' in obj) { /* obj має id */ }
+if (r.status === 'ok') { /* варіант Success */ }
+function isMember(v: unknown): v is Member { /* ... */ return true; }
+default: return assertNever(x);   // вичерпність switch
+```
+
+### Async ([урок 8](/track/t01-typescript/08-async-ts/))
+
+| Задача | Як |
+|---|---|
+| Паралельно | `await Promise.all([a(), b()])` |
+| Усі результати | `await Promise.allSettled([...])` |
+| Таймаут | `Promise.race([p, timeout])` + `clearTimeout` у `finally` |
+| Пауза | `await sleep(ms)` |
+| Цикл із await | `for (const x of xs) { await f(x); }` |
+
+### Помилки ([урок 9](/track/t01-typescript/09-errors/))
+
+```ts
+catch (error) { const msg = error instanceof Error ? error.message : String(error); }
+class HttpError extends Error { /* status, url */ }
+throw new Error('контекст', { cause: error });
+type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
+```
+
+### Класи, модулі, enum, satisfies ([урок 10](/track/t01-typescript/10-classes-modules/))
+
+```ts
+class Api { constructor(private readonly baseUrl: string) {} }
+abstract class BasePage { abstract readonly path: string }
+import type { Member } from './types.js';
+const config = { local: { retries: 0 } } satisfies Record<'local', { retries: number }>;
+```
+
+### Валідація ([урок 11](/track/t01-typescript/11-runtime-validation/))
+
+```ts
+const Schema = z.object({ id: z.number(), name: z.string() });
+type T = z.infer<typeof Schema>;
+const r = Schema.safeParse(data);   // r.success, r.data, r.error.issues
+```
+
+## Типові помилки модуля
+
+Топ-10 за впливом на реальний код:
+
+1. **`as Type` на даних ззовні** замість валідації ([11](/track/t01-typescript/11-runtime-validation/)). Тип брехатиме.
+2. **`any`** замість `unknown` чи generics ([5](/track/t01-typescript/05-generics/), [7](/track/t01-typescript/07-narrowing/)). Вимикає захист.
+3. **Вимкнений `strict`** або відсутній `typecheck` у CI ([1](/track/t01-typescript/01-setup-tsconfig/)). Запуск через `tsx` типів не перевіряє.
+4. **`error.message` без перевірки** у `catch` ([9](/track/t01-typescript/09-errors/)). Кинути можна не `Error`.
+5. **Забутий `await`** / `await` у `forEach` ([8](/track/t01-typescript/08-async-ts/)). Тест зелений, перевірка не відбулась.
+6. **Послідовні `await` для незалежних запитів** ([8](/track/t01-typescript/08-async-ts/)). Повільний пайплайн.
+7. **`string` замість union літералів** для статусів ([2](/track/t01-typescript/02-basic-types/)). Друкарські помилки проходять.
+8. **`switch` по union без `assertNever`** ([7](/track/t01-typescript/07-narrowing/)). Нова гілка лишається необробленою.
+9. **Дублювання типів руками** замість `Omit`/`Partial`/`z.infer` ([6](/track/t01-typescript/06-utility-types/), [11](/track/t01-typescript/11-runtime-validation/)). Копії розходяться.
+10. **Truthy-перевірка чисел** (`if (count)`) і `!`/`as` замість звуження ([7](/track/t01-typescript/07-narrowing/)). Втрачається `0`, ховаються `null`.
+
+## Підсумкова практика
+
+Наскрізна задача: **типобезпечний клієнт для публічного API з перевіркою контракту**. Усе робиться в портфоліо-репозиторії
+(`src/`), використай безкоштовний `https://jsonplaceholder.typicode.com` (ресурси `/users`, `/posts`, `/todos`; ключ не потрібен).
+
+### 🟡 Основне: клієнт, схеми, утиліти
+
+1. **Схеми й типи.** Для `User`, `Post`, `Todo` опиши схеми zod у `src/schemas/`. Типи **виводь** через `z.infer`.
+   Для створення/оновлення зроби похідні схеми (`omit`, `partial`).
+2. **HTTP-ядро.** `src/api/http.ts`: `getJson(url, schema)` — перевіряє статус і форму, кидає `HttpError` (власний клас: статус, URL) та
+   `ContractError` (з переліком `path`/`message`). Обидва успадковують `AppError` з `cause`.
+3. **Клієнт.** Клас `ApiClient` з `baseUrl` у конструкторі й методами `getUser(id)`, `getPosts(userId)`, `getTodos(userId)`. Повертає типізовані дані.
+4. **Утиліти.** `withTimeout`, `retry` (з `delayMs`), `mapWithLimit` у `src/utils/`; використай їх у клієнті: усі запити з таймаутом, ретрай лише для мережевих збоїв, не для 4xx.
+5. **Сценарій.** `src/scenarios/user-report.ts`: для користувачів 1–5 паралельно (ліміт 2) зібрати кількість постів і незавершених todos,
+   вивести таблицю. Для неіснуючого користувача (`/users/9999`) отримати очікувану помилку 404 і не завалити весь звіт (`Result` або `allSettled`).
+
+**Готово, коли:**
+- `npm run check` (`tsc --noEmit` + ESLint) проходить без помилок і без `any`/`as` у коді клієнта (допустимі лише в явно обґрунтованих місцях);
+- підміна схеми на хибну (`id: z.string()`) дає помилку контракту з `path`;
+- `mapWithLimit` не запускає більше двох запитів одночасно (перевір лічильником);
+- вимкни мережу або встанови таймаут 1 мс: помилка містить зрозумілий контекст (URL, причину).
+
+<details>
+<summary>Підказки</summary>
+
+1. З чого почати: схеми, щоб типи з'явились автоматично, чи клієнт? Яке рішення ти приймеш про ієрархію помилок?
+2. Уроки [5](/track/t01-typescript/05-generics/), [8](/track/t01-typescript/08-async-ts/), [9](/track/t01-typescript/09-errors/), [11](/track/t01-typescript/11-runtime-validation/).
+3. Каркас: `async get<S extends z.ZodType>(path: string, schema: S): Promise<z.infer<S>> { return withTimeout(getJson(this.baseUrl + path, schema), 5000); }`
+
+</details>
+
+### 🔴 Виклик: запис і відтворення фікстур
+
+Додай до клієнта **режим запису**: функція `record(url, schema)` зберігає сиру відповідь у `fixtures/*.json` (через `node:fs/promises`),
+а інший режим читає її з файлу замість мережі (це основа майбутніх мокових даних). Типи й схеми в обох режимах однакові.
+Опиши в коментарі, чому схема потрібна і для фікстур теж.
+
+**Готово, коли:** з вимкненою мережею сценарій працює на фікстурах; зіпсована вручну фікстура (змінений тип поля) дає помилку контракту.
+
+## Чекліст: що я маю вміти після модуля
+
+Позначай, коли можеш зробити це **без підглядання**:
+
+- [ ] Я налаштовую `tsconfig` зі `strict` і розумію, що вмикає кожен прапорець (`noImplicitAny`, `strictNullChecks`, `useUnknownInCatchVariables`).
+- [ ] Я розрізняю запуск (`tsx`) і перевірку типів (`tsc --noEmit`) і ставлю другу в CI.
+- [ ] Я описую об'єкти через `interface`/`type`, розрізняю `?` і `| null`, використовую `readonly`.
+- [ ] Я типізую функції: параметри, callback, значення за замовчуванням, обираю overloads лише коли треба.
+- [ ] Я пишу generic-функції з обмеженнями (`extends`, `keyof`) без `any`.
+- [ ] Я виводжу типи з типів: `Partial`, `Pick`, `Omit`, `Record`, `ReturnType`, `Awaited`.
+- [ ] Я звужу union через `typeof`, `in`, `instanceof` і власні type guards.
+- [ ] Я описую стани через discriminated unions і перевіряю вичерпність `switch` через `never`.
+- [ ] Я використовую `unknown` для зовнішніх даних і ніколи не приводжу їх через `as` «навмання».
+- [ ] Я типізую async-код: `Promise<T>`, `Promise.all`/`allSettled`/`race`, таймаут, обмеження паралельності.
+- [ ] Я безпечно обробляю помилки (`unknown` у `catch`), пишу власні класи помилок із `cause` і знаю, коли потрібен `Result`.
+- [ ] Я обираю union літералів замість `enum` і застосовую `satisfies` для конфігів.
+- [ ] Я виводжу тип зі схеми zod (`z.infer`), а не дублюю його, і валідую дані на межі системи.
+
+## Міні-завдання для портфоліо
+
+Мета: створити репозиторій портфоліо ([опис проєкту](/track/portfolio/)) із TS-проєктом, ESLint і теками `src/utils`. Кроки:
+
+1. **Репозиторій.** Створи публічний репозиторій на GitHub (безкоштовно). Додай `package.json` (`"type": "module"`), `tsconfig.json` зі `strict`,
+   `.gitignore` (`node_modules`, `.env`, `dist`).
+2. **ESLint.** Підключи `typescript-eslint` за інструкцією з його документації. Увімкни правила проти `any` і забутих промісів
+   (`no-explicit-any`, `no-floating-promises`; другому потрібна інформація про типи: дивись розділ «Typed linting»).
+3. **Скрипти.** `dev`, `typecheck`, `lint`, `check` (= `typecheck` + `lint`).
+4. **`src/utils`.** `retry<T>`, `sleep`, `withTimeout`, `mapWithLimit`, `assert` (`assertNever`, `assertDefined`), `errors` (`AppError`, `HttpError`, `toErrorMessage`), `parse` із zod (`parseWith(schema, data)` або `getJson`).
+5. **README (англійською).** Що це за проєкт, як запустити, як перевірити (`npm run check`), список утиліт з однорядковим описом кожної.
+6. **Перевірка.** `npm run check` проходить на чистому клоні (`git clone`, `npm ci`, `npm run check`).
+
+Далі в цей репозиторій потраплять config із Node-модуля, API під тестом і фреймворк, тож структуру тримай акуратною.
+
+<Aside type="tip" title="Тести утиліт">
+Покрити утиліти тестами ти зможеш після модуля про Node (`node:test`); зараз досить ручних сценаріїв у `playground/`.
+</Aside>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке `strict` і чому його вмикають?** Набір суворих перевірок; найважливіше — `strictNullChecks` та `noImplicitAny`. Без нього типи дають хибне відчуття безпеки.
+2. **Чим `any` відрізняється від `unknown`?** `any` вимикає перевірки, `unknown` вимагає звузити перед використанням.
+3. **Поясни generics на прикладі `retry`.** `retry<T>(action: () => Promise<T>)` повертає `Promise<T>`: тип результату йде за дією.
+4. **Що таке discriminated union?** Union із літеральною міткою; перевірка мітки звужує до конкретного варіанта. Застосування — результати API, події, стани.
+5. **Як гарантувати вичерпність `switch`?** `default` із `never`-перевіркою.
+6. **Як обробляєш помилки в async-коді?** `try/catch` із `unknown`, звуження через `instanceof`, власні помилки з контекстом і `cause`, `Result` для очікуваних збоїв.
+7. **Як типізуєш відповідь API?** Схема zod на межі й `z.infer` для типу; `as` не використовую.
+8. **`Promise.all`, `allSettled`, `race`: коли що?** `all` — потрібні всі; `allSettled` — зібрати результат кожного; `race` — перший (наприклад, таймаут).
+9. **`interface` чи `type`? `enum` чи union?** Для об'єктів майже однаково, головне — послідовність; для наборів значень — union літералів.
+10. **З пасткою: «Код проходить `tsc` без помилок, отже, помилок типів під час виконання не буде». Чи так?** Ні: типи стираються, дані ззовні не перевіряються, `as`/`any`/`!` обходять компілятор.
+    Потрібні валідація на межі, мінімум обходів і тести.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is `strict` and why enable it?** A bundle of strict checks; `strictNullChecks` and `noImplicitAny` matter most. Without it types give a false sense of safety.
+2. **`any` vs `unknown`?** `any` disables checking; `unknown` requires narrowing before use.
+3. **Explain generics using `retry`.** `retry<T>(action: () => Promise<T>)` returns `Promise<T>`: the result type follows the action.
+4. **What is a discriminated union?** A union with a literal tag; checking the tag narrows to one variant. Used for API results, events and states.
+5. **How do you make a `switch` exhaustive?** A `default` branch with a `never` check.
+6. **How do you handle errors in async code?** `try/catch` with `unknown`, narrowing via `instanceof`, custom errors with context and `cause`, `Result` for expected failures.
+7. **How do you type an API response?** A zod schema at the boundary and `z.infer` for the type; I avoid `as`.
+8. **`Promise.all`, `allSettled`, `race`: when to use each?** `all` when you need everything; `allSettled` to collect each outcome; `race` for the first to settle (for example a timeout).
+9. **`interface` or `type`? `enum` or union?** Nearly equivalent for objects, consistency matters; for sets of values, a union of literals.
+10. **Trap: "The code passes `tsc` with no errors, so there can be no type errors at runtime." True?** No: types are erased, external data isn't checked, and `as`/`any`/`!` bypass the compiler.
+    You need boundary validation, few escape hatches and tests.
+
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t01-typescript" lesson="12-cheatsheet" />

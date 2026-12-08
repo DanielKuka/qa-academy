@@ -1,0 +1,394 @@
+---
+title: "Файли й шляхи: fs/promises, path, streams"
+description: "Ти читаєш, пишеш і обходиш файли через fs/promises, будуєш шляхи кросплатформно й обробляєш великі файли потоками."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Змінні оточення й конфіги](/track/t02-nodejs/04-env-config/) · [Модулі: ESM проти CommonJS](/track/t02-nodejs/02-modules/) (`import.meta.dirname`) · [Обробка помилок у TS](/track/t01-typescript/09-errors/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+**Тестові дані й артефакти.** Тести читають JSON-фікстури, зберігають скриншоти, відео, трейси, звіти.
+Помилка в шляху (`data\members.json` на Windows) — і тест падає лише в одній ОС.
+
+**Великі логи й експорти.** Потрібно перевірити 2-гігабайтний лог або CSV-експорт з 5 млн рядків. `readFile`
+зчитає все в пам'ять і процес впаде. Потік (stream) обробляє рядок за рядком.
+
+**Чистота між прогонами.** Тест створює тимчасові файли й не прибирає: наступний прогін бачить старі дані.
+Тимчасові теки й гарантоване очищення — звичка Senior.
+
+## Концепція
+
+### Два API: callback/sync/promises
+
+У `node:fs` три «стилі». Для нового коду використовуй **промісний**:
+
+| Стиль | Імпорт | Коли |
+|---|---|---|
+| Promises | `node:fs/promises` | **за замовчуванням** |
+| Sync | `readFileSync` з `node:fs` | одноразові скрипти, старт програми |
+| Callback | `readFile(path, cb)` | застарілий стиль |
+
+```ts
+import { readFile, writeFile } from 'node:fs/promises';
+
+const raw = await readFile('data/members.json', 'utf8');   // string
+const members: unknown = JSON.parse(raw);
+await writeFile('out/report.json', JSON.stringify(members, null, 2), 'utf8');
+```
+
+Без `'utf8'` `readFile` поверне `Buffer` (сирі байти), а не рядок.
+
+### Шляхи: `node:path`
+
+Ніколи не склеюй шляхи рядками: на Windows роздільник `\`, на macOS/Linux — `/`.
+
+```ts
+import { join, resolve, basename, extname, dirname, relative } from 'node:path';
+
+join('data', 'members', 'all.json');    // 'data/members/all.json' (на Windows 'data\\members\\all.json')
+resolve('data', 'x.json');              // абсолютний шлях від поточної теки процесу
+basename('/a/b/report.json');           // 'report.json'
+extname('report.json');                 // '.json'
+dirname('/a/b/report.json');            // '/a/b'
+relative('/a/b', '/a/c/d');             // '../c/d'
+```
+
+| Функція | Що робить |
+|---|---|
+| `join` | склеює сегменти й нормалізує роздільники |
+| `resolve` | будує **абсолютний** шлях (праворуч наліво до першого абсолютного) |
+| `basename`, `extname`, `dirname` | частини шляху |
+| `relative` | відносний шлях між двома |
+
+### Відносно чого шлях: cwd проти файлу
+
+`readFile('data/x.json')` шукає **від поточної теки процесу** (`process.cwd()`), а не від файлу скрипта.
+Запустиш з іншої теки — файл не знайдеться. Надійно — будувати шлях від розташування скрипта:
+
+```ts
+import { join } from 'node:path';
+
+const dataDir = join(import.meta.dirname, '..', 'data');
+```
+
+### Типова робота з файлами
+
+```ts
+import { mkdir, readdir, stat, rm, appendFile, copyFile, rename } from 'node:fs/promises';
+
+await mkdir('out/screens', { recursive: true });        // створить усі проміжні теки, не падає, якщо є
+await appendFile('out/run.log', 'старт\n');             // дописати в кінець
+await copyFile('a.json', 'b.json');
+await rename('b.json', 'c.json');
+await rm('out', { recursive: true, force: true });      // видалити теку; force не падає, якщо немає
+const info = await stat('c.json');                      // розмір, дати, тип
+console.log(info.size, info.isFile(), info.isDirectory());
+```
+
+**Перелік тек:**
+
+```ts
+const entries = await readdir('data', { withFileTypes: true });
+for (const e of entries) {
+  console.log(e.isDirectory() ? 'тека' : 'файл', e.name);
+}
+```
+
+З `recursive: true` (`readdir('data', { recursive: true })`) — обхід усіх підтек. Перевір доступність у
+своїй версії Node у [документації](https://nodejs.org/docs/latest/api/fs.html).
+
+### Чи існує файл? Не перевіряй наперед
+
+```ts
+// погано: між перевіркою і читанням файл може зникнути (race condition)
+if (await exists(file)) { await readFile(file); }
+```
+
+Краще — пробуй і обробляй помилку за кодом:
+
+```ts
+import { readFile } from 'node:fs/promises';
+
+export async function readIfExists(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return null;
+    throw err;   // чужу помилку не ковтаємо
+  }
+}
+```
+
+Типові коди: `ENOENT` — немає файлу/теки, `EEXIST` — вже існує, `EACCES` — немає прав, `EISDIR` — це тека.
+
+### Тимчасові файли
+
+```ts
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const dir = await mkdtemp(join(tmpdir(), 'movie-club-'));   // унікальна тека
+try {
+  await writeFile(join(dir, 'members.json'), '[]');
+  // ... робота ...
+} finally {
+  await rm(dir, { recursive: true, force: true });          // прибираємо завжди
+}
+```
+
+`finally` гарантує очищення, навіть якщо код усередині кинув помилку.
+
+### Streams: коли файл завеликий
+
+**Stream** (потік) — дані, що надходять порціями (chunks). Не вантажимо весь файл у пам'ять.
+
+| Тип | Приклад |
+|---|---|
+| Readable | `createReadStream('big.log')` |
+| Writable | `createWriteStream('out.txt')` |
+| Transform | перетворює дані «на льоту» (gzip, парсинг) |
+
+Копіювання великого файлу:
+
+```ts
+import { createReadStream, createWriteStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+
+await pipeline(
+  createReadStream('big.log'),
+  createWriteStream('copy.log'),
+);
+```
+
+`pipeline` з `node:stream/promises` сам керує **backpressure** (коли споживач не встигає, джерело
+призупиняється) та закриває потоки при помилці. Власноруч `.pipe()` цього не гарантує.
+
+### Читання файлу по рядках
+
+```ts
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const rl = createInterface({ input: createReadStream('big.log'), crlfDelay: Infinity });
+
+let errors = 0;
+for await (const line of rl) {
+  if (line.includes('ERROR')) errors++;
+}
+console.log(`ERROR-рядків: ${errors}`);
+```
+
+`for await...of` — ітерація по асинхронному джерелу. Пам'ять не росте разом з розміром файлу.
+
+### Власний Transform
+
+```ts
+import { Transform } from 'node:stream';
+
+const upper = new Transform({
+  transform(chunk: Buffer, _enc, cb) {
+    cb(null, chunk.toString().toUpperCase());
+  },
+});
+```
+
+Це можна вставити в `pipeline(read, upper, write)`. Для щоденної роботи SDET важливіше розуміти, **навіщо** потоки,
+ніж писати власні Transform.
+
+### Парсинг JSON і CSV
+
+Для малих файлів — `JSON.parse(await readFile(...))` + валідація zod (з модуля TS). Для JSON Lines
+(один JSON на рядок) — читай по рядках і парси кожен окремо. Для CSV краще взяти перевірену бібліотеку
+(наприклад, `csv-parse`), ніж `split(',')` — коми можуть бути всередині лапок.
+
+## Типові помилки
+
+1. **Склеювання шляхів рядками.** `'data/' + name` ламається на Windows або при зайвому `/`. Лише `join`.
+2. **Шлях від cwd замість від файлу.** Працює з кореня, не працює з іншої теки. Будуй від `import.meta.dirname`.
+3. **`readFileSync` у серверному коді** — блокує event loop (урок 1). `fs/promises`.
+4. **`readFile` на гігабайтний файл.** Пам'ять закінчується. Потік + `readline`.
+5. **Перевірка «існує?» перед читанням.** Race condition. Try/catch за `err.code`.
+6. **Ковтання всіх помилок у `catch`.** Лише `ENOENT` — очікувана; решту перекидай `throw err`.
+7. **Забули `await`.** `rm(dir)` без `await` — тест іде далі, поки файли ще видаляються.
+
+## Документація та ресурси
+
+1. [Node.js API: File system](https://nodejs.org/docs/latest/api/fs.html) — розділ Promises API.
+2. [Node.js API: Path](https://nodejs.org/docs/latest/api/path.html) — усі функції, різниця `posix`/`win32`.
+3. [Node.js Learn: Working with file systems](https://nodejs.org/en/learn) — у розділі Learn статті про
+   файли, шляхи, `fs` (знайди за назвами).
+4. [Node.js API: Stream](https://nodejs.org/docs/latest/api/stream.html) — типи потоків, `pipeline`, backpressure.
+5. [Node.js API: Readline](https://nodejs.org/docs/latest/api/readline.html) — читання по рядках.
+
+## Практика
+
+Тека `playground/files/` у портфоліо. Тестові дані створюй скриптами, не вручну.
+
+### 🟢 Розминка: шляхи
+
+Напиши функцію `dataPath(...parts: string[]): string`, що повертає абсолютний шлях до `<корінь проєкту>/data/...`
+незалежно від поточної теки.
+**Критерій:** виклик з різних тек (`cd /; npx tsx ...`) повертає той самий шлях; немає ручної склейки `/`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Від чого залежить `resolve` без абсолютного першого аргумента?
+2. `import.meta.dirname` + `path.join`.
+3. `join(import.meta.dirname, '..', 'data', ...parts)`
+
+</details>
+
+### 🟡 Основне: сканер артефактів
+
+Напиши скрипт `scan-artifacts.ts`, що рекурсивно проходить теку `test-results/` (створи її з вигаданими
+файлами), групує файли за розширенням і виводить таблицю «розширення → кількість → загальний розмір».
+**Критерій:** на теці з кількома типами файлів вивід коректний; на неіснуючій теці — зрозуміле
+повідомлення й код виходу 1 (не стек помилки).
+
+<details>
+<summary>Підказки</summary>
+
+1. Як отримати розмір файлу, не читаючи його вміст?
+2. `readdir` з `recursive` або власна рекурсія; `stat`.
+3. Каркас: `const map = new Map<string, { count: number; bytes: number }>();`
+
+</details>
+
+### 🟡 Основне: тимчасова пісочниця
+
+Напиши функцію `withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T>`, що створює тимчасову теку,
+викликає `fn` і **завжди** видаляє теку. Покажи, що теку прибрано, навіть коли `fn` кидає помилку.
+**Критерій:** після успішного й після аварійного виклику теки на диску немає.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який блок виконується і при помилці, і без неї?
+2. `mkdtemp`, `tmpdir`, `rm` з `recursive` і `force`.
+3. `try { return await fn(dir); } finally { await rm(...); }`
+
+</details>
+
+### 🔴 Виклик: аналіз великого логу
+
+Згенеруй скриптом файл на ~1 млн рядків (мікс `INFO`/`WARN`/`ERROR`). Напиши `log-stats.ts`, що по рядках
+рахує кількість кожного рівня й виводить найчастіші 5 повідомлень `ERROR`. Заміряй пікове використання
+пам'яті (`process.memoryUsage().rss`) і порівняй із версією на `readFile`.
+**Критерій:** потокова версія обробляє файл із невеликим і стабільним RSS; у `NOTES.md` — порівняння цифр.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що з пам'яттю відбувається, коли ти читаєш весь файл?
+2. `readline` + `for await`; `Map` для підрахунку.
+3. Шаблон читання рядків — із розділу «Читання файлу по рядках» цього уроку.
+
+</details>
+
+### У портфоліо
+
+- `src/utils/paths.ts` і `src/utils/temp.ts` (`dataPath`, `withTempDir`) із простими перевірками.
+- `scripts/log-stats.ts` + `NOTES.md` з порівнянням пам'яті «потік vs readFile».
+
+## Самоперевірка
+
+<details>
+<summary>Чим `join` відрізняється від `resolve`?</summary>
+
+`join` лише склеює й нормалізує; `resolve` повертає абсолютний шлях (від cwd, якщо треба).
+
+</details>
+
+<details>
+<summary>Чому відносний шлях у `readFile` буває причиною флейку?</summary>
+
+Він рахується від cwd процесу, який залежить від того, звідки запустили тести.
+
+</details>
+
+<details>
+<summary>Що повертає `readFile` без кодування?</summary>
+
+`Buffer` — сирі байти.
+
+</details>
+
+<details>
+<summary>Чому перевірка `exists` перед читанням — антипатерн?</summary>
+
+Між перевіркою та читанням стан змінюється (race). Краще пробувати й обробити `ENOENT`.
+
+</details>
+
+<details>
+<summary>Для чого `pipeline`, а не `.pipe()`?</summary>
+
+`pipeline` коректно обробляє помилки, закриває всі потоки й підтримує backpressure.
+
+</details>
+
+<details>
+<summary>Як гарантувати прибирання тимчасових файлів?</summary>
+
+`try/finally` з `rm(..., { recursive: true, force: true })`.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чому `fs/promises`, а не `readFileSync`?** Не блокує event loop; сумісно з `async/await`.
+2. **Як будувати шляхи кросплатформно?** `node:path` (`join`, `resolve`), без ручних роздільників.
+3. **Що таке stream і коли він потрібен?** Дані порціями для файлів/мережі, що не вміщаються в пам'ять.
+4. **Що таке backpressure?** Механізм, коли повільний споживач гальмує швидке джерело.
+5. **Як обробити помилку «файлу немає»?** `try/catch`, перевірка `err.code === 'ENOENT'`.
+6. **Як у тестах працювати з тимчасовими файлами?** `mkdtemp` + очищення у `finally`/`afterEach`.
+7. **Пастка:** «`readFile('data/x.json')` завжди знайде файл поруч зі скриптом». Ні, шлях від cwd.
+8. **Пастка:** «`fs.exists` перед `readFile` робить код безпечнішим». Ні: гонка; і `fs.exists` застарів.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Why `fs/promises` over `readFileSync`?** It does not block the event loop and fits `async/await`.
+2. **How do you build paths portably?** Use `node:path` (`join`, `resolve`), never manual separators.
+3. **What is a stream and when do you need one?** Data in chunks, for files/network too big for memory.
+4. **What is backpressure?** A slow consumer slowing down a fast producer so memory does not balloon.
+5. **How do you handle "file not found"?** `try/catch` and check `err.code === 'ENOENT'`.
+6. **How do you manage temp files in tests?** `mkdtemp` plus cleanup in `finally` or `afterEach`.
+7. **Trap: "`readFile('data/x.json')` finds the file next to the script."** No, it resolves against the cwd.
+8. **Trap: "Checking existence before reading makes it safe."** It introduces a race; just try and handle `ENOENT`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Прочитати текст | `readFile` | `await readFile(p, 'utf8')` |
+| Записати | `writeFile` / `appendFile` | `await writeFile(p, data, 'utf8')` |
+| Створити теку | `mkdir` | `await mkdir(d, { recursive: true })` |
+| Видалити | `rm` | `await rm(p, { recursive: true, force: true })` |
+| Перелік | `readdir` | `await readdir(d, { withFileTypes: true })` |
+| Розмір/тип | `stat` | `(await stat(p)).size` |
+| Шлях від файлу | `import.meta.dirname` | `join(import.meta.dirname, 'data')` |
+| Тимчасова тека | `mkdtemp` | `mkdtemp(join(tmpdir(), 'x-'))` |
+| Великий файл | `pipeline`, `readline` | `await pipeline(src, dst)` |
+
+**Золоті правила:**
+
+1. Шляхи — тільки через `node:path` і від розташування файлу, не від cwd.
+2. Великий файл — потоком; малий — `readFile`.
+3. Тимчасове прибирай у `finally`; помилки обробляй за `code`, чужі перекидай.
+
+<LessonProgress module="t02-nodejs" lesson="05-fs-path-streams" />

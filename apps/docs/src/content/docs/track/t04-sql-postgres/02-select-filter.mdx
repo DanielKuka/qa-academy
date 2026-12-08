@@ -1,0 +1,341 @@
+---
+title: "SELECT, WHERE, ORDER BY, LIMIT, NULL"
+description: "Пишеш запити на вибірку з фільтрами, сортуванням і пагінацією та не потрапляєш у пастки NULL."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Реляційна модель і запуск PostgreSQL](/track/t04-sql-postgres/01-relational-setup/) (таблиці `members` і `movies` із даними).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Тест на «список фільмів без рейтингу» повертає порожній результат, хоча в БД є два такі фільми. Запит був
+  `WHERE rating = NULL` — і це класична помилка, яка проходить без жодної помилки від БД.
+- API-ендпоінт `GET /movies?page=2&limit=3` повертає дублікати між сторінками. Причина — пагінація `LIMIT/OFFSET`
+  без `ORDER BY`: порядок рядків не гарантований.
+- Щоб перевірити, що після реєстрації створився саме один учасник із потрібним email, тобі потрібен точний
+  `SELECT … WHERE email = …` і `count(*)`.
+
+## Концепція
+
+### Скелет запиту
+
+```sql
+SELECT title, rating      -- які стовпці
+FROM movies               -- з якої таблиці
+WHERE rating > 8.5        -- які рядки залишити
+ORDER BY rating DESC      -- як відсортувати
+LIMIT 3;                  -- скільки взяти
+```
+
+Пишемо в цьому порядку, а **логічно** БД виконує так: `FROM` → `WHERE` → (групування, див. урок 04) → `SELECT` →
+`ORDER BY` → `LIMIT`. Звідси наслідок: псевдонім, оголошений у `SELECT`, можна використати в `ORDER BY`, але **не**
+у `WHERE`.
+
+`SELECT *` повертає всі стовпці. Для швидкого погляду зручно, але в коді застосунку й тестів перелічуй стовпці явно:
+додавання нового стовпця не зламає тест і не потягне зайві дані.
+
+### Вирази й псевдоніми
+
+```sql
+SELECT title, release_year, 2025 - release_year AS age
+FROM movies;
+```
+
+`AS age` дає результатному стовпцю ім'я. У `SELECT` можна рахувати, склеювати рядки (`name || ' <' || email || '>'`),
+викликати функції (`upper(title)`, `length(title)`).
+
+### WHERE: оператори
+
+| Задача | Запис |
+|---|---|
+| рівність, нерівність | `=`, `<>` (або `!=`) |
+| порівняння | `<`, `<=`, `>`, `>=` |
+| діапазон (включно з межами) | `release_year BETWEEN 2000 AND 2010` |
+| одне зі значень | `genre IN ('sci-fi', 'thriller')` |
+| шаблон тексту | `title LIKE 'The%'`, без урахування регістру — `ILIKE` |
+| логіка | `AND`, `OR`, `NOT` (дужки для ясності!) |
+
+У `LIKE` символ `%` означає «будь-яка кількість символів», `_` — рівно один.
+
+```sql
+SELECT title FROM movies
+WHERE genre IN ('sci-fi', 'thriller')
+  AND (release_year >= 2010 OR rating >= 8.7);
+```
+
+`AND` сильніший за `OR`, як множення за додавання. Коли змішуєш їх, **завжди став дужки**.
+
+### NULL: «невідомо», а не «нічого»
+
+`NULL` — це відсутність значення. Головна властивість: будь-яке порівняння з `NULL` дає не `true` і не `false`, а
+`NULL` («невідомо»). А `WHERE` залишає лише рядки, де умова **строго `true`**.
+
+```sql
+SELECT name FROM members WHERE phone = NULL;     -- 0 рядків (завжди!)
+SELECT name FROM members WHERE phone IS NULL;    -- Bob, Dave
+SELECT name FROM members WHERE phone IS NOT NULL;
+```
+
+Це тримається на **трьохзначній логіці** (three-valued logic): `true`, `false`, `unknown`.
+
+| Вираз | Результат |
+|---|---|
+| `NULL = NULL` | `NULL` |
+| `NULL AND true` | `NULL` |
+| `NULL AND false` | `false` |
+| `NULL OR true` | `true` |
+| `NOT NULL` | `NULL` |
+
+Найпідступніше: рядок з `NULL` «випадає» і з умови, і з її заперечення.
+
+```sql
+SELECT title FROM movies WHERE genre <> 'comedy';
+-- Inception, The Matrix, Parasite. А «Untitled Draft» (genre IS NULL) зник!
+
+SELECT title FROM movies WHERE genre IS DISTINCT FROM 'comedy';
+-- як <>, але вважає NULL звичайним значенням: повертає й «Untitled Draft»
+```
+
+Корисні інструменти для роботи з `NULL`:
+
+```sql
+SELECT title, COALESCE(genre, 'unknown') AS genre FROM movies;  -- перше не-NULL значення
+SELECT title FROM movies WHERE rating IS NOT NULL;
+```
+
+`NULL` ще й **ігнорується** агрегатами: `count(rating)` рахує лише не-`NULL`, а `count(*)` — усі рядки.
+
+```sql
+SELECT count(*) AS all_rows, count(rating) AS rated FROM movies;  -- 6 і 4
+```
+
+### ORDER BY і NULL
+
+```sql
+SELECT title, rating FROM movies ORDER BY rating DESC;
+-- у PostgreSQL NULL при DESC опиняються ПЕРШИМИ: Paddington 2, Untitled Draft, Inception…
+
+SELECT title, rating FROM movies ORDER BY rating DESC NULLS LAST;
+```
+
+У PostgreSQL `NULL` вважається «більшим» за будь-яке значення: при `ASC` вони в кінці, при `DESC` на початку.
+Керуй цим явно через `NULLS FIRST` / `NULLS LAST`. Сортувати можна за кількома стовпцями:
+`ORDER BY genre, rating DESC`.
+
+### DISTINCT, LIMIT, OFFSET
+
+```sql
+SELECT DISTINCT genre FROM movies ORDER BY genre;     -- унікальні значення (NULL теж один раз)
+
+SELECT title FROM movies ORDER BY title LIMIT 3;               -- перші 3
+SELECT title FROM movies ORDER BY title LIMIT 3 OFFSET 3;      -- наступні 3 (друга «сторінка»)
+```
+
+Сторінка N розміром `size` — це `LIMIT size OFFSET (N - 1) * size`. Без `ORDER BY` порядок рядків **не гарантується** і
+може відрізнятися між запусками. Додавай ще й унікальний «тай-брейкер» (наприклад, `id`), якщо в стовпці сортування бувають
+однакові значення: `ORDER BY rating DESC NULLS LAST, id`.
+
+### Типи, з якими ти зустрінешся вже тут
+
+- `text` — рядки (в SQL рядки в **одинарних** лапках; подвійні — для назв об'єктів).
+- `integer`, `numeric(3,1)` — числа; ділення цілих дає ціле: `7 / 2 = 3`, а `7 / 2.0 = 3.5`.
+- `date`, `timestamptz` — дата й момент часу; літерал пишемо рядком: `'2024-10-01'`.
+- `boolean` — `true` / `false`.
+
+Приведення типу: `'42'::integer` або `CAST('42' AS integer)`.
+
+## Типові помилки
+
+1. **`= NULL` замість `IS NULL`** → ніколи не спрацює, помилки немає. Використовуй `IS NULL` / `IS NOT NULL`.
+2. **`<>` «втрачає» рядки з NULL.** `genre <> 'comedy'` не поверне фільми без жанру. Потрібні й вони —
+   пиши `IS DISTINCT FROM` або `OR genre IS NULL`.
+3. **Пагінація без `ORDER BY`** → дублікати/пропуски між сторінками й флейкові тести. Завжди сортуй за стабільним ключем.
+4. **`AND`/`OR` без дужок.** `a OR b AND c` — це `a OR (b AND c)`. Став дужки, щоб читач (і ти за місяць) не гадав.
+5. **Подвійні лапки для тексту.** `WHERE genre = "comedy"` у Postgres шукає *стовпець* `comedy` і падає. Текст — лише в
+   одинарних.
+6. **`SELECT *` у коді тестів.** Додали стовпець — змінилась форма результату, тест поламався або тягне чутливі дані.
+   Перелічуй потрібні стовпці.
+7. **`count(rating)` замість `count(*)`.** Якщо хочеш кількість рядків — це `count(*)`; `count(col)` пропускає `NULL`.
+
+## Документація та ресурси
+
+1. [PostgreSQL: Queries (розділ 7.1–7.5)](https://www.postgresql.org/docs/current/queries.html) — як устроєні `SELECT`, `WHERE`, `ORDER BY`, `LIMIT`.
+2. [PostgreSQL: Comparison Functions and Operators](https://www.postgresql.org/docs/current/functions-comparison.html) — `IS DISTINCT FROM`, `BETWEEN`, `IS NULL`.
+3. [PostgreSQL: Pattern Matching](https://www.postgresql.org/docs/current/functions-matching.html) — `LIKE`/`ILIKE` (регулярні вирази поки пропусти).
+4. [SQLBolt, уроки 1–6](https://sqlbolt.com/) — інтерактивна розминка саме на цю тему.
+5. [PostgreSQL Exercises](https://pgexercises.com/) — секція «Basics»: задачі зі своєю перевіркою.
+
+## Практика
+
+Усі запити зберігай у файлі `playground/02-select.sql` у портфоліо-репозиторії й виконуй: `psql -d movieclub -f playground/02-select.sql`.
+
+### 🟢 Розминка
+
+Напиши три запити: (а) усі комедії; (б) назви фільмів, випущених після 2005, від новіших до старіших; (в) імена учасників,
+які приєдналися (`joined_on`) у жовтні 2024 або пізніше.
+
+**Готово, коли:** (а) повертає Amelie та Paddington 2; (б) — Parasite, Paddington 2, Inception; (в) — Carol, Dave, Eve.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який оператор порівнює текст і який — дати? Чи потрібні лапки навколо дат?
+2. Розділ документації «Sorting Rows»; напрям сортування — `DESC`.
+3. `WHERE joined_on >= '2024-10-01'`
+
+</details>
+
+### 🟡 Основне: NULL
+
+(а) Знайди учасників без телефону. (б) Знайди фільми без рейтингу. (в) Виведи всі фільми з колонкою `genre`, де відсутній жанр
+замінено на `'unknown'`. (г) Відсортуй фільми за рейтингом від найвищого, фільми без рейтингу — в кінці.
+
+**Готово, коли:** (а) Bob і Dave; (б) Paddington 2 і Untitled Draft; (в) шість рядків, у «Untitled Draft» жанр `unknown`;
+(г) останні два рядки — фільми без рейтингу.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що повертає порівняння `phone = NULL`? Спробуй і подивись на результат.
+2. Документація: «Comparison Functions and Operators» (`IS NULL`), `COALESCE`, `NULLS LAST`.
+3. `SELECT title, COALESCE(genre, 'unknown') AS genre FROM movies;`
+
+</details>
+
+### 🟡 Основне: пагінація
+
+Виведи фільми по 2 на сторінку, відсортовані за назвою. Напиши запити для сторінок 1, 2 і 3.
+
+**Готово, коли:** разом три сторінки дають усі 6 фільмів без дублікатів і пропусків, а порядок збігається, якщо запускати
+запити кілька разів.
+
+<details>
+<summary>Підказки</summary>
+
+1. Скільки рядків треба пропустити для сторінки 3 при розмірі 2?
+2. Дивись `LIMIT` і `OFFSET` у розділі про `SELECT`.
+3. `... ORDER BY title LIMIT 2 OFFSET 4;`
+
+</details>
+
+### 🔴 Виклик: пастка трьохзначної логіки
+
+Спрогнозуй (запиши в коментар) результат кожного запиту й лише потім запусти:
+`SELECT count(*) FROM movies WHERE genre = 'comedy' OR genre <> 'comedy';`,
+`SELECT count(*) FROM movies WHERE NOT (rating > 8.6);`. Поясни, чому перший **не** дорівнює 6, а другий — не 4.
+
+**Готово, коли:** прогнози в коментарях збіглися з результатами (5 і 2), а пояснення згадує `NULL` та «строго `true`».
+
+<details>
+<summary>Підказки</summary>
+
+1. Для рядка з `genre IS NULL` чому дорівнює `genre = 'comedy'`? А `NOT` від цього?
+2. Розділ «Трьохзначна логіка» цього уроку.
+3. Перевір кожен фільм вручну в таблиці: що дає умова для рядків із `NULL` у відповідному стовпці?
+
+</details>
+
+### У портфоліо
+
+- `playground/02-select.sql` з усіма запитами та коментарями-прогнозами.
+- Файл `db/NOTES.md` з розділом «NULL: мої п'ять пасток» (твоїми словами).
+
+## Самоперевірка
+
+<details>
+<summary>Чому `WHERE phone = NULL` повертає 0 рядків?</summary>
+
+Порівняння з `NULL` дає `NULL` («невідомо»), а `WHERE` пропускає тільки `true`. Правильно — `phone IS NULL`.
+
+</details>
+
+<details>
+<summary>У якому порядку БД логічно виконує `FROM`, `WHERE`, `SELECT`, `ORDER BY`?</summary>
+
+`FROM` → `WHERE` → `SELECT` → `ORDER BY` (потім `LIMIT`). Тому псевдонім зі `SELECT` видно в `ORDER BY`, але не у `WHERE`.
+
+</details>
+
+<details>
+<summary>Чим `count(*)` відрізняється від `count(rating)`?</summary>
+
+`count(*)` рахує всі рядки, `count(rating)` — лише рядки, де `rating` не `NULL`.
+
+</details>
+
+<details>
+<summary>Де у PostgreSQL опиняються `NULL` при `ORDER BY x DESC`?</summary>
+
+На початку: `NULL` вважається більшим за будь-яке значення. Керувати можна `NULLS FIRST` або `NULLS LAST`.
+
+</details>
+
+<details>
+<summary>Навіщо тай-брейкер в `ORDER BY` при пагінації?</summary>
+
+Якщо в стовпці сортування є однакові значення, порядок рівних рядків не визначений і може «пливти» між запитами. Додатковий унікальний
+стовпець (наприклад, `id`) робить порядок детермінованим.
+
+</details>
+
+<details>
+<summary>Що повертає `SELECT 7 / 2;` і чому?</summary>
+
+`3`: ділення двох цілих — цілочисельне. Для `3.5` треба хоча б один операнд `numeric`: `7 / 2.0`.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+  <TabItem label="Українською">
+
+1. **У якому порядку виконується SQL-запит?** `FROM`, `WHERE`, `GROUP BY`, `HAVING`, `SELECT`, `ORDER BY`, `LIMIT`; наслідок — псевдоніми.
+2. **Що таке `NULL` і як з ним порівнювати?** «Невідомо»; тільки `IS NULL`, `IS NOT NULL`, `IS DISTINCT FROM`.
+3. **Чим `COALESCE` корисний?** Підставляє значення за замовчуванням замість `NULL` у виводі чи обчисленнях.
+4. **Як реалізувати пагінацію і які в `OFFSET` недоліки?** `LIMIT/OFFSET` + стабільний `ORDER BY`; на великих зміщеннях
+   БД читає й відкидає пропущені рядки, тому повільно; альтернатива — keyset pagination (`WHERE id > last_id`).
+5. **`LIKE` проти `ILIKE`?** `ILIKE` ігнорує регістр (специфіка PostgreSQL).
+6. **Пастка: чому `WHERE genre <> 'comedy'` не повертає фільми без жанру?** Для `NULL` вираз дає `NULL`, а не `true`;
+   потрібен `IS DISTINCT FROM` або `OR genre IS NULL`.
+7. **Пастка: чи гарантує PostgreSQL порядок рядків без `ORDER BY`?** Ні, навіть якщо «завжди так виходило».
+
+  </TabItem>
+  <TabItem label="English">
+
+1. **What is the logical order of SQL clause evaluation?** FROM, WHERE, GROUP BY, HAVING, SELECT, ORDER BY, LIMIT; that is why an alias from SELECT is not visible in WHERE.
+2. **What is NULL and how do you compare against it?** An unknown value; use `IS NULL`, `IS NOT NULL` or `IS DISTINCT FROM`.
+3. **When is `COALESCE` useful?** To substitute a default for NULL in output or calculations.
+4. **How do you paginate and what is wrong with large OFFSETs?** LIMIT/OFFSET with a deterministic ORDER BY; with a big offset the
+   database still scans and discards rows, so use keyset pagination (`WHERE id > last_id`) for deep pages.
+5. **`LIKE` vs `ILIKE`?** `ILIKE` is case-insensitive (PostgreSQL-specific).
+6. **Trap: why does `WHERE genre <> 'comedy'` drop rows with a NULL genre?** The comparison evaluates to NULL, not true, so the row is filtered out.
+7. **Trap: does PostgreSQL guarantee row order without ORDER BY?** No, never rely on it, even if it "always worked".
+
+  </TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Вибрати стовпці | `SELECT a, b FROM t` | `SELECT title, rating FROM movies;` |
+| Псевдонім | `AS` | `2025 - release_year AS age` |
+| Фільтр | `WHERE` | `WHERE rating >= 8.5 AND genre = 'sci-fi'` |
+| Діапазон / набір | `BETWEEN`, `IN` | `genre IN ('sci-fi','comedy')` |
+| Шаблон | `LIKE`, `ILIKE` | `title ILIKE '%in%'` |
+| `NULL` | `IS [NOT] NULL` | `WHERE phone IS NULL` |
+| `NULL` як звичайне значення | `IS DISTINCT FROM` | `genre IS DISTINCT FROM 'comedy'` |
+| Значення за замовчуванням | `COALESCE` | `COALESCE(genre, 'unknown')` |
+| Сортування | `ORDER BY … [DESC] [NULLS LAST]` | `ORDER BY rating DESC NULLS LAST, id` |
+| Унікальні | `DISTINCT` | `SELECT DISTINCT genre FROM movies` |
+| Сторінка | `LIMIT n OFFSET m` | `LIMIT 2 OFFSET 4` |
+
+**Золоті правила:** (1) `NULL` порівнюємо лише через `IS`; (2) пагінація без `ORDER BY` — баг; (3) дужки навколо змішаних `AND`/`OR`.
+
+<LessonProgress module="t04-sql-postgres" lesson="02-select-filter" />

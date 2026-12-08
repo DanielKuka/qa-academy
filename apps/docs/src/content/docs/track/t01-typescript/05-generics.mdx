@@ -1,0 +1,406 @@
+---
+title: "Generics: параметри типів, обмеження, значення за замовчуванням"
+description: "Після уроку ти писатимеш універсальні функції й типи з generics, обмежуватимеш їх через extends і не використовуватимеш any."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Типізація функцій: параметри, callback, overloads](/track/t01-typescript/04-functions/).
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+- Ти пишеш `retry(fn)`. Він має працювати з будь-якою асинхронною дією: `getMember()` повертає `Member`,
+  `getMovies()` — `Movie[]`. Типізувати результат як `any` — значить втратити підказки; писати
+  окрему версію для кожного типу — безглуздо.
+- API-клієнт `get('/members')` має повертати `Member[]`, а `get('/events/1')` — `ClubEvent`. Один метод, різні типи.
+- Фабрика тестових даних: `build<Member>({ name: 'Оля' })`.
+
+Усі популярні інструменти (Playwright, Promise, масиви) тримаються на generics. Без них не прочитаєш
+навіть підказку `Promise<Response>` чи `Array<T>`.
+
+## Концепція
+
+### Проблема: функція «для будь-якого типу»
+
+Хочемо функцію, що повертає перший елемент масиву.
+
+```ts
+function first(items: number[]): number | undefined {
+  return items[0];
+}
+```
+
+Працює тільки з числами. Для рядків — друга копія? Або `any`:
+
+```ts
+function firstAny(items: any[]): any {
+  return items[0];
+}
+
+const x = firstAny([1, 2, 3]);   // x: any, підказок немає
+x.toUpperCase();                  // TS мовчить, а впаде під час запуску
+```
+
+### Рішення: параметр типу
+
+**Generic** — функція (або тип), що має **параметр типу**, як звичайна функція має параметр значення.
+
+```ts
+function first<T>(items: T[]): T | undefined {
+  return items[0];
+}
+
+const a = first([1, 2, 3]);        // a: number | undefined
+const b = first(['x', 'y']);       // b: string | undefined
+const c = first<Member>([]);       // тип можна вказати явно
+```
+
+Читай: «`T` — деякий тип; вхід — масив `T`, вихід — `T` або `undefined`». Коли викликаємо, TS
+**виводить** `T` з аргументів. Найчастіше ти взагалі не пишеш `<...>` у виклику.
+
+Назва `T` — лише звичай (від Type). Для кількох: `T`, `U`, або змістовніше `TItem`, `TKey`.
+
+<Aside type="tip" title="Модель у голові">
+Generic — це «шаблон з пропусками». `first<T>` каже: «яким би не був тип елемента, на виході буде той самий».
+</Aside>
+
+### Generic-тип
+
+Типи теж можуть мати параметри:
+
+```ts
+interface ApiResponse<T> {
+  status: number;
+  data: T;
+}
+
+const r1: ApiResponse<Member> = { status: 200, data: { id: 1, name: 'Оля', email: 'a@b.test' } };
+const r2: ApiResponse<Movie[]> = { status: 200, data: [] };
+```
+
+Один опис — безліч конкретних відповідей. Ти вже бачив такі форми: `Array<string>`, `Promise<number>`.
+
+Псевдонім теж може бути generic:
+
+```ts
+type Maybe<T> = T | null;
+
+let member: Maybe<Member> = null;
+```
+
+### Кілька параметрів типу
+
+```ts
+function pair<A, B>(a: A, b: B): [A, B] {
+  return [a, b];
+}
+
+const p = pair('open', 1);   // [string, number]
+```
+
+### Обмеження: `extends`
+
+Іноді `T` не може бути «будь-яким». Нам треба, щоб у нього було, наприклад, поле `id`.
+
+```ts
+function findById<T extends { id: number }>(items: T[], id: number): T | undefined {
+  return items.find((item) => item.id === id);
+}
+
+findById(members, 2);     // повертає Member | undefined
+findById([1, 2, 3], 2);   // помилка: у number немає поля id
+```
+
+`T extends { id: number }` означає: «`T` — будь-який тип, **що має принаймні** поле `id: number`». Ми
+звузили допустимі типи, зате **всередині** функції можемо користуватись `item.id`.
+
+Ключ: `extends` у generics — це не «спадкування», а **обмеження**: «має бути сумісним із».
+
+### `keyof` і доступ за ключем
+
+`keyof T` дає union назв полів типу:
+
+```ts
+interface Member { id: number; name: string; email: string }
+
+type MemberKey = keyof Member;   // "id" | "name" | "email"
+```
+
+Поєднання з generic — безпечне читання поля:
+
+```ts
+function pluck<T, K extends keyof T>(items: T[], key: K): T[K][] {
+  return items.map((item) => item[key]);
+}
+
+const names = pluck(members, 'name');    // string[]
+const ids = pluck(members, 'id');        // number[]
+pluck(members, 'phone');                 // помилка: "phone" немає в Member
+```
+
+Розберемо: `K extends keyof T` — «`K` має бути назвою поля з `T`»; `T[K]` — «тип значення цього поля».
+Тож результат залежить від ключа: для `'name'` — `string[]`, для `'id'` — `number[]`. Саме така точність і робить
+generics цінними.
+
+### Значення за замовчуванням
+
+```ts
+interface ApiResponse<T = unknown> {
+  status: number;
+  data: T;
+}
+
+const raw: ApiResponse = { status: 200, data: 'щось' };   // T = unknown
+```
+
+Якщо `T` не вказати, візьметься типове (тут `unknown`: безпечний «невідомий» тип; до нього ми повернемось
+у [уроці про звуження](/track/t01-typescript/07-narrowing/)).
+
+### Generic із async: `Promise<T>`
+
+Ось «справжня» універсальна `retry`:
+
+```ts
+async function retry<T>(action: () => Promise<T>, attempts: number): Promise<T> {
+  let lastError: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await action();
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+const member = await retry(() => fetchMember(1), 3);   // member: Member
+```
+
+Тип результату `retry` дорівнює тому, що повертає `action`: ми нічого не втрачаємо. Про `Promise<T>` докладніше —
+в [уроці про async](/track/t01-typescript/08-async-ts/).
+
+### Generic-клас (знайомство)
+
+```ts
+class Repository<T extends { id: number }> {
+  private items: T[] = [];
+
+  add(item: T): void {
+    this.items.push(item);
+  }
+
+  get(id: number): T | undefined {
+    return this.items.find((i) => i.id === id);
+  }
+}
+
+const members = new Repository<Member>();
+```
+
+(Класи ми розберемо в [окремому уроці](/track/t01-typescript/10-classes-modules/); тут достатньо побачити, що generics працюють і там.)
+
+### Як зрозуміти складну помилку з generics
+
+1. Знайди, який `T` вивів компілятор (наведи курсор на виклик).
+2. Порівняй його з обмеженням `extends`.
+3. Якщо тип вивівся «занадто широко» (`string` замість `'open'`), подивись на `const`-контекст або явний `<...>`.
+
+### Коли generics НЕ потрібні
+
+Якщо параметр типу використовується лише один раз і ні з чим не пов'язаний, він зайвий:
+
+```ts
+function log<T>(value: T): void { console.log(value); }   // зайвий T
+function log2(value: unknown): void { console.log(value); }  // простіше
+```
+
+Правило: **generic доречний, коли він пов'язує дві й більше позицій** (вхід і вихід, ключ і значення).
+
+## Типові помилки
+
+1. **`any` замість generics.** Втрачаєш зв'язок між входом і виходом. Спершу пробуй `<T>`.
+2. **Зайвий параметр типу, що зустрічається один раз.** Заміни на `unknown` або конкретний тип.
+3. **Забули обмеження.** `item.id` усередині `<T>` не компілюється: додай `extends { id: number }`.
+4. **Плутають `extends` у generic із наслідуванням класів.** Це лише обмеження «щонайменше цього».
+5. **Касти замість generics.** `as Member` на відповіді приховує проблему. Генерик `get<T>()` з валідацією кращий.
+6. **Надто абстрактні назви.** Три літери `T`, `U`, `V` у великій сигнатурі нечитабельні: давай імена на кшталт `TItem`, `TKey`.
+
+## Документація та ресурси
+
+1. [TypeScript Handbook: Generics](https://www.typescriptlang.org/docs/handbook/2/generics.html) — головна сторінка: функції, типи, класи, обмеження.
+2. [TypeScript Handbook: Keyof Type Operator](https://www.typescriptlang.org/docs/handbook/2/keyof-types.html) — `keyof`.
+3. [TypeScript Handbook: Typeof Type Operator](https://www.typescriptlang.org/docs/handbook/2/typeof-types.html) — `typeof` у позиції типу.
+4. [Full Stack Open, частина 9](https://fullstackopen.com/en/part9) — використання generics у реальному застосунку.
+5. [TypeScript Playground](https://www.typescriptlang.org/play) — експерименти: наводь курсор на виклики й дивись виведені `T`.
+
+## Практика
+
+### 🟢 Розминка: перший generic
+
+Напиши `last<T>(items: T[]): T | undefined`, що повертає останній елемент. Виклич із числами, рядками й масивом `Member`.
+
+**Готово, коли:** при наведенні курсора на результат бачиш різні типи (`number | undefined`, `string | undefined`, `Member | undefined`) і не пишеш жодного `any`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме має бути однаковим у типі входу й виходу?
+2. Handbook, Generics: «Working with Generic Type Variables».
+3. `function last<T>(items: T[]): T | undefined { return items[items.length - 1]; }`
+
+</details>
+
+### 🟡 Основне: `findById` з обмеженням
+
+Напиши `findById<T extends { id: number }>(items: T[], id: number): T | undefined`. Перевір на `Member[]` та `Movie[]`.
+Спробуй передати масив чисел і прочитай повідомлення компілятора.
+
+**Готово, коли:** для членів і фільмів результат отримує коректний тип, а масив чисел не компілюється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що потрібно від `T`, щоб ми могли читати `item.id`?
+2. Handbook, Generics → Generic Constraints.
+3. Використай `items.find((item) => item.id === id)`.
+
+</details>
+
+### 🟡 Основне: типізований API-клієнт
+
+Напиши функцію `getJson<T>(url: string): Promise<T>` на `fetch`. Використай її для публічного API (наприклад, `https://jsonplaceholder.typicode.com/users/1`)
+з інтерфейсом із попереднього уроку. Додай `ApiResponse<T>`-обгортку: функція повертає `{ status, data }`.
+
+**Готово, коли:** `const r = await getJson<User>(...)` дає `r.data` типу `User`; без параметра типу `data` — `unknown`
+(використай `T = unknown`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що повертає `response.json()` і як перетворити його на `T`?
+2. MDN: `Response.json()`; Handbook: Generic Types.
+3. `const data = (await res.json()) as T;` (знову обіцянка компілятору: у [уроці про zod](/track/t01-typescript/11-runtime-validation/) ми її замінимо перевіркою).
+
+</details>
+
+### 🔴 Виклик: `retry<T>` і `pluck`
+
+1. Напиши `retry<T>(action: () => Promise<T>, attempts: number): Promise<T>`, що викидає **останню** помилку після всіх невдалих спроб.
+2. Напиши `pluck<T, K extends keyof T>(items: T[], key: K): T[K][]`.
+3. Перевір обидві на прикладах: «флейкова» дія, яка вдається з третьої спроби; `pluck(members, 'name')`.
+
+**Готово, коли:** `retry` повертає значення з правильним типом, кидає помилку після вичерпання спроб, а `pluck(members, 'phone')` не компілюється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де зберігати помилку між спробами і що кинути після циклу?
+2. Handbook: Generics, «Using Type Parameters in Generic Constraints».
+3. Каркас: `let lastError: unknown; for (...) { try { return await action(); } catch (e) { lastError = e; } } throw lastError;`
+
+</details>
+
+### У портфоліо
+
+- `src/utils/retry.ts`: узагальнена `retry<T>` (замінює просту версію з попереднього уроку).
+- `src/utils/collections.ts`: `findById`, `pluck`.
+- `src/api/http.ts`: `getJson<T>`.
+
+## Самоперевірка
+
+<details>
+<summary>Навіщо generics, коли є `any`?</summary>
+
+`any` розриває зв'язок типів: результат нічого не «знає». Generic зберігає зв'язок: що увійшло, те й вийшло.
+
+</details>
+
+<details>
+<summary>Що означає `T extends { id: number }`?</summary>
+
+`T` має бути типом, що містить щонайменше поле `id: number`; усередині функції можна читати `id`.
+
+</details>
+
+<details>
+<summary>Що робить `keyof T`?</summary>
+
+Повертає union назв полів типу `T`, наприклад `"id" | "name"`.
+
+</details>
+
+<details>
+<summary>Для чого значення за замовчуванням у `ApiResponse<T = unknown>`?</summary>
+
+Щоб `ApiResponse` можна було писати без `<...>`; тоді `T` дорівнює `unknown`.
+
+</details>
+
+<details>
+<summary>Коли параметр типу зайвий?</summary>
+
+Коли він трапляється в сигнатурі лише один раз і ні з чим не пов'язаний: простіше написати `unknown` чи конкретний тип.
+
+</details>
+
+<details>
+<summary>Як TS визначає `T` у виклику `first([1, 2])`?</summary>
+
+Виводить з типу аргументу: `number[]` → `T = number`. Явно писати `<number>` зазвичай не треба.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке generics і навіщо вони?** Параметризація типів: код працює з різними типами, зберігаючи точність
+   (на відміну від `any`).
+2. **Що означає `extends` у generic?** Обмеження: тип має бути сумісний із вказаним.
+3. **Поясни `K extends keyof T` і `T[K]`.** `K` — одна з назв полів `T`; `T[K]` — тип значення за цим ключем.
+4. **Як типізувати `retry`, що повертає результат дії?** `retry<T>(action: () => Promise<T>): Promise<T>`.
+5. **Generics чи overloads?** Generics — коли вихід залежить від входу «за формулою»; overloads — коли є кілька окремих кейсів.
+6. **З пасткою: чи правильно `function f<T>(x: T): void`?** Синтаксично так, але `T` зайвий: його
+   нічого не зв'язує. Достатньо `x: unknown` (або конкретного типу).
+
+</TabItem>
+<TabItem label="English">
+
+1. **What are generics and why use them?** Type parameters: code works across types while keeping precision,
+   unlike `any`.
+2. **What does `extends` mean in a generic?** A constraint: the type must be assignable to the given type.
+3. **Explain `K extends keyof T` and `T[K]`.** `K` is one of the property names of `T`; `T[K]` is the type of
+   that property's value.
+4. **How do you type a `retry` that returns the action's result?** `retry<T>(action: () => Promise<T>): Promise<T>`.
+5. **Generics or overloads?** Generics when the output follows the input by a rule; overloads for a few distinct cases.
+6. **Trap: is `function f<T>(x: T): void` good?** It compiles, but `T` is pointless since nothing links it to
+   another position. Use `unknown` or a concrete type.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Синтаксис |
+|---|---|
+| Generic-функція | `function f<T>(x: T): T` |
+| Generic-тип | `interface Box<T> { value: T }` |
+| Кілька параметрів | `<A, B>` |
+| Обмеження | `<T extends { id: number }>` |
+| Ключі типу | `keyof T` |
+| Значення за ключем | `T[K]` |
+| Значення за замовчуванням | `<T = unknown>` |
+| Явний виклик | `f<Member>(...)` |
+
+**Золоті правила**
+
+1. Generic доречний, коли пов'язує вхід і вихід (або ключ і значення).
+2. Спершу generic, потім `any`: насправді `any` майже не знадобиться.
+3. Обмеження `extends` — спосіб дозволити собі користуватись полями всередині функції.
+
+<LessonProgress module="t01-typescript" lesson="05-generics" />

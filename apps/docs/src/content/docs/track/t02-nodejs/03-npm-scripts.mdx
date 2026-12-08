@@ -1,0 +1,385 @@
+---
+title: "npm: package.json, lock-файл, scripts, workspaces"
+description: "Ти керуєш залежностями й скриптами проєкту свідомо: читаєш lock-файл, пишеш npm scripts і налаштовуєш монорепозиторій на workspaces."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Модулі: ESM проти CommonJS](/track/t02-nodejs/02-modules/) · [Node.js і npm у курсі](/modules/00-environment/02-node-npm/) (базу `package.json`, `npm install` і `npm ci` не повторюємо)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+**«У мене працює, а в CI ні».** Різні версії залежностей на двох машинах: хтось зробив `npm install` без
+lock-файлу, і мінорне оновлення бібліотеки змінило поведінку. Розуміння lock-файлу й semver прибирає цілий клас
+таких падінь.
+
+**Один репозиторій, кілька пакетів.** Портфоліо-репозиторій має `apps/api` (бекенд) і `packages/framework`
+(тестовий фреймворк). Workspaces дозволяють ставити залежності один раз і запускати скрипти будь-якого пакета.
+
+**Скрипти як API проєкту.** Новачок у команді має запустити тести однією командою `npm test`. Добре
+написані scripts — це документація, що виконується.
+
+## Концепція
+
+### Що додаємо до базових знань
+
+У курсі ти вже бачив `package.json`, `dependencies`/`devDependencies`, `npm install`, `npm ci`, `^`. Тут — те,
+що відрізняє впевненого користувача: **як npm вирішує версії, що лежить у lock-файлі, як працюють скрипти
+глибше та як організувати кілька пакетів.**
+
+### Semver і діапазони: коротко про суть
+
+Версія `MAJOR.MINOR.PATCH`: major ламає API, minor додає сумісно, patch лагодить.
+
+| Запис | Дозволяє | Приклад для `1.4.2` |
+|---|---|---|
+| `1.4.2` | точно цю версію | лише `1.4.2` |
+| `~1.4.2` | patch-оновлення | `1.4.x`, не нижче `1.4.2` |
+| `^1.4.2` | minor і patch | `1.x.y`, не нижче `1.4.2` |
+| `*` / `latest` | будь-яку | уникай |
+
+Для `0.x`-версій `^` поводиться суворіше: `^0.4.2` — лише `0.4.x`. Тому оновлення бібліотек у `0.x` частіше ламають.
+
+### Lock-файл: що в ньому і навіщо
+
+`package.json` каже «приблизно яка версія», а `package-lock.json` — **точно яка**, включно з усіма
+транзитивними залежностями (залежностями залежностей) і їхніми контрольними сумами (`integrity`).
+
+```json
+"node_modules/zod": {
+  "version": "3.23.8",
+  "resolved": "https://registry.npmjs.org/zod/-/zod-3.23.8.tgz",
+  "integrity": "sha512-..."
+}
+```
+
+Правила:
+
+- **Lock-файл комітять.** Без нього два `npm install` можуть дати різні дерева.
+- **У CI — `npm ci`:** ставить рівно те, що в lock, і падає, якщо `package.json` і lock розійшлись.
+- **Не правиш lock руками.** Змінюй залежності командами `npm install pkg`, `npm uninstall pkg`, `npm update`.
+- **Конфлікти merge у lock** розв'язують, повторно запустивши `npm install` після злиття `package.json`.
+
+### Корисні команди для діагностики
+
+```sh
+npm ls zod            # хто і яку версію zod підтягнув (включно з транзитивними)
+npm outdated          # що відстало від latest
+npm audit             # відомі вразливості залежностей
+npm view zod versions # які версії існують у реєстрі (npm view <pkg> version — остання)
+npm explain zod       # чому цей пакет у дереві
+```
+
+Для дублікатів і конфліктів версій `npm ls` — перша команда.
+
+### Скрипти глибше
+
+Скрипти — це рядки shell-команд у `package.json`:
+
+```json
+{
+  "scripts": {
+    "start": "tsx src/server.ts",
+    "test": "node --import tsx --test \"src/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "check": "npm run typecheck && npm run lint && npm test"
+  }
+}
+```
+
+**Запуск:** `npm test`, `npm start` (скорочення для `test`, `start`), решта — `npm run <name>`.
+
+**Бінарники з `node_modules/.bin`.** Усередині скриптів npm додає цю теку в PATH, тому пишеш `tsc`, а не
+`./node_modules/.bin/tsc` і не глобальний `tsc`. Версія береться з проєкту — це відтворюваність.
+
+**Передача аргументів.** Усе після `--` потрапляє в команду:
+
+```sh
+npm test -- --test-name-pattern="vote"   # аргументи йдуть у node --test
+```
+
+**Хуки `pre` і `post`.** Для скрипта `build` npm автоматично запустить `prebuild` до і `postbuild` після:
+
+```json
+{ "scripts": { "pretest": "npm run typecheck", "test": "node --import tsx --test \"src/**/*.test.ts\"" } }
+```
+
+Зручно, але **неявне**: новачок не одразу побачить, чому `npm test` запускає typecheck. Користуйся помірно й
+документуй. (Хуки життєвого циклу на кшталт `prepare`, `postinstall` також існують — вони виконуються при
+встановленні; не вішай на них небезпечне, бо їх запускають і для залежностей-споживачів.)
+
+**Кросплатформність.** Скрипти запускаються в `sh` на macOS/Linux і в `cmd` на Windows. Тому:
+
+| Не роби | Роби |
+|---|---|
+| `rm -rf dist` | `node -e "fs.rmSync('dist', {recursive:true,force:true})"` або пакет `rimraf` |
+| `FOO=bar node x.js` | `node --env-file=.env x.js` або пакет `cross-env` |
+| `cp a b` | скрипт на Node або пакет `cpy-cli` |
+
+Ідеальний варіант — складну логіку виносити в **Node-скрипти** (`scripts/*.ts`), а в `package.json`
+лишати один рядок виклику.
+
+### `npx` і виконання пакетів
+
+`npx pkg` запускає бінарник пакета: з локального `node_modules/.bin`, а якщо його немає — завантажує на
+час запуску. Для інструментів, які використовуєш рідко (генератори проєктів), це зручно. Для щоденних —
+став у `devDependencies` і виклич через скрипт, щоб версія була зафіксована.
+
+### `engines`, `packageManager` і версія Node
+
+```json
+{
+  "engines": { "node": ">=22" }
+}
+```
+
+`engines` документує очікувану версію Node (npm лише попереджає, а на суворість треба окремо
+налаштувати `engine-strict`). Поряд зручно мати `.nvmrc` із номером версії, щоб CI і колеги брали одну й ту саму.
+
+### Workspaces: кілька пакетів в одному репозиторії
+
+**Workspaces** — вбудована в npm підтримка монорепозиторію. У кореневому `package.json`:
+
+```json
+{
+  "name": "movie-club",
+  "private": true,
+  "workspaces": ["apps/*", "packages/*"]
+}
+```
+
+Структура:
+
+```text
+movie-club/
+├─ package.json          # root, "private": true
+├─ package-lock.json     # один lock на весь репозиторій
+├─ apps/api/package.json
+└─ packages/framework/package.json
+```
+
+Що це дає:
+
+- **Один `npm install` у корені** ставить залежності всіх пакетів в одну `node_modules`, де можливо.
+- **Пакети бачать один одного за ім'ям.** Якщо `packages/framework` має `"name": "@movie-club/framework"`, то
+  `apps/api` додає його в залежності, а npm створює символьне посилання (symlink) замість завантаження.
+- **Запуск скриптів у конкретному пакеті** з кореня:
+
+```sh
+npm run test -w packages/framework         # один workspace (-w = --workspace)
+npm run build --workspaces --if-present    # у всіх, де є такий скрипт
+npm install zod -w apps/api                # додати залежність у конкретний пакет
+```
+
+<Aside type="note" title="Версії та сумісність">
+Прапорці й поведінку workspaces перевіряй у [документації npm](https://docs.npmjs.com/cli/using-npm/workspaces)
+для твоєї версії npm. Інструменти поверх (Turborepo, Nx) тут не розглядаємо.
+</Aside>
+
+### `overrides`: коли транзитивна залежність вразлива
+
+Якщо `npm audit` показує проблему в залежності залежності, а оновлення прямої залежності ще немає, можна
+примусово підставити версію:
+
+```json
+{
+  "overrides": { "some-transitive-lib": "^2.1.0" }
+}
+```
+
+Це хірургічний інструмент: після нього перевір тести й залиш коментар у PR, чому override існує.
+
+## Типові помилки
+
+1. **`npm install` у CI замість `npm ci`.** Може тихо змінити lock і версії; `npm ci` детермінований.
+2. **Lock-файл у `.gitignore`.** Втрачаєш відтворюваність. Комітити lock — норма (для застосунків і
+   тестових проєктів).
+3. **Глобальні інструменти замість локальних.** «У мене `tsc` 5.5, а в колеги 5.9». Став у `devDependencies`,
+   викликай через `npm run`/`npx`.
+4. **Bash-ізми в scripts.** `rm -rf`, `export VAR=…` ламаються на Windows. Використовуй Node-скрипти чи
+   кросплатформні пакети.
+5. **Ручна правка `package-lock.json`.** Призводить до розсинхрону й дивних помилок. Лише команди npm.
+6. **Монорепо без `private: true` у корені.** Можна випадково опублікувати кореневий пакет у npm.
+
+## Документація та ресурси
+
+1. [npm Docs: package.json](https://docs.npmjs.com/cli/configuring-npm/package-json) — усі поля: `scripts`,
+   `engines`, `overrides`, `workspaces`.
+2. [npm Docs: scripts](https://docs.npmjs.com/cli/using-npm/scripts) — життєвий цикл, `pre/post`, PATH.
+3. [npm Docs: workspaces](https://docs.npmjs.com/cli/using-npm/workspaces) — налаштування й команди `-w`.
+4. [semver.org](https://semver.org/lang/uk/) — специфікація семантичних версій (є українська).
+5. [npm Docs: npm ci](https://docs.npmjs.com/cli/commands/npm-ci) — чим відрізняється від `install`.
+
+## Практика
+
+Працюємо в портфоліо-репозиторії (корінь репозиторію).
+
+### 🟢 Розминка: прочитай своє дерево
+
+У портфоліо виконай `npm ls --depth=0`, `npm outdated`, `npm audit`. Для одного пакета з `npm ls` встанови,
+через кого він підтягнувся (`npm explain`).
+**Критерій:** у `NOTES.md` — 3 рядки: що встановлено напряму, що застаріло, що показав audit.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка команда показує тільки прямі залежності?
+2. Розділ `npm ls` / `npm explain` у документації CLI.
+3. `npm explain <pkg>` покаже ланцюжок «хто залежить».
+
+</details>
+
+### 🟡 Основне: набір скриптів
+
+Додай у `package.json` скрипти `typecheck`, `lint` (можна заглушкою, якщо eslint ще немає), `test`, `check` (усе
+разом). Додай скрипт `clean`, що видаляє `dist` **кросплатформно**, без `rm`.
+**Критерій:** `npm run check` проходить; `npm run clean` працює і на macOS, і на Windows (за можливості — перевір
+в іншій ОС або поясни в README, чому команда кросплатформна).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що буде, якщо `typecheck` впаде всередині `check` із `&&`?
+2. Метод `fs.rmSync` із опціями `recursive` і `force`.
+3. `node -e "require('node:fs').rmSync('dist', { recursive: true, force: true })"`
+
+</details>
+
+### 🟡 Основне: workspaces
+
+Перетвори репозиторій на монорепо: `apps/api` і `packages/framework`, кожен зі своїм `package.json` та
+скриптом `test`. Зроби так, щоб `apps/api` імпортував функцію з `@movie-club/framework`.
+**Критерій:** `npm install` у корені створює єдиний lock; `npm run test --workspaces --if-present` запускає тести
+обох пакетів; імпорт між пакетами працює.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чим пакети впізнають один одного — шляхом чи ім'ям?
+2. Поле `workspaces` і прапорець `-w` у документації.
+3. У `apps/api/package.json` додай залежність із версією, що збігається з версією локального пакета.
+
+</details>
+
+### 🔴 Виклик: детектив версій
+
+Навмисно встанови в одному workspace стару версію бібліотеки, а в іншому — нову. Знайди через `npm ls`, що
+з'явилось два екземпляри, і виправ це так, щоб лишилась одна версія.
+**Критерій:** `npm ls <pkg>` показує одну версію (або поясни, чому дві неминучі).
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому npm не злив обидві в одну?
+2. Діапазони в обох `package.json` сумісні?
+3. Вирівняй діапазони або використай `overrides` у корені.
+
+</details>
+
+### У портфоліо
+
+- Кореневий `package.json` з `workspaces`, `private: true`, набором скриптів і `engines`.
+- Закомічений `package-lock.json`; у `README.md` розділ «Як запустити» (`npm ci`, `npm run check`).
+
+## Самоперевірка
+
+<details>
+<summary>Чим `~1.4.2` відрізняється від `^1.4.2`?</summary>
+
+`~` дозволяє лише patch-оновлення (`1.4.x`), `^` — minor і patch (`1.x.y`).
+
+</details>
+
+<details>
+<summary>Навіщо lock-файл, якщо є `package.json`?</summary>
+
+`package.json` задає діапазони, а lock фіксує точні версії всього дерева, тож усі середовища ставлять однакове.
+
+</details>
+
+<details>
+<summary>Чому в CI `npm ci`?</summary>
+
+Дає відтворюваний результат за lock, падає при розсинхроні й не змінює lock.
+
+</details>
+
+<details>
+<summary>Як передати аргумент у команду всередині npm-скрипта?</summary>
+
+`npm test -- --аргумент`: усе після `--` піде в команду, яку запускає скрипт.
+
+</details>
+
+<details>
+<summary>Як запустити скрипт одного пакета в монорепо?</summary>
+
+З кореня: `npm run <script> -w <шлях або ім'я пакета>`.
+
+</details>
+
+<details>
+<summary>Чому `rm -rf` у скриптах — погана ідея?</summary>
+
+Не працює в `cmd` на Windows; потрібен Node-код або кросплатформний пакет.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке semver і що означає `^`?** Major/minor/patch; `^` дозволяє minor і patch оновлення.
+2. **`npm install` vs `npm ci`?** `ci` чистить `node_modules`, ставить за lock, падає при розсинхроні.
+3. **Що в lock-файлі, і чи комітити його?** Точні версії, `integrity`; так, комітити.
+4. **Як організувати кілька пакетів в одному репо?** npm workspaces (або pnpm/Turborepo для більших).
+5. **Як запустити локальну версію інструмента без глобальної установки?** `npx` або npm-скрипт.
+6. **Як ви б вирішили вразливість у транзитивній залежності?** Оновити пряму залежність, інакше `overrides`.
+7. **Пастка:** «Мінорне оновлення бібліотеки не може зламати тести». Може: semver — угода, а не
+   гарантія; тому lock і `npm ci`.
+8. **Пастка:** «`devDependencies` не потрапляють у CI». У CI `npm ci` ставить їх теж (на відміну від
+   `npm ci --omit=dev` у production-образі).
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is semver and what does `^` mean?** MAJOR.MINOR.PATCH; the caret allows minor and patch updates.
+2. **`npm install` vs `npm ci`?** `ci` wipes `node_modules`, installs from the lock, and fails if lock and
+   `package.json` disagree.
+3. **What is in a lock file and should it be committed?** Exact versions plus integrity hashes; yes, commit it.
+4. **How do you manage several packages in one repo?** npm workspaces, or heavier tooling for big monorepos.
+5. **How do you run a tool without installing it globally?** `npx` or an npm script using the local binary.
+6. **How do you handle a vulnerable transitive dependency?** Upgrade the direct dependency; otherwise use `overrides`.
+7. **Trap: "A minor release cannot break my tests."** It can. Semver is a convention, not a guarantee, which is
+   why you pin through the lock file and use `npm ci`.
+8. **Trap: "`devDependencies` are not installed in CI."** They are by default; only `--omit=dev` skips them.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Команда | Приклад |
+|---|---|---|
+| Додати залежність | `npm i` | `npm i zod` / `npm i -D tsx` |
+| Видалити | `npm uninstall` | `npm uninstall zod` |
+| Чисте відтворюване встановлення | `npm ci` | у CI завжди |
+| Хто підтягнув пакет | `npm ls`, `npm explain` | `npm ls zod` |
+| Застаріле / вразливе | `npm outdated`, `npm audit` | |
+| Аргументи в скрипт | `--` | `npm test -- --test-name-pattern=vote` |
+| Скрипт у workspace | `-w` | `npm run test -w packages/framework` |
+| Скрипт у всіх workspace | `--workspaces --if-present` | `npm run build --workspaces --if-present` |
+
+**Золоті правила:**
+
+1. Lock комітимо; у CI — тільки `npm ci`.
+2. Інструменти локальні (devDependencies), не глобальні.
+3. Складну логіку скриптів — у Node-файли, щоб працювала на Windows і macOS.
+
+<LessonProgress module="t02-nodejs" lesson="03-npm-scripts" />

@@ -1,0 +1,275 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зведена шпаргалка по всьому фреймворку, топ типових помилок, наскрізна підсумкова задача й чекліст готовності модуля."
+sidebar:
+  order: 11
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** усі уроки модуля, насамперед [Документація: README і ADR](/track/t07-own-framework/10-readme-docs/).
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+### Архітектура — [урок 1](/track/t07-own-framework/01-architecture-layers/)
+
+| Що | Правило |
+|---|---|
+| Шари | `config`, `core`, `data`, `api`, `ui`, `db`, `fixtures`, `tests` |
+| Залежності | в один бік: `tests` → `fixtures` → шари → `core` → `config` |
+| Заборонено | `api`, `ui`, `db` не імпортують один одного |
+| Зв'язує шари | тільки `fixtures` і тести |
+| Імпорт шару | з його `index.ts` |
+
+### Конфіг — [урок 2](/track/t07-own-framework/02-config-environments/)
+
+| Задача | Як |
+|---|---|
+| Перемкнути середовище | `TEST_ENV=staging npm test` |
+| Пріоритет | змінна оточення > опис середовища > дефолт |
+| Перевірка | zod `safeParse` у `loadConfig(source)` |
+| Запобіжник | `allowDestructiveDb`, суфікс `_test` |
+
+### API — [урок 3](/track/t07-own-framework/03-api-client-layer/)
+
+| Задача | Як |
+|---|---|
+| Тип відповіді | `z.infer<typeof Schema>` |
+| Щасливий шлях | `client.create(...)` → перевіряє статус і схему |
+| Негативний тест | `client.createRaw(...)` → статус і тіло без вердикту |
+| Помилка | `ApiError` з методом, URL, статусом, тілом (без секретів) |
+
+### UI — [урок 4](/track/t07-own-framework/04-ui-layer/)
+
+| Рівень | Приклад |
+|---|---|
+| Component | `MovieCard` над кореневим `Locator` |
+| Page | `EventPage`: `open()`, `movieCard(title)` |
+| Flow | `VotingFlow.voteForMovie(...)` |
+| Перевірки | у тесті: `await expect(locator)...` |
+
+### БД — [урок 5](/track/t07-own-framework/05-db-layer/)
+
+| Задача | Як |
+|---|---|
+| Запит | `db.query('... $1', [value])` |
+| Прибирання | `CleanupRegistry`, зворотний порядок, teardown у fixture |
+| Seed | ідемпотентний, `ON CONFLICT DO NOTHING` |
+| З'єднання | пул на worker (`scope: 'worker'`) |
+
+### Дані — [урок 6](/track/t07-own-framework/06-data-builders/)
+
+| Задача | Як |
+|---|---|
+| Унікальність | `unique('prefix-')` |
+| Об'єкт | `anEvent().inThePast().build()` |
+| Створити в системі | fixture `createEvent(builder)` + реєстрація прибирання |
+
+### Звіти — [урок 7](/track/t07-own-framework/07-allure-reporting/)
+
+| Задача | Як |
+|---|---|
+| Reporter | `['allure-playwright', { resultsDir: 'allure-results' }]` |
+| Крок | `test.step(name, fn)`; обгортка `step()` у шарах |
+| Вкладення | `testInfo.attach(name, { body, contentType })` |
+| Докази UI | `screenshot`/`trace`/`video` у `use` |
+
+### Теги, логи, конвенції — [урок 8](/track/t07-own-framework/08-logging-tags/)
+
+| Задача | Як |
+|---|---|
+| Тег | `{ tag: [Tag.smoke, Tag.api] }` |
+| Вибір | `--grep @smoke`, `--grep-invert @slow`, проєкти з `grep` |
+| Лог | `createLogger(scope, level)`, `LOG_LEVEL=debug` |
+| Захист | `forbidOnly: !!process.env.CI` |
+
+### Якість коду — [урок 9](/track/t07-own-framework/09-lint-hooks/)
+
+| Задача | Як |
+|---|---|
+| Усе разом | `npm run check` = typecheck + lint + format:check |
+| Межі шарів | `no-restricted-imports` по `files` |
+| Забутий `await` | `@typescript-eslint/no-floating-promises` |
+| Hook | `.husky/pre-commit` → `npx lint-staged` |
+
+### Документація — [урок 10](/track/t07-own-framework/10-readme-docs/)
+
+| Задача | Як |
+|---|---|
+| README | pitch → architecture → quick start → config → tests → reports |
+| Діаграма | mermaid у Markdown |
+| Рішення | ADR: Status, Context, Decision, Consequences |
+
+**Золоті правила модуля**
+
+1. Залежності йдуть в один бік; межі закріплені лінтером.
+2. Тест читається як історія: ні селекторів, ні URL-ів, ні SQL.
+3. Усе, що ти створив, ти прибрав; усе, що впало, видно у звіті.
+
+## Типові помилки модуля
+
+Топ-10 зведено з усіх уроків.
+
+1. **Горизонтальні залежності між шарами** (ui → db, api → ui). Зміна в одному шарі ламає інший. Правило односпрямованих залежностей + `no-restricted-imports`.
+2. **Селектори, URL-и й SQL у тестах.** Зміна розмітки чи схеми множить правки. Усе «як» — у шарах.
+3. **`process.env` розкидано по коду.** Дефолти розходяться, помилки видно пізно. Один `loadConfig` із валідацією zod.
+4. **Руйнівні операції без запобіжників.** Чистка проти не тієї бази. `allowDestructiveDb`, суфікс `_test`, окрема БД.
+5. **Відповіді API як `any`.** Дрейф контракту непомітний. Схеми zod і типи з `z.infer`.
+6. **Прибирання в кінці тесту.** Упав тест — лишилось сміття. Teardown у fixture, реєстр у зворотному порядку.
+7. **Спільні й однакові дані в паралельних тестах.** Випадкові конфлікти. Builders з унікальністю.
+8. **Звіт без кроків і доказів, або з секретами.** Падіння неможливо розібрати, або воно витікає. Кроки у шарах, вкладення при падінні, маскування.
+9. **Теги й конвенції «на ходу».** Smoke, що розрісся; невідомо, що запускати. Словник тегів у коді, документ конвенцій.
+10. **Перевірки лише локально, документація без перевірки.** Hook обійшли, Quick start не працює. Ті самі перевірки в CI (пізніше), README перевірений на чистому клоні.
+
+## Підсумкова практика
+
+Мета — зібрати все в **одному наскрізному сценарії** й довести, що фреймворк цілісний.
+
+### 🟡 Сценарій «голос зберігається» (API + UI + DB)
+
+**Що зробити.** Напиши e2e-тест із тегами `@e2e` і `@smoke`:
+
+1. Створи подію через `createEvent(anEvent().withMovies(...))` (дані через API, прибирання зареєстровано).
+2. Проголосуй через UI-flow.
+3. Перевір у UI, що лічильник голосів дорівнює 1.
+4. Перевір у БД через метод репозиторію, що запис створено (один).
+5. Спробуй проголосувати вдруге через API й переконайся, що отримуєш очікувану помилку (`createRaw`/`voteRaw` з перевіркою статусу).
+
+**Критерій готовності.**
+- У тесті немає селекторів, URL-ів і сирого SQL.
+- `npm run test:smoke` виконує тест; після прогону таблиці БД чисті.
+- У Allure-звіті видно кроки flow й API-викликів, а при навмисному падінні — вкладення `api-calls` і скріншот.
+- `TEST_ENV=ci npm test` та `TEST_ENV=dev npm test` працюють без зміни коду.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які fixtures тобі потрібні в сигнатурі тесту і хто з них відповідає за прибирання?
+2. Згадай, де місце кожного виклику: дія → flow/клієнт; перевірка стану в БД → репозиторій; `expect` → тест.
+3. Скелет:
+
+```ts
+test('vote is persisted', { tag: [Tag.e2e, Tag.smoke] }, async ({ createEvent, voting, eventPage, votes }) => {
+  const event = await createEvent(anEvent());
+  await voting.voteForMovie(event.id, 'Arrival');
+  await expect(eventPage.movieCard('Arrival').voteCount).toHaveText('1');
+  expect(await votes.countForEvent(event.id)).toBe(1);
+});
+```
+
+</details>
+
+### 🔴 Виклик: перевір, що фреймворк захищає себе
+
+**Що зробити.** Перевір, що фреймворк реально захищає себе.
+
+1. Навмисно додай заборонений імпорт (`ui` → `db`): лінтер має впасти.
+2. Навмисно вкажи в `DATABASE_URL` базу без суфікса `_test`: старт має впасти зрозумілою помилкою **до** виконання тестів.
+3. Змоделюй дрейф контракту (зайве/перейменоване поле у відповіді): контрактний тест червоніє, а звіт показує, яке саме поле.
+4. Запусти набір із `--workers=4` п'ять разів поспіль: жодних падінь через дані.
+
+**Критерій готовності.** Для кожного з чотирьох пунктів маєш результат: що зламав, що побачив, як відкотив. Запиши це в `docs/framework-verification.md` (коротко, англійською, 4 розділи).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме в кожному випадку має «зловити» дефект: лінтер, конфіг, схема чи унікальність даних?
+2. Для паралельності: `npx playwright test --workers=4 --repeat-each=1` у циклі shell або п'ять викликів поспіль.
+3. Дрейф контракту простіше змоделювати локально змінивши відповідь у власному API (NestJS) або підмінивши відповідь через мок.
+
+</details>
+
+### 🟡 Фінальна збірка
+
+**Що зробити.** Запусти повний «чекліст якості» й виправ усе, що знайдеш:
+
+```sh
+npm run check              # typecheck + lint + format:check
+npm run test:smoke
+npm test
+```
+
+Згенеруй Allure-звіт і зроби скріншот сторінки з кроками для README.
+
+**Критерій готовності.** Усі три команди зелені; у репозиторії немає `.env`, `allure-results`, `test-results`; README відкривається коректно; скріншот лежить у `docs/images/`.
+
+## Чекліст: що я маю вміти після модуля
+
+Перевір себе без підглядання; те, що не вдається, — повернись до уроку.
+
+**Архітектура й конфіг**
+- [ ] Я поясню шари фреймворку й що кому дозволено імпортувати (таблиця залежностей).
+- [ ] Я можу обґрунтувати, чому оркестрація шарів лише в fixtures і тестах.
+- [ ] Я перемикаю середовища одним параметром `TEST_ENV` без зміни коду.
+- [ ] Я пояснюю пріоритет «змінна > опис середовища > дефолт» і навіщо запобіжники.
+
+**Шари**
+- [ ] Я пишу типізований API-клієнт зі схемою відповіді та негативними методами.
+- [ ] Я розділяю components / pages / flows і тримаю `expect` у тестах.
+- [ ] Я створюю БД-репозиторій, ідемпотентний seed і гарантоване прибирання.
+- [ ] Мої тести комбінують UI, API й БД в одному сценарії без селекторів і SQL у тесті.
+
+**Дані, звіти, конвенції**
+- [ ] Я будую builders і factory fixtures з унікальними даними.
+- [ ] Allure-звіт показує кроки й вкладення при падінні, а секрети замасковані.
+- [ ] Я керую запуском за допомогою тегів (`@smoke`, `@regression`) і маю словник тегів.
+- [ ] Я використовую логер із рівнями замість `console.log`.
+
+**Якість і документація**
+- [ ] Я налаштував ESLint (type-aware), Prettier, husky + lint-staged і правила меж шарів.
+- [ ] Я написав README англійською з діаграмою й перевіреним Quick start.
+- [ ] Я записав ключові рішення як ADR і вмію їх пояснити.
+
+## Міні-завдання для портфоліо
+
+З `portfolio` модуля: **перенеси тести в `packages/framework`: шари api/ui/db, builders, Allure, конфіги під середовища, README англійською з діаграмою архітектури.** У кроках:
+
+1. **Перенеси** наявні тести з T06 у `packages/framework/tests/{api,ui,e2e}`, відкинувши дублікати; усі імпорти — через `index.ts` шарів.
+2. **Підключи шари**: `src/api`, `src/ui`, `src/db`, `src/data`, `src/core`, `src/config` і збери їх у `src/fixtures/index.ts`.
+3. **Конфіги середовищ**: `dev`, `ci`, `staging`, `.env.example`, перевірка запуску з різними `TEST_ENV`.
+4. **Allure**: reporter, кроки в шарах, вкладення при падінні, скріншот звіту в `docs/images/`.
+5. **Якість**: `npm run check`, husky, правила меж шарів, `docs/conventions.md`.
+6. **Документація**: README англійською з діаграмою, `docs/architecture.md`, мінімум 3 ADR.
+7. **Перевірка «чистим клоном»**: повторити Quick start у новій теці, виправити розбіжності.
+8. **Історія git**: розбий роботу на осмислені коміти (по одному на урок/шар) із повідомленнями за Conventional Commits.
+
+<Aside type="tip" title="Що з цього побачить роботодавець">
+README із діаграмою, зелений `npm run check`, звіт Allure зі скріншотом, ADR і чиста історія комітів. Підготуй 2-хвилинну усну історію: «які шари, чому саме так, і яке рішення було найскладнішим».
+</Aside>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Опиши архітектуру свого тестового фреймворку.** Шари api/ui/db над спільними config/core, fixtures збирають їх, тести зверху; залежності односпрямовані й перевіряються лінтером.
+2. **Чому ти не дозволяєш UI-шару звертатись до БД?** Щоб шари були замінними й запускались окремо; зміна схеми не ламає Page Objects; оркестрація — у fixtures.
+3. **Як ти перемикаєш середовища і що захищає від помилок конфігурації?** `TEST_ENV` + типізований опис + zod-валідація на старті, запобіжники для руйнівних операцій.
+4. **Як ти керуєш тестовими даними?** Builders з унікальністю, створення через API у factory fixtures, прибирання в teardown у зворотному порядку.
+5. **Що має показувати звіт про падіння?** Кроки, повідомлення з підказкою, докази (API-лог, скріншот, trace), контекст середовища, мітки.
+6. **Як у фреймворку запустити лише швидкі критичні тести?** Теги й проєкти Playwright з `grep`, окремий npm-скрипт, окремий тригер у CI.
+7. **Які перевірки якості ти автоматизував?** Typecheck, ESLint (у т.ч. `no-floating-promises`, межі шарів), Prettier, hooks, дзеркало в CI.
+8. **Що таке ADR і яке рішення ти записав?** Короткий запис «контекст → рішення → наслідки»; приклад: дані створюю через API, прибираю через БД.
+9. **Пастка: «Фреймворк вже готовий, тож додавати абстракції більше не треба?»** Фреймворк живе зі змінами; абстракцію додають, коли бачать повтор, і прибирають, коли вона не пояснює нічого; ADR фіксують зміни напряму.
+10. **Пастка: «Чи не простіше використовувати готовий фреймворк на кшталт Cypress чи Selenium-обгортки?»** Готове рішення доречне, але Playwright вже є runner-ом; свій шар потрібен для доменної мови, даних і звітів. Питання вибору — компроміс між контролем і вартістю підтримки, і про нього я напишу ADR.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Describe the architecture of your test framework.** Api, ui and db layers on top of shared config and core, fixtures wire them together, tests sit on top; dependencies are one-way and enforced by lint.
+2. **Why don't you let the UI layer touch the database?** So layers stay replaceable and runnable on their own, schema changes do not break page objects, and orchestration lives in fixtures.
+3. **How do you switch environments, and what protects against config mistakes?** A `TEST_ENV` variable, a typed environment description, zod validation at startup and safeguards for destructive operations.
+4. **How do you manage test data?** Builders with unique values, creation through the API in factory fixtures, cleanup in teardown in reverse order.
+5. **What should a failure report show?** Steps, an explanatory assertion message, evidence (API log, screenshot, trace), environment context and labels.
+6. **How do you run only the fast, critical tests?** Tags and Playwright projects with `grep`, a dedicated npm script and a separate CI trigger.
+7. **Which quality checks did you automate?** Typecheck, ESLint (including `no-floating-promises` and layer boundaries), Prettier, git hooks, mirrored in CI.
+8. **What is an ADR and which one did you write?** A short "context, decision, consequences" record; for example: I create data through the API and clean it up through the DB.
+9. **Trap: "The framework is finished, so we should stop adding abstractions."** A framework evolves: you add an abstraction when you see repetition and remove one that explains nothing, and ADRs record the direction of change.
+10. **Trap: "Wouldn't a ready-made framework be simpler than building your own?"** Sometimes, but Playwright is already the runner; my own layer provides domain language, data handling and reporting on top. It is a trade-off between control and maintenance cost, and I would record it in an ADR.
+
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t07-own-framework" lesson="11-cheatsheet" />

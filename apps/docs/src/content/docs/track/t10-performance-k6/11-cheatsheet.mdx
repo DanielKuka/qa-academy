@@ -1,0 +1,244 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зведена шпаргалка з k6 і performance-тестування, топ типових помилок, наскрізна практика й чекліст умінь модуля."
+sidebar:
+  order: 11
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Дизайн перф-тесту та звіт для команди](/track/t10-performance-k6/10-test-design-reporting/)
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+### Концепції ([урок 1](/track/t10-performance-k6/01-perf-concepts/))
+
+| Що | Суть |
+|---|---|
+| Чотири величини | latency, throughput, error rate, concurrency |
+| Percentile | p95 = 95 % запитів швидші; дивись p95/p99/max, не mean |
+| Закон Літтла | `concurrency ≈ throughput × latency` |
+| Вимога | навантаження + percentile + error rate + умови |
+
+### Основи k6 ([урок 2](/track/t10-performance-k6/02-k6-basics/))
+
+```js
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+
+const BASE_URL = __ENV.BASE_URL || 'http://localhost:3000';
+
+export const options = { vus: 10, duration: '30s' };
+
+export default function () {
+  const res = http.get(`${BASE_URL}/events`);
+  check(res, { 'status is 200': (r) => r.status === 200 });
+  sleep(1);
+}
+```
+
+| Що | Як |
+|---|---|
+| Запуск | `k6 run -e BASE_URL=... script.js` |
+| Стадії | init, `setup()`, default (VU code), `teardown(data)` |
+| VU / iteration | користувач / один прохід функції |
+| Секрети | лише через `__ENV` |
+
+### Scenarios ([урок 3](/track/t10-performance-k6/03-scenarios-executors/))
+
+| Потрібно | Executor |
+|---|---|
+| N користувачів | `constant-vus`, `ramping-vus` |
+| Фіксований обсяг роботи | `shared-iterations`, `per-vu-iterations` |
+| Заданий RPS | `constant-arrival-rate`, `ramping-arrival-rate` (`preAllocatedVUs`, `maxVUs`) |
+| Різні профілі | кілька scenarios з `exec` |
+
+Сигнал нестачі ресурсу: `dropped_iterations` більше нуля.
+
+### Checks і thresholds ([урок 4](/track/t10-performance-k6/04-checks-thresholds/))
+
+```js
+thresholds: {
+  http_req_failed: ['rate<0.01'],
+  http_req_duration: ['p(95)<300', 'p(99)<800'],
+  checks: ['rate>0.99'],
+  'http_req_duration{name:ListEvents}': ['p(95)<300'],
+}
+```
+
+Check не провалює тест; threshold провалює (ненульовий код виходу).
+
+### API-сценарії ([урок 5](/track/t10-performance-k6/05-api-flows-data/))
+
+| Задача | Як |
+|---|---|
+| Токен раз на VU | змінна модуля `let token` |
+| Поле з JSON | `res.json('path')` |
+| Унікальні дані | `__VU`, `__ITER`, `SharedArray` |
+| Динамічні URL | `tags: { name: 'GetEvent' }` |
+| Прибирання | `teardown`, префікс даних, свіжа БД |
+
+### Метрики й теги ([урок 6](/track/t10-performance-k6/06-metrics-tags/))
+
+| Тип | Приклад |
+|---|---|
+| Counter | `new Counter('votes').add(1)` |
+| Rate | `new Rate('ok').add(true)` |
+| Trend | `new Trend('d', true).add(ms)` |
+| Gauge | `new Gauge('q').add(n)` |
+
+`http_req_waiting` для сервера, `connecting`/`blocked` для мережі й генератора. Теги: лише обмежені множини значень.
+
+### Патерни ([урок 7](/track/t10-performance-k6/07-load-patterns/))
+
+| Smoke | Load | Stress | Spike | Soak |
+|---|---|---|---|---|
+| скрипт живий | очікуване | межа й відмова | різкий сплеск | години, деградація |
+
+### Вузькі місця ([урок 8](/track/t10-performance-k6/08-bottleneck-analysis/))
+
+Гіпотеза, вимір, одна зміна, повторний вимір. Ланки: генератор, API, пул, БД. `docker stats`, `pg_stat_statements`, `pg_stat_activity`, `EXPLAIN (ANALYZE, BUFFERS)`.
+
+### CI ([урок 9](/track/t10-performance-k6/09-k6-ci-dashboards/))
+
+Smoke у PR, load за розкладом, артефакти з `if: always()`, ізольований стенд, пороги з запасом.
+
+### Звіт ([урок 10](/track/t10-performance-k6/10-test-design-reporting/))
+
+Тест-план на сторінку, 3 прогони, TL;DR першим, «критерій / було / стало», чесні обмеження.
+
+## Типові помилки модуля
+
+1. Дивитись на середнє, а не на p95/p99 і error rate ([урок 1](/track/t10-performance-k6/01-perf-concepts/)).
+2. Не перевіряти відповіді: «успішний» прогін із самими `401` ([урок 2](/track/t10-performance-k6/02-k6-basics/)).
+3. Брати закриту модель (`constant-vus`) для питання про RPS ([урок 3](/track/t10-performance-k6/03-scenarios-executors/)).
+4. Ігнорувати `dropped_iterations` і мало `maxVUs` ([урок 3](/track/t10-performance-k6/03-scenarios-executors/)).
+5. Лише `check` без threshold на `checks`: код виходу 0 при провалах ([урок 4](/track/t10-performance-k6/04-checks-thresholds/)).
+6. Динамічні URL без `tags.name` і теги з великою кількістю значень ([урок 5](/track/t10-performance-k6/05-api-flows-data/), [урок 6](/track/t10-performance-k6/06-metrics-tags/)).
+7. Один користувач на всіх VU й логін у кожній ітерації ([урок 5](/track/t10-performance-k6/05-api-flows-data/)).
+8. Великий тест без smoke; жорсткі пороги в stress-тесті ([урок 7](/track/t10-performance-k6/07-load-patterns/)).
+9. Оптимізація без виміру й кілька змін одразу; міряти свій генератор замість API ([урок 8](/track/t10-performance-k6/08-bottleneck-analysis/)).
+10. Висновки з одного прогону та звіт без обмежень ([урок 10](/track/t10-performance-k6/10-test-design-reporting/)).
+
+## Підсумкова практика
+
+Наскрізна задача: **«Чи витримає голосування клубу 100 голосів на секунду?»** Усе робиться в портфоліо-репозиторії.
+
+### 🟡 Частина 1: план і сценарій
+
+1. Напиши `docs/perf-test-plan.md` (мета, модель, дані, середовище, критерії, обмеження).
+2. Реалізуй `perf/user-journey.js`: логін (раз на VU), список подій, подія, голос; теги `name`, `check` на кожен крок, власні метрики `votes_accepted` і `vote_success_rate`.
+3. Винеси профілі `smoke`, `load`, `stress` у `perf/profiles.js` з вибором через `PROFILE`.
+
+**Критерій готовності:** `k6 run -e PROFILE=smoke perf/user-journey.js` проходить; `load` на відкритій моделі тримає цільовий RPS без `dropped_iterations`; пороги за тегами видно у звіті.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які уроки відповідають кожному кроку (3, 5, 6, 7)? Повернись до їхніх шпаргалок.
+2. Скільки VU потрібно при цільовому RPS і твоїй тривалості ітерації (закон Літтла)?
+3. Згенеруй дані з префіксом `perf-`, щоб їх легко прибрати.
+
+</details>
+
+### 🔴 Частина 2: знайти й довести вузьке місце
+
+1. Нарости дані до реалістичного обсягу (наприклад, мільйон голосів), запусти `stress` і знайди «колінце».
+2. Знайди причину методом з уроку 8 (`docker stats`, `pg_stat_statements`, `EXPLAIN`).
+3. Виправ **одну** річ (індекс, N+1, пул) і повтори тест тричі.
+
+**Критерій готовності:** у `docs/perf-investigation.md` є «симптом, докази, причина, фікс, ефект» із реальними цифрами; покращення перевищує розкид між прогонами.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який ресурс першим досягає 90 %: CPU API, CPU БД, пул?
+2. Чи можеш пояснити «колінце» законом Літтла?
+3. Якщо нічого не знайшов, це теж результат: запиши, що саме перевірив.
+
+</details>
+
+### 🔴 Частина 3: CI і звіт
+
+1. Додай `perf-smoke.yml` для PR і `perf-nightly.yml` для розкладу з артефактами.
+2. Напиши `docs/perf-report.md`: TL;DR, метод, таблиця «критерій / було / стало», знахідки, рекомендації, обмеження.
+
+**Критерій готовності:** smoke падає від навмисно зламаного порога й проходить після виправлення; нічний прогін запускається вручну (`workflow_dispatch`) і публікує артефакт; звіт читається за 2 хвилини.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи здатен API піднятись у CI без твоїх локальних налаштувань?
+2. Чи вказано у звіті середовище, дані й обмеження?
+3. Перечитай TL;DR очима людини, що не бачила коду.
+
+</details>
+
+## Чекліст: що я маю вміти після модуля
+
+Основні вміння (checkpoints модуля):
+
+- [ ] Я поясню p95/p99 і чому середнє значення вводить в оману.
+- [ ] Я пишу k6-сценарій із checks і thresholds.
+- [ ] Я вибираю executor під модель навантаження.
+- [ ] Я знаходжу вузьке місце й підтверджую його даними.
+
+Деталізація:
+
+- [ ] Я розрізняю latency, throughput, error rate і concurrency та застосовую закон Літтла.
+- [ ] Я знаю стадії k6-скрипта (init, setup, VU code, teardown) і різницю між VU та iteration.
+- [ ] Я розумію різницю між закритою й відкритою моделлю та знаю, що таке `dropped_iterations`.
+- [ ] Я ставлю threshold на `http_req_duration`, `http_req_failed`, `checks` і на метрики за тегом.
+- [ ] Я передаю дані між запитами, використовую унікальні дані та `tags.name`.
+- [ ] Я створюю власні Counter/Rate/Trend/Gauge і не створюю метрик із великою кількістю значень.
+- [ ] Я реалізую smoke, load, stress, spike, soak і знаю, яке питання кожен відповідає.
+- [ ] Я проходжу ланцюжок «симптом, докази, причина, фікс, ефект» із `EXPLAIN` і `pg_stat_statements`.
+- [ ] Я запускаю k6 у GitHub Actions: smoke у PR, load за розкладом, зі збереженням артефактів.
+- [ ] Я планую тест і пишу звіт із TL;DR та чесними обмеженнями.
+
+## Міні-завдання для портфоліо
+
+З поля `portfolio` модуля: додай `perf/` із k6-сценаріями (smoke у PR, load у нічному прогоні), thresholds і короткий performance-звіт у `docs/`.
+
+1. Створи теку `perf/` з `user-journey.js`, `profiles.js`, генератором даних (без реальних секретів) і `README` із командами запуску.
+2. Додай `.github/workflows/perf-smoke.yml` (на PR) і `.github/workflows/perf-nightly.yml` (розклад і ручний запуск).
+3. Тримай `perf/results/` у `.gitignore`; результати зберігай як артефакти CI.
+4. Напиши `docs/perf-requirements.md`, `docs/perf-test-plan.md` і `docs/perf-report.md` (+ `docs/perf-investigation.md` для розбору вузького місця).
+5. У головному README портфоліо додай розділ «Performance» з одним реченням про підхід і посиланням на звіт.
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чому p95/p99, а не середнє?** Середнє ховає хвіст; percentile показують досвід повільної частини користувачів.
+2. **Чим відрізняються VU, iteration і запит?** VU — віртуальний користувач, iteration — один прохід сценарію, запит — окремий HTTP-виклик (їх може бути багато в ітерації).
+3. **Open vs closed model: що вибереш для публічного API?** Відкриту (`constant-arrival-rate`), бо зовнішній трафік не чекає на повільний сервер; закрита ховає деградацію.
+4. **Як зробити так, щоб k6 ламав пайплайн?** Thresholds: при провалі k6 завершується з ненульовим кодом, CI-крок падає.
+5. **Check чи threshold: у чому різниця?** Check оцінює окрему відповідь і не зупиняє тест; threshold оцінює агрегат метрики й визначає pass/fail.
+6. **Як знайти вузьке місце після того, як p95 виріс?** Гіпотеза, вимір по ланках (генератор, API, пул, БД), `pg_stat_statements` і `EXPLAIN`, одна зміна, повторний вимір.
+7. **Що запускаєш у PR, а що вночі?** Smoke у PR, load/stress/soak за розкладом або вручну.
+8. **Як зробити результат переконливим для команди?** Тест-план, кілька прогонів, звіт із TL;DR, «було/стало» і чесними обмеженнями.
+9. **Пастка:** «Тест на 200 VU пройшов, отже 200 RPS можна.» VU і RPS різні; питання про RPS вирішує відкрита модель.
+10. **Пастка:** «Додали індекс, p95 впав на 8 %, оптимізація вдалась.» Якщо розкид прогонів більший, це шум; перевір повторами й планом `EXPLAIN`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Why p95/p99 rather than the mean?** The mean hides the tail; percentiles show what the slowest slice of users experiences.
+2. **How do VU, iteration and request differ?** A VU is a virtual user, an iteration is one pass of the scenario, a request is a single HTTP call (an iteration may contain many).
+3. **Open vs closed model: which for a public API?** Open (`constant-arrival-rate`), since outside traffic does not wait for a slow server; a closed model hides degradation.
+4. **How do you make k6 fail a pipeline?** Thresholds: a failed one makes k6 exit non-zero, which fails the CI step.
+5. **Check vs threshold?** A check evaluates one response and never stops the test; a threshold evaluates an aggregated metric and decides pass or fail.
+6. **How do you find a bottleneck after p95 rose?** Hypothesis, measure link by link (generator, API, pool, DB), `pg_stat_statements` and `EXPLAIN`, one change, re-measure.
+7. **What runs on a PR and what runs overnight?** Smoke on PRs; load, stress and soak on a schedule or manually.
+8. **How do you make results convincing to a team?** A test plan, repeated runs, a report with a TL;DR, before/after numbers and honest limitations.
+9. **Trap: "200 VUs passed, so 200 RPS is fine."** VUs are not RPS; an RPS question needs an open model.
+10. **Trap: "We added an index and p95 dropped 8%, so the optimisation worked."** If run-to-run spread is larger, it is noise; confirm with repeats and the `EXPLAIN` plan.
+
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t10-performance-k6" lesson="11-cheatsheet" />

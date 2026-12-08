@@ -1,0 +1,386 @@
+---
+title: "INSERT, UPDATE, DELETE та обмеження цілісності"
+description: "Змінюєш дані безпечно (WHERE, RETURNING, upsert) і розумієш, як PRIMARY KEY, UNIQUE, CHECK та FOREIGN KEY захищають БД від поганих даних."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [GROUP BY, агрегати, HAVING, віконні функції](/track/t04-sql-postgres/04-group-by/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Тест готує дані: вставляє учасника, подію, голос — і мусить очистити за собою. Помилка в `DELETE` без `WHERE` знищить усю
+  тестову (а на неправильному стенді — і не тестову) базу.
+- Баг «користувач проголосував двічі»: бекенд не перевіряє, а БД не має `UNIQUE`. Хороші обмеження в БД — остання лінія
+  оборони, і ти як SDET перевіряєш, що вона є.
+- Тест на негативний сценарій «голос із оцінкою 9»: ти маєш уміти відрізнити, чи відхилив його API, чи БД через `CHECK`.
+
+## Концепція
+
+### INSERT
+
+```sql
+INSERT INTO members (name, email) VALUES ('Frank', 'frank@example.test');
+
+-- кілька рядків одним запитом
+INSERT INTO members (name, email) VALUES
+  ('X', 'x@example.test'),
+  ('Y', 'y@example.test');
+```
+
+Завжди **вказуй список стовпців**: тоді додавання нового стовпця в таблицю не зламає вставку. Стовпці, яких ти не вказав,
+отримують значення за замовчуванням (`DEFAULT`) або `NULL`. Для `GENERATED ALWAYS AS IDENTITY` вказати `id` вручну не
+вийде (помилка) — БД видає його сама.
+
+#### RETURNING: отримати результат запису
+
+```sql
+INSERT INTO members (name, email) VALUES ('Frank', 'frank@example.test')
+RETURNING id, joined_on;
+```
+
+`RETURNING` повертає згенеровані БД значення прямо з `INSERT`/`UPDATE`/`DELETE`: не потрібен окремий `SELECT`, немає гонки.
+Для тестів це золото: вставив — одразу знаєш `id`.
+
+#### INSERT … SELECT
+
+```sql
+INSERT INTO votes (event_id, member_id, score)
+SELECT 4, id, 5 FROM members WHERE joined_on < '2024-10-01';
+```
+
+Вставляє результат запиту: зручно для масової підготовки даних.
+
+### UPDATE
+
+```sql
+UPDATE members SET phone = '+380000000009' WHERE email = 'frank@example.test' RETURNING id, phone;
+UPDATE events SET capacity = capacity + 2 WHERE venue = 'Room B';
+```
+
+<Aside type="danger" title="UPDATE і DELETE без WHERE">
+`UPDATE events SET capacity = 0;` змінить **усі** рядки, `DELETE FROM votes;` видалить **усі**. БД не питає підтвердження.
+Звичка: спершу напиши `SELECT … WHERE …` і переконайся, що вибірка та, яка треба; тільки потім замінюй `SELECT *` на `UPDATE`/`DELETE`.
+А ще — роби такі зміни всередині транзакції (`BEGIN` … `ROLLBACK`/`COMMIT`, докладно в уроці 08).
+</Aside>
+
+### DELETE і TRUNCATE
+
+```sql
+DELETE FROM votes WHERE event_id = 4;
+DELETE FROM members WHERE email = 'frank@example.test' RETURNING id;
+
+TRUNCATE votes, events RESTART IDENTITY CASCADE;
+```
+
+`DELETE` видаляє вибрані рядки (можна з `WHERE` і `RETURNING`). `TRUNCATE` миттєво спустошує таблицю цілком, може скинути лічильники
+`id` (`RESTART IDENTITY`) і, з `CASCADE`, очистити таблиці, що на неї посилаються. Для швидкого очищення тестових даних
+`TRUNCATE` зручніший, але в бойовій базі — небезпечний.
+
+### Обмеження цілісності (constraints)
+
+Обмеження — це правила, які БД примусово виконує **для кожного запису**, ким би він не був доданий: API, скриптом чи тобою
+вручну. Вони перетворюють «договорилися, що так не робимо» на «БД не дасть».
+
+| Обмеження | Що гарантує | Приклад |
+|---|---|---|
+| `NOT NULL` | значення обов'язкове | `name text NOT NULL` |
+| `PRIMARY KEY` | унікальний і не-`NULL` ідентифікатор | `id … PRIMARY KEY` |
+| `UNIQUE` | значення (або комбінація) не повторюється | `UNIQUE (email)` |
+| `CHECK` | довільна умова для рядка | `CHECK (score BETWEEN 1 AND 5)` |
+| `FOREIGN KEY` | посилання на існуючий рядок іншої таблиці | `REFERENCES events (id)` |
+| `DEFAULT` | значення, якщо не вказали (не обмеження, але поряд) | `DEFAULT CURRENT_DATE` |
+
+Додаємо обмеження до вже наявних таблиць:
+
+```sql
+ALTER TABLE members ADD CONSTRAINT members_email_key UNIQUE (email);
+ALTER TABLE votes   ADD CONSTRAINT votes_event_member_key UNIQUE (event_id, member_id);
+ALTER TABLE votes   ADD CONSTRAINT votes_score_range CHECK (score BETWEEN 1 AND 5);
+ALTER TABLE events  ADD CONSTRAINT events_capacity_positive CHECK (capacity > 0);
+```
+
+`UNIQUE (event_id, member_id)` — **складений** (composite) ключ: пара має бути унікальною, а окремо кожне значення може
+повторюватись. Це і є правило «один учасник — один голос за подію».
+
+#### Що буде, якщо в таблиці вже є «брудні» дані
+
+`ADD CONSTRAINT` **перевіряє наявні рядки**. Якщо там уже є дублікат, команда впаде. Спершу знайди й виправ:
+
+```sql
+-- знайти дублікати
+SELECT event_id, member_id, count(*) FROM votes GROUP BY event_id, member_id HAVING count(*) > 1;
+-- видалити зайві (залишаємо найстаріший)
+DELETE FROM votes WHERE id IN (
+  SELECT max(id) FROM votes GROUP BY event_id, member_id HAVING count(*) > 1
+);
+```
+
+Додай ці `ALTER TABLE` у `db/schema.sql` — а краще вбудуй їх у `CREATE TABLE` (синтаксис `CONSTRAINT назва UNIQUE (…)` усередині дужок),
+щоб схема читалась цілком.
+
+#### Як виглядають помилки
+
+Спробуй порушити правила й **прочитай повідомлення** — вони потрібні для написання негативних тестів:
+
+```sql
+INSERT INTO votes (event_id, member_id, score) VALUES (1, 1, 3);
+-- ERROR: duplicate key value violates unique constraint "votes_event_member_key"
+
+INSERT INTO votes (event_id, member_id, score) VALUES (1, 5, 9);
+-- ERROR: new row for relation "votes" violates check constraint "votes_score_range"
+
+INSERT INTO votes (event_id, member_id, score) VALUES (99, 5, 3);
+-- ERROR: insert or update on table "votes" violates foreign key constraint "votes_event_id_fkey"
+
+INSERT INTO members (name, email) VALUES ('Bob2', NULL);
+-- ERROR: null value in column "email" of relation "members" violates not-null constraint
+```
+
+Кожне порушення має **код помилки SQLSTATE** (його бачитиме Node-драйвер): `23505` — unique, `23503` — foreign key, `23514` — check, `23502` — not null.
+У тестах перевіряй код (а не текст) — він стабільний.
+
+### Зовнішні ключі й каскади
+
+За замовчуванням FK **забороняє** видаляти рядок, на який є посилання:
+
+```sql
+DELETE FROM members WHERE id = 1;
+-- ERROR: update or delete on table "members" violates foreign key constraint "votes_member_id_fkey" on table "votes"
+```
+
+Поведінку задає `ON DELETE`:
+
+| Опція | Що відбувається при видаленні батьківського рядка |
+|---|---|
+| `NO ACTION` / `RESTRICT` (за замовчуванням) | видалення заборонено |
+| `CASCADE` | дочірні рядки видаляються разом |
+| `SET NULL` | у дочірніх рядках FK стає `NULL` (стовпець має допускати `NULL`) |
+
+```sql
+ALTER TABLE votes
+  DROP CONSTRAINT votes_member_id_fkey,
+  ADD CONSTRAINT votes_member_id_fkey FOREIGN KEY (member_id) REFERENCES members (id) ON DELETE CASCADE;
+```
+
+Тепер видалення учасника забере й усі його голоси. Каскад зручний для чищення тестових даних, але в бойовій системі може
+«тихо» знищити купу даних — перевіряй, що саме каскадується.
+
+### UPSERT: вставити або оновити
+
+```sql
+INSERT INTO votes (event_id, member_id, score) VALUES (1, 1, 2)
+ON CONFLICT (event_id, member_id) DO UPDATE SET score = EXCLUDED.score
+RETURNING *;
+
+INSERT INTO votes (event_id, member_id, score) VALUES (1, 1, 2)
+ON CONFLICT DO NOTHING;
+```
+
+`ON CONFLICT` спрацьовує при порушенні унікальності. `EXCLUDED` — це «рядок, який ми намагались вставити». Це атомарний і безпечний спосіб
+«створи, якщо немає; інакше онови», на відміну від «спершу `SELECT`, потім `INSERT`» (між ними може влізти інший запит).
+
+### Чому обмеження в БД, а не лише в коді
+
+Код застосунку можна обійти (інший сервіс, скрипт міграції, ручний `INSERT`), а гонка двох запитів легко проскочить
+перевірку «чи є вже такий голос?». `UNIQUE` у БД працює завжди й атомарно. Валідація в застосунку потрібна для зручних повідомлень,
+обмеження в БД — для гарантії.
+
+## Типові помилки
+
+1. **`UPDATE`/`DELETE` без `WHERE`.** Змінено/видалено все. Спершу `SELECT` із тим самим `WHERE`, і працюй у транзакції.
+2. **Покладатись лише на перевірку в коді.** Відсутність `UNIQUE` = дублікати при гонці або обході API. Додай обмеження.
+3. **Додав обмеження, а `ALTER TABLE` падає.** У таблиці вже є порушники. Знайди їх запитом, виправ, потім додавай.
+4. **Вставка «в обхід» порядку залежностей.** Голос до події (`event_id` не існує) → помилка FK. У seed вставляй спочатку
+   батьківські таблиці, а чистити — навпаки.
+5. **Очікувати, що `CASCADE` безпечний.** Він видаляє дочірні рядки без попередження. Знай, що каскадується.
+6. **`INSERT` без списку стовпців.** `INSERT INTO members VALUES (…)` ламається при додаванні стовпця. Завжди називай стовпці.
+7. **Порівнювати текст помилки в тестах.** Повідомлення залежить від версії/мови. Перевіряй SQLSTATE (`23505` тощо).
+
+## Документація та ресурси
+
+1. [PostgreSQL: Data Manipulation](https://www.postgresql.org/docs/current/dml.html) — `INSERT`, `UPDATE`, `DELETE`, `RETURNING`.
+2. [PostgreSQL: Constraints](https://www.postgresql.org/docs/current/ddl-constraints.html) — усі види обмежень із прикладами.
+3. [PostgreSQL: INSERT (ON CONFLICT)](https://www.postgresql.org/docs/current/sql-insert.html) — розділ про `ON CONFLICT`.
+4. [PostgreSQL: Error Codes](https://www.postgresql.org/docs/current/errcodes-appendix.html) — таблиця SQLSTATE; знайди клас 23.
+5. [PostgreSQL Exercises: Modifying data](https://pgexercises.com/) — вправи на зміну даних із перевіркою.
+
+## Практика
+
+Працюй у базі `movieclub`; усі зміни схеми — у `db/schema.sql`, щоб її можна було відтворити.
+
+### 🟢 Розминка
+
+Додай учасника з email `frank@example.test` і отримай його `id` та `joined_on` одним запитом.
+
+**Готово, коли:** запит повертає один рядок із новим `id` (6) й сьогоднішньою датою без окремого `SELECT`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який ключ у `INSERT` повертає згенеровані значення?
+2. Розділ «RETURNING».
+3. `INSERT … VALUES (…) RETURNING id, joined_on;`
+
+</details>
+
+### 🟡 Основне: обмеження для голосів
+
+Додай у схему: `UNIQUE (event_id, member_id)` і `CHECK (score BETWEEN 1 AND 5)` для `votes`, `UNIQUE (email)` для `members`. Потім навмисно
+порушуй кожне й запиши в `db/NOTES.md` текст помилки та SQLSTATE.
+
+**Готово, коли:** три порушення завершуються помилками з іменами обмежень (`votes_event_member_key`, `votes_score_range`, `members_email_key`), а в нотатках є коди `23505`, `23514`, `23505`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що буде з `ADD CONSTRAINT`, якщо дублікат уже в таблиці? Як його знайти?
+2. «Обмеження цілісності» і «Що буде, якщо в таблиці вже є брудні дані».
+3. `ALTER TABLE votes ADD CONSTRAINT votes_event_member_key UNIQUE (event_id, member_id);`
+
+</details>
+
+### 🟡 Основне: безпечне видалення
+
+Видали Frank (учасника без голосів) і спробуй видалити Alice. Поясни, чому друге не вдалося. Зміни FK `votes.member_id` на `ON DELETE CASCADE`, повтори на **новому** тестовому учаснику з голосом (не на Alice!) і переконайся, що голоси зникли разом із ним.
+
+**Готово, коли:** видалення Alice дало помилку FK; тестовий учасник зник разом зі своїми голосами (`SELECT count(*) FROM votes WHERE member_id = …` дає `0`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Який рядок посилається на Alice?
+2. «Зовнішні ключі й каскади».
+3. `ALTER TABLE votes DROP CONSTRAINT votes_member_id_fkey, ADD CONSTRAINT … ON DELETE CASCADE;`
+
+</details>
+
+### 🟡 Основне: upsert
+
+Напиши запит, що виставляє оцінку учасника за подію: якщо голосу не було — вставляє, якщо був — оновлює. Виконай двічі з різними оцінками.
+
+**Готово, коли:** у `votes` після обох запусків лишився рівно один рядок для цієї пари, зі значенням другої оцінки.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яке обмеження визначає, що «такий голос уже є»?
+2. Розділ «UPSERT» і сторінка INSERT.
+3. `ON CONFLICT (event_id, member_id) DO UPDATE SET score = EXCLUDED.score`
+
+</details>
+
+### 🔴 Виклик: seed, що перезапускається
+
+Перепиши `db/seed.sql` так, щоб його можна було запускати **без** перезбірки схеми, і дані не дублювались (підказка: `ON CONFLICT`, або
+`TRUNCATE … RESTART IDENTITY CASCADE` на початку).
+
+**Готово, коли:** після 3 запусків seed підряд `SELECT count(*) FROM members;` дає `5`, `votes` — `9`, а `id` учасників — 1–5.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що простіше й надійніше: «обережно додати» чи «очистити й залити наново»?
+2. `TRUNCATE` та `RESTART IDENTITY`.
+3. Початок seed: `TRUNCATE votes, events, members, movies RESTART IDENTITY CASCADE;`
+
+</details>
+
+### У портфоліо
+
+- `db/schema.sql` з усіма обмеженнями (`UNIQUE`, `CHECK`, FK).
+- `db/seed.sql`, що безпечно запускається повторно.
+- `db/NOTES.md`: таблиця «порушення → помилка → SQLSTATE».
+
+## Самоперевірка
+
+<details>
+<summary>Навіщо `RETURNING`?</summary>
+
+Повертає значення з тільки-но зміненого рядка (наприклад, `id`, `DEFAULT`) тим самим запитом, без окремого `SELECT` і без гонки.
+
+</details>
+
+<details>
+<summary>Чим `DELETE FROM t` відрізняється від `TRUNCATE t`?</summary>
+
+`DELETE` видаляє вибрані (або всі) рядки по одному й може мати `WHERE`/`RETURNING`; `TRUNCATE` швидко спустошує всю таблицю й може скинути лічильники `id`.
+
+</details>
+
+<details>
+<summary>Що гарантує `UNIQUE (event_id, member_id)`?</summary>
+
+Що пара значень не повториться; окремо `event_id` чи `member_id` можуть повторюватись.
+
+</details>
+
+<details>
+<summary>Що станеться при `DELETE` батьківського рядка за замовчуванням, якщо є дочірні?</summary>
+
+Помилка порушення зовнішнього ключа: видалення заборонене. З `ON DELETE CASCADE` дочірні рядки видаляться разом із батьківським.
+
+</details>
+
+<details>
+<summary>Який SQLSTATE у порушення `UNIQUE`, `FOREIGN KEY`, `CHECK`, `NOT NULL`?</summary>
+
+`23505`, `23503`, `23514`, `23502` відповідно.
+
+</details>
+
+<details>
+<summary>Чому «спершу `SELECT`, потім `INSERT`» гірше за `ON CONFLICT`?</summary>
+
+Між двома запитами можна отримати гонку: інший клієнт вставить рядок, і дубль пройде. `ON CONFLICT` виконується атомарно.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+  <TabItem label="Українською">
+
+1. **Які види обмежень цілісності в PostgreSQL?** `NOT NULL`, `PRIMARY KEY`, `UNIQUE`, `CHECK`, `FOREIGN KEY` (+ `EXCLUDE`).
+2. **Чому обмеження мають бути в БД, а не лише в застосунку?** БД — єдина точка, яку не обійти; атомарність при гонках.
+3. **Що таке `ON DELETE CASCADE` і які ризики?** Автовидалення дочірніх рядків; ризик випадкового масового видалення.
+4. **Як зробити «вставити або оновити»?** `INSERT … ON CONFLICT … DO UPDATE`.
+5. **Як безпечно виконати масову зміну даних?** Спершу `SELECT` із тим самим `WHERE`, потім у транзакції, перевірити `rowCount`, тоді `COMMIT`.
+6. **Пастка: чи рахується `NULL` дублікатом у `UNIQUE`?** У PostgreSQL ні: кілька `NULL` у `UNIQUE` стовпці дозволені (за замовчуванням `NULL` не рівні один одному).
+7. **Пастка: тест перевіряє текст помилки БД. Що не так?** Текст залежить від версії та локалі; стабільний SQLSTATE (`23505`) надійніший.
+
+  </TabItem>
+  <TabItem label="English">
+
+1. **Which integrity constraints does PostgreSQL offer?** NOT NULL, PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY (and EXCLUDE).
+2. **Why enforce rules in the database and not only in the app?** The DB cannot be bypassed and handles races atomically.
+3. **What is `ON DELETE CASCADE` and what is the risk?** It deletes child rows automatically; the risk is silent mass deletion.
+4. **How do you do insert-or-update?** `INSERT … ON CONFLICT … DO UPDATE` (upsert).
+5. **How do you run a bulk data change safely?** SELECT with the same WHERE first, run in a transaction, check the row count, then COMMIT.
+6. **Trap: are NULLs considered duplicates in a UNIQUE column?** Not by default in PostgreSQL: multiple NULLs are allowed because NULLs are not equal to each other.
+7. **Trap: a test asserts on the DB error message text. What is wrong?** Messages vary by version and locale; assert on the stable SQLSTATE code instead.
+
+  </TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Вставити й отримати `id` | `INSERT … RETURNING` | `INSERT INTO members (name,email) VALUES ('A','a@example.test') RETURNING id;` |
+| Змінити | `UPDATE … WHERE` | `UPDATE events SET capacity = 12 WHERE id = 4;` |
+| Видалити | `DELETE … WHERE` | `DELETE FROM votes WHERE event_id = 4;` |
+| Очистити таблицю | `TRUNCATE` | `TRUNCATE votes, events RESTART IDENTITY CASCADE;` |
+| Унікальність пари | `UNIQUE (a, b)` | `UNIQUE (event_id, member_id)` |
+| Умова на значення | `CHECK` | `CHECK (score BETWEEN 1 AND 5)` |
+| Зовнішній ключ із каскадом | `REFERENCES … ON DELETE CASCADE` | `member_id integer REFERENCES members (id) ON DELETE CASCADE` |
+| Upsert | `ON CONFLICT` | `… ON CONFLICT (event_id, member_id) DO UPDATE SET score = EXCLUDED.score` |
+| SQLSTATE | клас 23 | `23505` unique, `23503` FK, `23514` check, `23502` not null |
+
+**Золоті правила:** (1) `UPDATE`/`DELETE` — тільки з `WHERE` (і після `SELECT`); (2) правила цілісності — в БД; (3) у тестах перевіряй SQLSTATE, не текст.
+
+<LessonProgress module="t04-sql-postgres" lesson="05-dml-constraints" />

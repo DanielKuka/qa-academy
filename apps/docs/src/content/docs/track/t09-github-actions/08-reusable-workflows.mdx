@@ -1,0 +1,391 @@
+---
+title: "Reusable workflows і composite actions"
+description: "Ти прибираєш дублювання в пайплайнах: виносиш повторювані кроки в composite action, а цілі jobs у reusable workflow з параметрами."
+sidebar:
+  order: 8
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Нічні прогони й сповіщення про падіння](/track/t09-github-actions/07-schedule-notifications/) · [Секрети, змінні й environments](/track/t09-github-actions/04-secrets-environments/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+У портфоліо вже кілька workflow: PR-перевірка, API-тести, повний прогін, нічний. У кожному — той самий блок:
+checkout, setup-node з кешем, `npm ci`, установка браузерів. Коли треба змінити версію Node чи додати крок, правок
+чотири-п'ять. Одну забули — і нічний прогін тихо працює на іншому середовищі, ніж PR.
+
+Це та сама проблема, що й дублювання в коді тестів. Лікується так само: **виносимо спільне в одне місце**. В Actions для
+цього два інструменти — composite action (спільні **кроки**) та reusable workflow (спільні **jobs** цілком).
+
+## Концепція
+
+### Два інструменти, дві задачі
+
+| | Composite action | Reusable workflow |
+|---|---|---|
+| Що перевикористовуємо | кілька **кроків** | цілий workflow (один або кілька **jobs**) |
+| Де викликається | як крок: `uses:` у `steps` | як job: `uses:` у `jobs.<id>` |
+| Де живе | `action.yml` у теці | `.github/workflows/*.yml` з `on: workflow_call` |
+| Свій runner | ні, виконується в job-і виклику | так, має власні `runs-on` |
+| Типово для | «підготувати середовище» | «прогнати набір», «опублікувати звіт» |
+
+Просте правило: **однакова послідовність кроків** → composite action. **Однаковий job із власним runner-ом і
+параметрами** → reusable workflow.
+
+### Composite action: спільні кроки
+
+Створи файл `.github/actions/setup-project/action.yml`:
+
+```yaml
+name: Setup project
+description: Node за .nvmrc, кеш npm і чиста установка залежностей
+
+inputs:
+  install-browsers:
+    description: Чи ставити браузери Playwright
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version-file: .nvmrc
+        cache: npm
+
+    - run: npm ci
+      shell: bash
+
+    - if: ${{ inputs.install-browsers == 'true' }}
+      run: npx playwright install --with-deps chromium
+      shell: bash
+```
+
+Три обов'язкові речі:
+
+1. `runs.using: composite`;
+2. кожен крок `run` **мусить** мати `shell` (у звичайному workflow його можна не писати, тут — ні);
+3. вхідні дані оголошуються в `inputs` і читаються як `${{ inputs.<name> }}`. Усі inputs — рядки, тому порівнюємо з `'true'`.
+
+Виклик у workflow:
+
+```yaml
+steps:
+  - uses: actions/checkout@v7          # checkout лишається у workflow
+  - uses: ./.github/actions/setup-project
+    with:
+      install-browsers: 'true'
+  - run: npx playwright test
+```
+
+Зверни увагу: локальна action викликається шляхом `./.github/actions/<тека>`, і **спершу потрібен checkout**, бо без
+нього на runner-і нема файлу `action.yml`.
+
+Дев'ять рядків у кожному workflow перетворились на один. Змінити версію Node чи додати крок тепер потрібно в одному файлі.
+
+#### Outputs composite action
+
+Action може повертати значення:
+
+```yaml
+outputs:
+  node-version:
+    description: Версія Node
+    value: ${{ steps.ver.outputs.v }}
+
+runs:
+  using: composite
+  steps:
+    - id: ver
+      run: echo "v=$(node --version)" >> "$GITHUB_OUTPUT"
+      shell: bash
+```
+
+Значення крок записує у файл `$GITHUB_OUTPUT` у форматі `ім'я=значення`. Потім читаємо
+`${{ steps.<id>.outputs.node-version }}` у workflow-виклику, якщо дали action id.
+
+### Reusable workflow: спільний job
+
+Це звичайний workflow із тригером `workflow_call`. Файл `.github/workflows/_test.yml`:
+
+```yaml
+name: Reusable test run
+
+on:
+  workflow_call:
+    inputs:
+      test-command:
+        description: Команда запуску тестів
+        required: true
+        type: string
+      browsers:
+        description: Чи ставити браузери
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      API_TOKEN:
+        required: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-project
+        with:
+          install-browsers: ${{ inputs.browsers }}
+      - run: ${{ inputs.test-command }}   # довірений параметр із нашого ж caller-а
+        env:
+          API_TOKEN: ${{ secrets.API_TOKEN }}
+```
+
+Що тут нового:
+
+- `on.workflow_call` перетворює файл на «функцію»;
+- `inputs` мають **типи** (`string`, `boolean`, `number`) і значення за замовчуванням;
+- `secrets` оголошуються окремо від inputs;
+- префікс `_` в імені файлу — лише домовленість «це не самостійний workflow».
+
+Виклик з іншого workflow (**caller**):
+
+```yaml
+name: PR check
+
+on: pull_request
+
+jobs:
+  api:
+    uses: ./.github/workflows/_test.yml
+    with:
+      test-command: npm run test:api
+    secrets:
+      API_TOKEN: ${{ secrets.API_TOKEN }}
+
+  ui:
+    uses: ./.github/workflows/_test.yml
+    with:
+      test-command: npx playwright test
+      browsers: true
+```
+
+`uses` стоїть на рівні **job-а**, а не кроку; замість `steps` — `with` і `secrets`. Для довірених викликів у межах
+одного репозиторію зручний скорочений запис `secrets: inherit`, що передає всі секрети. Користуйся ним обережно,
+і лише для workflow зі свого репозиторію або організації.
+
+<Aside type="note" title="Внутрішній виклик тільки з того самого репозиторію">
+Шлях `./.github/workflows/...` працює в межах репозиторію. Зі спільного репозиторію організації
+використовується запис `owner/repo/.github/workflows/файл.yml@ref`. Правила доступу до workflow з інших репозиторіїв
+дивись у документації «Reusing workflows».
+</Aside>
+
+#### Outputs reusable workflow
+
+Reusable workflow повертає результат через `on.workflow_call.outputs`, який посилається на outputs job-а. Caller читає
+через `needs.<job>.outputs.<name>`. Це зручно, наприклад, щоб повернути URL звіту.
+
+### Матриця плюс reusable
+
+Матрицю можна поставити на job, що викликає reusable workflow:
+
+```yaml
+jobs:
+  suites:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [api, ui, contract]
+    uses: ./.github/workflows/_test.yml
+    with:
+      test-command: npm run test:${{ matrix.suite }}
+```
+
+Це дає красиве поєднання: логіка в одному файлі, а набір сюїтів — перелік у матриці.
+
+### Обмеження й підводні камені
+
+- reusable workflow **не успадковує** `env` caller-а, їх передають через `inputs`;
+- `permissions` caller-а обмежують те, що отримає викликаний workflow: він може лише **зменшити** права, не збільшити;
+- у логах кожен виклик показується окремим групованим блоком, глибоку вкладеність (reusable у reusable)
+  складно відлагоджувати, тому тримай структуру пласкою (перевір обмеження глибини в документації);
+- змінюючи спільний workflow/action, ти змінюєш **усі** workflow, що його викликають. Для зовнішніх викликів
+  закріплюй версію (тег чи SHA), для локальних зміна діє одразу, тому тут потрібне ревʼю.
+
+### Коли НЕ виносити
+
+Не винось кожні три рядки: абстракція має ціну (треба відкривати ще один файл, щоб зрозуміти пайплайн). Виносимо, коли
+повторення **три і більше** разів і блок має чіткий зміст і назву. Одноразовий і специфічний крок лишай на місці.
+
+## Типові помилки
+
+1. **Немає `shell:` у кроці `run` composite action** → помилка валідації. Завжди `shell: bash`.
+2. **Виклик локальної action без `checkout`** → «Can't find action.yml». Спершу `actions/checkout`.
+3. **`uses` на рівні кроку для reusable workflow** → reusable workflow викликається на рівні **job-а**, а composite
+   action на рівні кроку.
+4. **Очікування, що `env` caller-а доступне у викликаному workflow** → його там нема. Передай через `inputs`.
+5. **Секрети не передано** → у викликаному workflow `secrets.X` порожній. Перелічи їх у `secrets:` або `secrets: inherit`.
+6. **Усі inputs composite action — рядки** → `if: ${{ inputs.flag }}` для `'false'` завжди істина (непорожній рядок).
+   Порівнюй явно: `inputs.flag == 'true'`.
+
+## Документація та ресурси
+
+1. [Reusing workflows](https://docs.github.com/en/actions/using-workflows/reusing-workflows) — `workflow_call`, inputs, secrets, outputs, обмеження.
+2. [Creating a composite action](https://docs.github.com/en/actions/creating-actions/creating-a-composite-action) — структура `action.yml` і `shell`.
+3. [Metadata syntax for GitHub Actions](https://docs.github.com/en/actions/creating-actions/metadata-syntax-for-github-actions) — довідник `action.yml`.
+4. [Workflow commands: GITHUB_OUTPUT](https://docs.github.com/en/actions/using-workflows/workflow-commands-for-github-actions) — запис outputs
+   (шукай розділ «Setting an output parameter»).
+
+Якщо якась сторінка переїхала, шукай її назву через пошук на docs.github.com/en/actions.
+
+## Практика
+
+Працюй у портфоліо-репозиторії ([Портфоліо-проєкт](/track/portfolio/)).
+
+### 🟢 Розминка: знайди дублювання
+
+Відкрий усі свої workflow і підкресли в `docs/ci-notes.md` повторювані блоки (checkout, setup-node, `npm ci`, браузери). Скільки
+разів повторюється кожен?
+
+**Критерій готовності:** у нотатці — список повторів із числом копій і файлами, де вони лежать.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який блок змінювати найчастіше?
+2. `grep -n "setup-node" .github/workflows/*.yml` покаже всі входження.
+3. Блок із 3+ повторами — кандидат на винесення.
+
+</details>
+
+### 🟡 Основне: composite action `setup-project`
+
+Створи `.github/actions/setup-project/action.yml` з inputs `install-browsers`. Заміни дубльовані кроки у **всіх** workflow
+викликами цієї action.
+
+**Критерій готовності:** усі workflow зелені; `grep -c "npm ci" .github/workflows/*.yml` показує нуль (команда лише в
+action); змінивши крок в action, ти бачиш ефект в усіх запусках.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому кроку `run` потрібен `shell`?
+2. Документація «Creating a composite action».
+3. Виклик: `uses: ./.github/actions/setup-project` після `checkout`; не плутай, шлях веде до **теки** з `action.yml`.
+
+</details>
+
+### 🟡 Основне: reusable workflow для прогону тестів
+
+Створи `.github/workflows/_test.yml` із `workflow_call` та inputs (`test-command`, `browsers`) і виклич його двічі з PR-workflow: для API і для UI.
+
+**Критерій готовності:** на PR у списку перевірок видно два job-и з префіксами викликів; зміна `timeout-minutes` в
+`_test.yml` вплинула на обидва.
+
+<details>
+<summary>Підказки</summary>
+
+1. На якому рівні (job чи step) пишеться `uses` для reusable workflow?
+2. Документація «Reusing workflows»: розділи про inputs і secrets.
+3. Caller: `jobs.api.uses: ./.github/workflows/_test.yml` + `with:`.
+
+</details>
+
+### 🔴 Виклик: матриця сюїтів і output
+
+Зроби в caller-і матрицю `suite: [api, ui, contract]`, що викликає `_test.yml`. Додай у reusable workflow
+output «тривалість прогону в секундах» і виведи її в окремому job-і підсумку.
+
+**Критерій готовності:** три job-и з матриці; job «summary» друкує три значення тривалості, взяті з outputs (подумай,
+чому з matrix-викликом треба обережно з outputs, і зафіксуй висновок у `docs/ci-notes.md`).
+
+### У портфоліо
+
+- `.github/actions/setup-project/action.yml` і `.github/workflows/_test.yml`; усі workflow переведені на них.
+- Абзац у `docs/ci-notes.md`: що винесено, що навмисно лишено, коли виносити, а коли ні.
+
+## Самоперевірка
+
+<details>
+<summary>Чим composite action відрізняється від reusable workflow?</summary>
+
+Composite action перевикористовує **кроки** й виконується всередині job-а виклику. Reusable workflow — це
+цілий job (із власним runner-ом) і викликається на рівні `jobs`.
+</details>
+
+<details>
+<summary>Чому в `run` у composite action обов'язковий `shell`?</summary>
+
+Action не знає, у якому середовищі її викличуть, тому оболонку треба вказати явно (`shell: bash`).
+</details>
+
+<details>
+<summary>Як передати секрет у reusable workflow?</summary>
+
+Оголосити його в `on.workflow_call.secrets` і передати з caller-а у `secrets:`, або скористатись `secrets: inherit` для довірених викликів.
+</details>
+
+<details>
+<summary>Чому `if: ${{ inputs.flag }}` для булевого параметра composite action може спрацювати неправильно?</summary>
+
+Inputs composite action — рядки, а `'false'` — непорожній рядок, який вважається істинним. Порівнюй: `inputs.flag == 'true'`.
+</details>
+
+<details>
+<summary>Навіщо перед локальною action потрібен checkout?</summary>
+
+Файл `action.yml` лежить у репозиторії, а на чистому runner-і його ще нема, доки `checkout` не клонує код.
+</details>
+
+<details>
+<summary>Коли не варто виносити код у спільну action?</summary>
+
+Коли повторень менше трьох, блок специфічний або нечіткий за змістом: абстракція ускладнить читання без вигоди.
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+- Як ви прибираєте дублювання між workflow у GitHub Actions?
+- Чим composite action відрізняється від reusable workflow? Коли що обираєте?
+- Як передати параметри й секрети у reusable workflow?
+- Що таке `workflow_call` і чим він відрізняється від `workflow_dispatch`?
+- Як версіонувати спільні workflow, якими користуються багато репозиторіїв?
+- Які ризики має зміна спільного workflow?
+- **З пасткою:** «Inputs типу boolean у composite action, і `if: inputs.run-e2e` завжди істина, навіть коли я передав `false`. Чому?» (У composite action inputs є рядками; `'false'` не порожній. Порівнюй із `'true'` явно.)
+</TabItem>
+<TabItem label="English">
+- How do you remove duplication between GitHub Actions workflows?
+- What is the difference between a composite action and a reusable workflow? When do you choose which?
+- How do you pass parameters and secrets into a reusable workflow?
+- What is `workflow_call` and how does it differ from `workflow_dispatch`?
+- How do you version shared workflows used by many repositories?
+- What are the risks of changing a shared workflow?
+- **Trap:** "In a composite action, `if: inputs.run-e2e` is always truthy even when I pass `false`. Why?" (Composite action inputs are strings, and `'false'` is a non-empty string. Compare explicitly with `'true'`.)
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Спільні кроки | composite action | `runs: using: composite` у `action.yml` |
+| Викликати локальну action | `uses` у кроці | `uses: ./.github/actions/setup-project` |
+| `run` у composite | обов'язковий shell | `shell: bash` |
+| Спільний job | reusable workflow | `on: workflow_call` |
+| Викликати | `uses` у job | `uses: ./.github/workflows/_test.yml` |
+| Параметри | `with` / `inputs` | `with: test-command: npm run test:api` |
+| Секрети | `secrets` | `secrets: inherit` (для довірених) |
+| Output кроку | файл | `echo "v=1" >> "$GITHUB_OUTPUT"` |
+
+**Золоті правила:**
+1. Повторюється 3+ рази → виносимо; один раз → лишаємо.
+2. Кроки → composite action, job → reusable workflow.
+3. Спільний код змінює всі пайплайни одразу: версіонуй і рев'ю.
+
+<LessonProgress module="t09-github-actions" lesson="08-reusable-workflows" />

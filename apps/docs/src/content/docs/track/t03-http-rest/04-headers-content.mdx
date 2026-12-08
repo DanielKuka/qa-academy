@@ -1,0 +1,330 @@
+---
+title: "Заголовки, content negotiation, кешування"
+description: "Ти читаєш і ставиш ключові заголовки, розумієш content negotiation, ETag і Cache-Control та перевіряєш умовні запити."
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Статус-коди: що означають і що повертати](/track/t03-http-rest/03-status-codes/)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+Тест пройшов, а користувач бачить старі дані: список подій не оновлюється, бо проміжний кеш (CDN або браузер)
+тримає відповідь. Або навпаки: тест «у лоб» щоразу тягне великий JSON, а можна було ловити `304`. Або API віддає
+`text/html` замість `application/json`, а тест перевіряв лише тіло.
+
+Заголовки — це «метадані життя» запиту: формат, мова, автентифікація, кешування, стиснення. Половина «дивних» багів
+на межі клієнта й сервера живе саме там.
+
+## Концепція
+
+### Заголовок — це пара «ім'я: значення»
+
+Імена нечутливі до регістру (`Content-Type` = `content-type`). Одне ім'я може мати кілька значень. У `fetch`
+заголовки — це об'єкт `Headers`:
+
+```ts
+const res = await fetch('https://httpbin.org/response-headers?X-Club=demo');
+console.log(res.headers.get('x-club'));        // demo (регістр не важливий)
+console.log(res.headers.has('content-type'));  // true
+
+for (const [name, value] of res.headers) {
+  console.log(name, '=', value);
+}
+```
+
+Умовно їх ділять на **заголовки запиту**, **відповіді** та **представлення** (описують тіло: `Content-Type`,
+`Content-Length`, `Content-Encoding`).
+
+### Представлення: що в тілі
+
+| Заголовок | Де | Сенс |
+|---|---|---|
+| `Content-Type` | обидва | Формат тіла: `application/json; charset=utf-8`, `text/html`, `multipart/form-data` |
+| `Content-Length` | обидва | Розмір тіла в байтах |
+| `Content-Encoding` | відповідь | Стиснення тіла: `gzip`, `br` |
+
+Для JSON завжди ставь `content-type: application/json`, інакше сервер може не розпарсити тіло (отримаєш 415 або 400).
+
+### Content negotiation — домовленість про формат
+
+Клієнт каже, що **вміє й хоче**, сервер вибирає:
+
+| Запит | Сенс |
+|---|---|
+| `Accept: application/json` | Хочу JSON |
+| `Accept-Language: uk, en;q=0.8` | Бажано українською, інакше англійською (`q` — пріоритет від 0 до 1) |
+| `Accept-Encoding: gzip, br` | Можу розпакувати gzip і brotli |
+
+Якщо сервер не вміє нічого з запитаного — **406 Not Acceptable**. Для стиснення `fetch` у Node сам надсилає
+`accept-encoding` і сам розпаковує тіло, тож ти бачиш уже чистий JSON.
+
+Тест: проси різні формати й дивись на `content-type` відповіді.
+
+```ts
+const res = await fetch('https://httpbin.org/json', {
+  headers: { accept: 'application/json' },
+});
+console.log(res.headers.get('content-type')); // application/json
+```
+
+### Кешування: навіщо й як
+
+Кеш зберігає копію відповіді, щоб не звертатись до сервера повторно. Живе він у браузері, CDN, проксі. Керують ним
+заголовки відповіді:
+
+| `Cache-Control` | Значення |
+|---|---|
+| `max-age=60` | Копія свіжа 60 секунд, без запитів до сервера |
+| `no-cache` | Можна зберігати, але **перед використанням перевіряти** на сервері |
+| `no-store` | Не зберігати взагалі (чутливі дані) |
+| `private` | Лише в кеші користувача, не в спільних кешах (CDN) |
+| `public` | Дозволено і в спільних кешах |
+
+Плутанина №1 у світі кешів: **`no-cache` не означає «не кешувати»**, а означає «завжди перевіряй». Для заборони
+зберігання — `no-store`.
+
+### Умовні запити: ETag і 304
+
+Коли копія застаріла, клієнт не мусить качати все знову. Сервер видає **ETag** — відбиток версії ресурсу:
+
+```http
+HTTP/1.1 200 OK
+ETag: "v7"
+Cache-Control: no-cache
+```
+
+Наступного разу клієнт питає «моя версія ще актуальна?»:
+
+```http
+GET /events/42 HTTP/1.1
+If-None-Match: "v7"
+```
+
+Якщо збігається — **304 Not Modified** без тіла (дешево). Якщо ні — 200 з новим тілом і новим `ETag`.
+Альтернатива за часом: `Last-Modified` у відповіді й `If-Modified-Since` у запиті.
+
+Те саме працює для **безпечних змін**: `If-Match: "v7"` у `PUT` каже «онови, лише якщо ніхто не змінив» — а
+інакше **412 Precondition Failed**. Це захист від перезапису чужих змін (оптимістичне блокування).
+
+Перевірка на httpbin (`/etag/<значення>` повертає цей ETag і реагує на умовні заголовки):
+
+```ts
+const first = await fetch('https://httpbin.org/etag/club-v1');
+const etag = first.headers.get('etag'); // "club-v1"
+
+const second = await fetch('https://httpbin.org/etag/club-v1', {
+  headers: { 'if-none-match': etag ?? '' },
+});
+console.log(second.status); // 304
+```
+
+### Інші заголовки, які ти зустрінеш постійно
+
+| Заголовок | Сенс |
+|---|---|
+| `Authorization` | Облікові дані (Basic/Bearer — урок 6) |
+| `User-Agent` | Хто робить запит |
+| `Location` | Куди перенаправлення або де новий ресурс (201) |
+| `Retry-After` | Скільки чекати (429, 503) |
+| `Set-Cookie` / `Cookie` | Cookies (урок 5) |
+| `Vary` | Від яких заголовків запиту залежить відповідь (для кешів): `Vary: Accept-Encoding` |
+| `X-Request-Id` (конвенція) | Наскрізний ідентифікатор для пошуку в логах |
+
+<Aside type="tip" title="X-Request-Id у тестах">
+Якщо API повертає ідентифікатор запиту, друкуй його в повідомленні про падіння тесту. Розробник знайде цей запит у
+логах за секунди.
+</Aside>
+
+## Типові помилки
+
+1. **Не ставити `content-type` для JSON-тіла.** Сервер бачить «сирий» текст і відповідає 400/415. Завжди пари
+   `body: JSON.stringify(...)` + `content-type`.
+2. **Порівнювати `content-type` через `===`.** Реальне значення часто `application/json; charset=utf-8`.
+   Перевіряй `startsWith('application/json')` або `includes`.
+3. **Думати, що `no-cache` забороняє кеш.** Це «перевіряй щоразу». Заборона — `no-store`.
+4. **Забути про `Vary`.** Відповідь залежить від `Accept-Language`, а кеш віддає всім одну мову — класичний баг CDN.
+5. **Чутливі дані без `no-store`/`private`.** Персональна відповідь може осісти в спільному кеші.
+6. **Тестувати кешування, не вимкнувши його у власному клієнті.** Тест із браузером може «пройти», бо взяв копію з
+   кешу. Питай себе: хто саме відповів — сервер чи кеш?
+
+## Документація та ресурси
+
+1. [MDN: HTTP headers](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers) — довідник усіх заголовків.
+2. [MDN: Content negotiation](https://developer.mozilla.org/en-US/docs/Web/HTTP/Content_negotiation) — як працюють `Accept*`.
+3. [MDN: HTTP caching](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching) — `Cache-Control`, свіжість, валідація; найважливіша сторінка уроку.
+4. [MDN: Conditional requests](https://developer.mozilla.org/en-US/docs/Web/HTTP/Conditional_requests) — ETag, `If-*`, 304 і 412.
+5. [MDN: Headers (клас)](https://developer.mozilla.org/en-US/docs/Web/API/Headers) — API `Headers` у `fetch`.
+
+## Практика
+
+Роби в `playground/t03/` ([портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: що ти реально надсилаєш
+
+Виклич `https://httpbin.org/headers` двічі: без додаткових заголовків і з `accept-language: uk` та
+`x-club-trace: demo`. Надрукуй обидва набори заголовків, які побачив сервер.
+
+**Готово, коли:** у другому наборі є твої `Accept-Language` і `X-Club-Trace`, а перший показує заголовки, які
+`fetch` додав сам. Випиши 3 «чужі» заголовки.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де в `fetch` задаються власні заголовки? Об'єкт чи окремий клас?
+2. [MDN: Headers](https://developer.mozilla.org/en-US/docs/Web/API/Headers).
+3. Фрагмент: `const data = (await res.json()) as { headers: Record<string, string> };`
+
+</details>
+
+### 🟡 Основне 1: ETag у власному сервері
+
+Додай у `events-server.ts` для `GET /events/:id` заголовок `ETag` (простий варіант: хеш від JSON-тіла через
+`node:crypto`, `createHash('sha1')`) і підтримку `If-None-Match` → `304` без тіла. `PATCH` має змінювати ETag.
+
+**Готово, коли:** `GET` → 200 з ETag; той самий `GET` з `If-None-Match` → 304; після `PATCH` той самий
+`If-None-Match` знову дає 200 з новим ETag.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що має змінитись у відбитку, коли ресурс змінився? А коли не змінився?
+2. [Node.js: crypto.createHash](https://nodejs.org/docs/latest/api/crypto.html#cryptocreatehashalgorithm-options).
+3. Фрагмент: `const etag = '"' + createHash('sha1').update(body).digest('hex') + '"';`
+
+</details>
+
+### 🟡 Основне 2: тести заголовків
+
+У `headers.test.ts` (`node:test`) перевір твій сервер: `content-type` починається з `application/json`;
+`POST` повертає `Location`; `405` містить `Allow`; ETag-сценарій із попереднього завдання. Додай перевірку, що
+запит із `Accept: text/html` отримує або `406`, або JSON — **і задокументуй, що обрав**.
+
+**Готово, коли:** тести зелені й кожен має осмислене повідомлення про помилку.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод `Headers` повертає `null`, якщо заголовка нема, і як це врахувати в `assert`?
+2. Перевір, як реалізовано `Accept` у твоєму сервері — він його взагалі читає?
+3. Фрагмент: `assert.ok(res.headers.get('content-type')?.startsWith('application/json'), 'очікував JSON');`
+
+</details>
+
+### 🔴 Виклик: `If-Match` і втрачене оновлення
+
+Реалізуй у `PUT /events/:id` оптимістичне блокування: клієнт надсилає `If-Match` з ETag; якщо версія застаріла —
+`412`. Напиши тест «двох редакторів»: A і B читають, A зберігає успішно, B отримує 412. Що має зробити B далі?
+
+**Готово, коли:** тест зелений, а в коментарі описано, як B має відновитись (перечитати, злити зміни, повторити).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що б сталось без цієї перевірки з правками A?
+2. [MDN: If-Match](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/If-Match) і статус 412.
+3. Фрагмент: порівняй `req.headers['if-match']` з поточним ETag перед записом.
+
+</details>
+
+### У портфоліо
+
+- `playground/t03/headers.test.ts` і оновлений `events-server.ts` з ETag.
+- У `docs/api-notes.md` — розділ «Заголовки»: які заголовки віддає й очікує твій майбутній бекенд, і політика кешу для
+  `GET /events` та для персональних даних.
+
+## Самоперевірка
+
+<details>
+<summary>Чим `no-cache` відрізняється від `no-store`?</summary>
+
+`no-cache` — зберігати можна, але щоразу перевіряти на сервері. `no-store` — не зберігати взагалі.
+
+</details>
+
+<details>
+<summary>Що повертає сервер на запит із актуальним `If-None-Match`?</summary>
+
+`304 Not Modified` без тіла; клієнт використовує свою копію.
+
+</details>
+
+<details>
+<summary>Навіщо `Vary: Accept-Language`?</summary>
+
+Щоб кеш знав: відповідь залежить від мови, і різним мовам треба віддавати різні копії.
+
+</details>
+
+<details>
+<summary>Для чого `If-Match` у `PUT`?</summary>
+
+Щоб оновити ресурс лише якщо його версія не змінилась; інакше 412. Так уникають перезапису чужих змін.
+
+</details>
+
+<details>
+<summary>Чому `res.headers.get('content-type') === 'application/json'` — крихка перевірка?</summary>
+
+Бо значення часто містить `; charset=utf-8`. Перевіряй префікс.
+
+</details>
+
+<details>
+<summary>Який заголовок покаже, що відповідь стиснута?</summary>
+
+`Content-Encoding` (наприклад `gzip`). `fetch` у Node розпаковує тіло автоматично.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке content negotiation?** — Клієнт повідомляє бажані формат, мову, кодування (`Accept*`), сервер вибирає або відповідає 406.
+2. **Як працює валідація кешу через ETag?** — Клієнт шле `If-None-Match`; збіг → 304 без тіла, ні → 200 з новою копією.
+3. **`no-cache` чи `no-store` для персональних даних?** — `no-store` (і `private`); `no-cache` усе ще дозволяє зберігати.
+4. **Що робить `Vary`?** — Каже кешам, за якими заголовками запиту розрізняти копії.
+5. **Як захистити від lost update?** — `ETag` + `If-Match`, відповідь 412 при застарілій версії.
+6. **З пасткою: тест порівнює `content-type` через `===` і інколи падає. Чому?** — Додається `charset`; треба порівнювати префікс.
+7. **З пасткою: сервер віддає `Cache-Control: max-age=3600` на `GET /me`. Що не так?** — Персональну відповідь можуть закешувати спільно й показати іншому користувачеві; потрібні `private`/`no-store`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is content negotiation?** — The client states preferred format, language and encoding via `Accept*` headers; the server picks one or answers 406.
+2. **How does cache validation with ETag work?** — The client sends `If-None-Match`; a match gives 304 with no body, a mismatch gives 200 with a fresh copy.
+3. **`no-cache` or `no-store` for personal data?** — `no-store` (plus `private`); `no-cache` still allows storing the response.
+4. **What does `Vary` do?** — It tells caches which request headers make responses differ, so they keep separate copies.
+5. **How do you prevent lost updates?** — `ETag` with `If-Match`; a stale version is answered with 412.
+6. **Trap: a test compares `content-type` with `===` and flakes. Why?** — A charset parameter is sometimes appended; compare the prefix.
+7. **Trap: `GET /me` returns `Cache-Control: max-age=3600`. What's wrong?** — A shared cache could serve one user's data to another; it needs `private` or `no-store`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Заголовок | Приклад |
+|---|---|---|
+| Вказати формат тіла | `Content-Type` | `application/json` |
+| Попросити формат/мову | `Accept`, `Accept-Language` | `accept: application/json` |
+| Заборонити зберігання | `Cache-Control` | `no-store` |
+| Завжди перевіряти | `Cache-Control` | `no-cache` |
+| Свіжість N секунд | `Cache-Control` | `max-age=60` |
+| Умовний GET | `If-None-Match` ← `ETag` | відповідь 304 |
+| Безпечний PUT | `If-Match` | відповідь 412 при розбіжності |
+| Прочитати в `fetch` | `res.headers.get(name)` | `res.headers.get('etag')` |
+| Поставити в `fetch` | `headers: { ... }` | `{ 'x-request-id': id }` |
+
+**Золоті правила**
+1. JSON-тіло завжди з `content-type: application/json`.
+2. `no-cache` ≠ «не кешувати»; для заборони — `no-store`.
+3. Порівнюй `content-type` за префіксом; у повідомленні про падіння друкуй `x-request-id`, якщо він є.
+
+<LessonProgress module="t03-http-rest" lesson="04-headers-content" />

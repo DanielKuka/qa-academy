@@ -1,0 +1,316 @@
+---
+title: "Модулі: структура застосунку й кордони"
+description: "Вмітимеш розкладати API на модулі, керувати imports/exports і розуміти, як кордони модулів впливають на тести."
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Providers і dependency injection](/track/t05-nestjs/03-providers-di/) · [Модулі: import / export](/modules/01-javascript/13-modules/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Новий тест `VotesService` падає зі старту: `Nest can't resolve dependencies of the VotesService (?)`.
+Сервіс просить `EventsService`, а модуль голосувань його не бачить. Без розуміння **кордонів модулів**
+ти будеш годинами підбирати імпорти навмання.
+
+Другий приклад: у великому API кожна фіча — окремий модуль. Коли SDET планує тестове покриття, модулі —
+готова карта: «Auth», «Events», «Votes», «Movies». Для кожного — свої залежності, свої ризики, свої
+інтеграційні тести. Модульна структура підказує, **що можна тестувати окремо, а що лише разом**.
+
+## Концепція
+
+### Що таке модуль
+
+Модуль — клас із декоратором `@Module`, який оголошує: які контролери й провайдери в нього входять, що він
+бере в інших модулів і що віддає назовні.
+
+```ts
+import { Module } from '@nestjs/common';
+
+@Module({
+  imports: [],       // які модулі мені потрібні
+  controllers: [],   // які контролери мої
+  providers: [],     // які провайдери мої
+  exports: [],       // що я дозволяю брати іншим
+})
+export class EventsModule {}
+```
+
+Кожен застосунок має хоча б один — **кореневий** (`AppModule`). Решта підключається до нього через `imports`.
+
+### Чому не все в одному модулі
+
+Теоретично можна скласти все в `AppModule`. Але тоді:
+
+- нічого не відокремлено, залежності між частинами неявні;
+- неможливо протестувати частину без усього застосунку;
+- коду складно орієнтуватися.
+
+Модульність — це **кордони**: частина знає тільки те, що їй дозволили знати.
+
+### Фіча-модулі клубу
+
+Розкладемо домен так:
+
+| Модуль | Містить | Залежить від |
+|---|---|---|
+| `AuthModule` | реєстрація, вхід, JWT | `MembersModule` |
+| `MembersModule` | дані учасників | БД (`PrismaModule`) |
+| `MoviesModule` | каталог фільмів | БД |
+| `EventsModule` | події-вечори | `MoviesModule`, БД |
+| `VotesModule` | голосування | `EventsModule`, `MoviesModule`, `MembersModule` |
+| `PrismaModule` | клієнт БД (урок 6) | — |
+
+Структура файлів фіча-модуля (її створює `nest g resource`):
+
+```text
+src/events/
+  events.module.ts
+  events.controller.ts
+  events.service.ts
+  dto/
+    create-event.dto.ts
+    update-event.dto.ts
+  entities/ або events.types.ts
+```
+
+### `imports` і `exports`: як модулі «домовляються»
+
+Правило: **провайдер за замовчуванням приватний для свого модуля**. Щоб інший модуль міг його
+використати, треба двоє: власник **експортує**, споживач **імпортує** модуль власника.
+
+```ts
+// events.module.ts
+@Module({
+  controllers: [EventsController],
+  providers: [EventsService],
+  exports: [EventsService], // дозволяємо брати EventsService
+})
+export class EventsModule {}
+```
+
+```ts
+// votes.module.ts
+@Module({
+  imports: [EventsModule], // бачу все, що EventsModule експортує
+  controllers: [VotesController],
+  providers: [VotesService],
+})
+export class VotesModule {}
+```
+
+Тепер `VotesService` може просити `EventsService` у конструкторі. Якщо забути `exports` — отримаєш
+знайому помилку resolve: провайдер існує, але він «за стіною» модуля.
+
+Діагностична таблиця:
+
+| Симптом | Імовірна причина |
+|---|---|
+| Can't resolve dependencies of X (?, Y) | провайдера немає в `providers` свого модуля або чужий не експортовано |
+| Помилка лише в тесті | у `createTestingModule` не імпортовано потрібні модулі |
+| Два екземпляри «одного» сервісу | провайдер зареєстровано в `providers` двох модулів замість `exports` |
+
+Останній рядок підступний: якщо додати `EventsService` у `providers` двох модулів, **кожен модуль отримає
+свій екземпляр**. Стан між ними не збігатиметься. Правильно — один власник і `exports`.
+
+### Кореневий модуль збирає все
+
+```ts
+@Module({
+  imports: [PrismaModule, AuthModule, MembersModule, MoviesModule, EventsModule, VotesModule],
+})
+export class AppModule {}
+```
+
+`AppModule` майже порожній: лише перелічує, з чого складається застосунок. Це і є «карта системи».
+
+### Глобальні модулі й спільні провайдери
+
+Деякі речі потрібні всюди (конфіг, клієнт БД). Імпортувати їх у кожен модуль нудно. Для цього є
+`@Global()`:
+
+```ts
+@Global()
+@Module({
+  providers: [PrismaService],
+  exports: [PrismaService],
+})
+export class PrismaModule {}
+```
+
+Тепер `PrismaService` доступний у всіх модулях без явного `imports`. Користуйся обережно: глобальність
+ховає залежності. Підходить для справді наскрізного (конфіг, БД, логер), не для бізнес-сервісів.
+
+### Модульні кордони й тести
+
+Кордони модулів визначають **межі тестів**:
+
+- **Unit-тест** сервісу: підміняєш усі залежності фейками, модуль потрібен мінімальний.
+- **Інтеграційний/e2e**: піднімаєш потрібні модулі (або весь `AppModule`) і б'єш по HTTP.
+
+Чим чіткіші кордони, тим простіше вирішити, що саме підняти в тесті. Урок 11 покаже це на практиці.
+
+### Динамічні модулі (знайомство)
+
+Деякі модулі налаштовуються при підключенні, наприклад `ConfigModule.forRoot({...})` чи `JwtModule.register({...})`.
+Це **динамічні модулі**: статичний метод повертає модуль із параметрами. Ми користуватимемось ними в
+уроках 8 і 10; створювати власні поки не потрібно. Деталі — в документації
+[Dynamic modules](https://docs.nestjs.com/fundamentals/dynamic-modules).
+
+## Типові помилки
+
+1. **Не додати `exports`.** Імпортуєш модуль, а сервіс усе одно не знаходиться. Експортує власник.
+2. **Дублювати провайдер у `providers` кількох модулів.** Утворюються різні екземпляри з різним станом.
+   Один власник, інші імпортують.
+3. **Робити все `@Global()`.** Зникає видимість залежностей, тести ускладнюються. Глобальне — лише для наскрізного.
+4. **Кругові імпорти модулів** (`A` імпортує `B`, `B` імпортує `A`). Ознака поганих кордонів; перенеси спільне в третій модуль.
+5. **Все в `AppModule`.** Нема меж — немає й ізоляції у тестах.
+6. **Забути підключити фіча-модуль в `AppModule`.** Ендпоінти «зникли» (`404`), хоча код є. Перевіряй `imports` кореня.
+
+## Документація та ресурси
+
+- [Nest: Modules](https://docs.nestjs.com/modules) — `imports`, `exports`, shared та global модулі. Прочитай повністю.
+- [Nest: Dynamic modules](https://docs.nestjs.com/fundamentals/dynamic-modules) — прочитай вступ, щоб розуміти `forRoot`/`register`.
+- [Nest: Circular dependency](https://docs.nestjs.com/fundamentals/circular-dependency) — чому цикли — проблема.
+- [Nest: корінь документації](https://docs.nestjs.com/) — розділ Overview про загальну архітектуру.
+
+## Практика
+
+Працюй у `apps/api` ([Портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: виділи `EventsModule`
+
+Перенеси `EventsController` і `EventsService` в окремий `EventsModule` (`src/events/`) і підключи його в `AppModule`.
+
+**Критерій готовності:** застосунок стартує; `GET /events` відповідає; в `AppModule` лише `imports`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який модуль «знає» про весь застосунок?
+2. Розділ «Feature modules» у Modules.
+3. `nest g module events` створить файл і сам додасть його в `AppModule`.
+
+</details>
+
+### 🟡 Основне: `MoviesModule` і `VotesModule`
+
+Створи `MoviesModule` (`GET /movies`, заглушка зі списком фільмів) і `VotesModule`. Нехай `VotesService` викликає
+`EventsService.findOne` і `MoviesService.findOne`, щоб перевірити, що подія й фільм існують, перш ніж «проголосувати».
+
+**Критерій готовності:** `POST /events/1/votes` із `movieId` існуючого фільму повертає `201`, з неіснуючим — `404`;
+модулі зв'язані лише через `imports`/`exports`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Хто має експортувати сервіси, потрібні `VotesModule`?
+2. Modules: розділ про shared modules і re-exporting.
+3. `exports: [MoviesService]` у `MoviesModule` і `imports: [MoviesModule, EventsModule]` у `VotesModule`.
+
+</details>
+
+### 🟡 Основне: навмисно зламай кордони
+
+Прибери `exports` із `EventsModule`, запусти застосунок, прочитай помилку. Потім додай `EventsService` у `providers`
+ще й у `VotesModule`, перевір, що застосунок стартує — і поясни у `README`, чому це все одно погано (два екземпляри).
+
+**Критерій готовності:** ти можеш показати, що додавання стану в `EventsService` (лічильник викликів) дає різні значення у двох модулях.
+
+### 🔴 Виклик: карта залежностей
+
+Намалюй (Mermaid у `README` або картинкою) граф модулів `apps/api`: хто кого імпортує. Позначи, що експортується.
+Знайди місце, де залежності найбільші, — це ризик для інтеграційних тестів.
+
+**Критерій готовності:** діаграма збігається з реальними `imports` у коді (звір по файлах); у тексті 2–3 речення про «найризикованіше місце».
+
+### У портфоліо
+
+- Фіча-модулі `events`, `movies`, `votes` у `apps/api/src`.
+- Діаграма модулів у `apps/api/README.md`.
+
+## Самоперевірка
+
+<details>
+<summary>Що робить `exports` у модулі?</summary>
+
+Робить провайдер доступним для модулів, які імпортують цей модуль. Без `exports` провайдер приватний.
+
+</details>
+
+<details>
+<summary>Чому не варто дублювати провайдер у `providers` кількох модулів?</summary>
+
+Кожен модуль створить свій екземпляр, і стан не збігатиметься. Має бути один власник і `exports`.
+
+</details>
+
+<details>
+<summary>Для чого `@Global()` і коли його не використовувати?</summary>
+
+Для наскрізних провайдерів (конфіг, БД, логер). Для бізнес-логіки — ні, бо залежності стають неявними.
+
+</details>
+
+<details>
+<summary>Як модулі допомагають планувати тести?</summary>
+
+Кордони модулів показують, що можна тестувати ізольовано (unit) і що потребує інтеграції. Модуль із багатьма залежностями — зона ризику.
+
+</details>
+
+<details>
+<summary>Що таке динамічний модуль?</summary>
+
+Модуль, що налаштовується під час підключення через статичний метод (`forRoot`, `register`), наприклад `ConfigModule.forRoot`.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Для чого потрібні модулі в Nest і що в них входить?
+2. Як одному модулю використати провайдер іншого?
+3. Що станеться, якщо зареєструвати один сервіс у `providers` двох модулів?
+4. Коли доречний `@Global()`?
+5. Як розбиття на модулі впливає на стратегію тестування?
+6. **З пасткою.** Ти додав `EventsModule` в `imports`, але Nest усе одно не може знайти `EventsService`. Що перевіриш першим?
+   (Чи експортує `EventsModule` цей сервіс.)
+
+</TabItem>
+<TabItem label="English">
+
+1. Why do modules exist in Nest and what do they contain?
+2. How does one module use a provider from another?
+3. What happens if you register the same service in `providers` of two modules?
+4. When is `@Global()` appropriate?
+5. How does splitting an app into modules affect your testing strategy?
+6. **Trap.** You imported `EventsModule` but Nest still cannot resolve `EventsService`. What do you check first?
+   (Whether `EventsModule` actually exports it.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як |
+|---|---|
+| Створити модуль | `nest g module events` |
+| Віддати провайдер | `exports: [EventsService]` |
+| Взяти чужий | `imports: [EventsModule]` |
+| Наскрізний провайдер | `@Global()` на модулі |
+| Налаштований модуль | `ConfigModule.forRoot(...)` (динамічний) |
+
+**Золоті правила**
+
+1. Один провайдер — один власник; усі інші імпортують модуль, а не копіюють провайдер.
+2. `AppModule` — лише перелік складових.
+3. Кордони модулів = кордони тестів.
+
+<LessonProgress module="t05-nestjs" lesson="04-modules" />

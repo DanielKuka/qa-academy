@@ -1,0 +1,401 @@
+---
+title: "Якість коду: ESLint, Prettier, husky"
+description: "Ти налаштуєш ESLint і Prettier для тестового фреймворку, закріпиш межі шарів правилом лінтера й автоматизуєш перевірки перед комітом."
+sidebar:
+  order: 9
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Логування, теги, конвенції](/track/t07-own-framework/08-logging-tags/) · [Проєкт на TS: tsconfig, strict](/track/t01-typescript/01-setup-tsconfig/) · [npm scripts](/track/t02-nodejs/03-npm-scripts/)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+- Забули `await` перед `expect(locator).toBeVisible()`. Тест **проходить** — Playwright не дочекався перевірки. Баг пропущено, і ніхто не знає. Лінтер ловить це за секунду.
+- У code review 40% коментарів — про відступи, лапки й порядок імпортів. Люди сперечаються про стиль замість логіки.
+- Хтось у UI-шарі додав `import { db } from '../db'`. Межі шарів порушено, і помітили це через два місяці.
+
+Лінтер і форматер перекладають рутинні перевірки з людей на машини. Це частина «системи якості» для **самого коду тестів**: тести — теж код, і він гниє, якщо за ним не стежити.
+
+## Концепція
+
+### Три інструменти, три задачі
+
+| Інструмент | Що робить | Приклад |
+|---|---|---|
+| **TypeScript** (`tsc --noEmit`) | типи | `string` замість `number` |
+| **ESLint** | помилки й сумнівні конструкції, правила архітектури | забутий `await`, заборонений імпорт |
+| **Prettier** | форматування | лапки, відступи, переноси |
+
+Важливо **не змішувати**: Prettier вирішує, як код **виглядає**, ESLint — чи він **правильний**. Щоб вони не сварилися, ESLint-правила про стиль вимикаються пакетом `eslint-config-prettier`.
+
+### Крок 1. Prettier
+
+```sh
+npm i -D prettier
+```
+
+```json
+// .prettierrc.json
+{
+  "singleQuote": true,
+  "trailingComma": "all",
+  "printWidth": 100
+}
+```
+
+```json
+// package.json (scripts)
+{
+  "format": "prettier --write .",
+  "format:check": "prettier --check ."
+}
+```
+
+Додай `.prettierignore` (`allure-results`, `allure-report`, `playwright-report`, `test-results`, `node_modules`). Команда `format` змінює файли, `format:check` лише перевіряє (її викликає CI).
+
+Філософія Prettier: **мінімум налаштувань**. Не витрачай час на суперечки про `printWidth`; оберіть значення й живіть.
+
+### Крок 2. ESLint (flat config)
+
+Сучасний ESLint налаштовується файлом `eslint.config.mjs` («flat config»). Нам потрібні:
+
+- `@eslint/js` — базові правила;
+- `typescript-eslint` — підтримка TS і правила, що використовують **типи**;
+- `eslint-plugin-playwright` — правила для Playwright-тестів;
+- `eslint-config-prettier` — вимикає конфліктні стильові правила.
+
+```sh
+npm i -D eslint @eslint/js typescript-eslint eslint-plugin-playwright eslint-config-prettier
+```
+
+```js
+// eslint.config.mjs
+import js from '@eslint/js';
+import tseslint from 'typescript-eslint';
+import playwright from 'eslint-plugin-playwright';
+import prettier from 'eslint-config-prettier';
+
+export default tseslint.config(
+  {
+    ignores: ['allure-results/**', 'allure-report/**', 'playwright-report/**', 'test-results/**'],
+  },
+  js.configs.recommended,
+  ...tseslint.configs.recommendedTypeChecked,
+  {
+    languageOptions: {
+      parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
+    },
+  },
+  { files: ['**/*.mjs'], ...tseslint.configs.disableTypeChecked },
+  { files: ['tests/**/*.ts'], ...playwright.configs['flat/recommended'] },
+  {
+    rules: {
+      'no-console': 'error',
+      '@typescript-eslint/no-floating-promises': 'error',
+    },
+  },
+  prettier,
+);
+```
+
+Імена пакетів і структура конфіга **змінюються між версіями**; якщо щось не працює, звір із документаціями ESLint і typescript-eslint для своїх версій.
+
+Що тут важливо:
+
+- **`recommendedTypeChecked`** — правила, які читають типи (потрібен `projectService` або `project`). Саме вони дають `no-floating-promises`.
+- **`no-floating-promises`** — головне правило для тестів: ловить проміс без `await`/`.catch()`. Без нього «забутий await» ховається тижнями.
+- **Playwright plugin** додає правила: не залишати `test.only`, не використовувати `waitForTimeout`, мати хоча б один `expect` у тесті. Перелік правил дивись у документації плагіна.
+- `no-console` змушує користуватись логером із [попереднього уроку](/track/t07-own-framework/08-logging-tags/).
+- Prettier-конфіг — **останнім**, щоб вимкнути все стильове, що могло б конфліктувати.
+
+Скрипти:
+
+```json
+{
+  "lint": "eslint .",
+  "lint:fix": "eslint . --fix",
+  "typecheck": "tsc --noEmit"
+}
+```
+
+<Aside type="note" title="Fixture з порожнім destructuring">
+Рядок `async ({}, use) => ...` (fixture без залежностей) може порушувати базове правило `no-empty-pattern`. У `src/fixtures/**` можна вимкнути це правило окремим блоком конфіга — це відомий компроміс для Playwright.
+</Aside>
+
+### Крок 3. Межі шарів як правило лінтера
+
+У [першому уроці](/track/t07-own-framework/01-architecture-layers/) ти писав скрипт, що перевіряє імпорти. ESLint робить те саме правилом `no-restricted-imports`:
+
+```js
+// eslint.config.mjs (додатковий блок)
+{
+  files: ['src/ui/**/*.ts'],
+  rules: {
+    'no-restricted-imports': ['error', {
+      patterns: [{
+        group: ['**/api', '**/api/**', '**/db', '**/db/**'],
+        message: 'The ui layer must not import api or db. Compose layers in fixtures or tests.',
+      }],
+    }],
+  },
+},
+{
+  files: ['src/api/**/*.ts'],
+  rules: {
+    'no-restricted-imports': ['error', {
+      patterns: [{
+        group: ['**/ui', '**/ui/**', '**/db', '**/db/**', '**/fixtures/**'],
+        message: 'The api layer must not import ui, db or fixtures.',
+      }],
+    }],
+  },
+},
+{
+  files: ['src/db/**/*.ts'],
+  rules: {
+    'no-restricted-imports': ['error', {
+      patterns: [{
+        group: ['**/ui', '**/ui/**', '**/api', '**/api/**', '**/fixtures/**'],
+        message: 'The db layer must not import ui, api or fixtures.',
+      }],
+    }],
+  },
+},
+```
+
+Тепер порушення — **червоний рядок у редакторі** з поясненням, а не пункт у review. Повідомлення (`message`) варто писати як підказку: що робити замість.
+
+Після налаштування обов'язково **зроби навмисне порушення**, щоб переконатись, що правило справді спрацьовує: патерни шляхів легко написати так, що вони нічого не знаходять.
+
+Додатково (з документації ESLint) можна заборонити *глибокі* імпорти між шарами або використати спеціалізовані плагіни для меж модулів, але для початку `no-restricted-imports` — найпростіше й достатнє.
+
+### Крок 4. Git hooks: husky і lint-staged
+
+Лінтер, який запускають «коли згадали», працює погано. Автоматизуємо перед комітом:
+
+- **husky** — запускає скрипти на git-події (`pre-commit`);
+- **lint-staged** — запускає перевірки **лише на змінених файлах**, тож швидко.
+
+```sh
+npm i -D husky lint-staged
+npx husky init
+```
+
+Команда `husky init` створює теку `.husky/` і файл `pre-commit`, а також скрипт `prepare` у `package.json` (він активує hooks після `npm install` у кожного, хто клонує репозиторій). Перевір результат у своєму репозиторії — формат може відрізнятись для твоєї версії husky.
+
+Вміст `.husky/pre-commit`:
+
+```sh
+npx lint-staged
+```
+
+Конфіг lint-staged у `package.json`:
+
+```json
+{
+  "lint-staged": {
+    "*.{ts,mjs,js}": ["eslint --fix", "prettier --write"],
+    "*.{json,md,mdx,yml,yaml}": ["prettier --write"]
+  }
+}
+```
+
+Що відбувається при `git commit`: git викликає hook → lint-staged бере змінені файли → виправляє й форматує → якщо залишились помилки, **коміт блокується**.
+
+Для монорепо hooks ставлять у корені (там, де `.git`), а скрипти lint-staged посилаються на конфіги фреймворку. Шляхи залежать від того, звідки запущено; якщо ESLint не знаходить конфіг, запускай його через `npm run lint -w @club/framework` або вкажи `--config`.
+
+**Не став у pre-commit повні тести.** Hook має займати секунди; повний прогін — справа CI. До того ж hooks можна обійти (`git commit --no-verify`), тому остаточний захист — **ті самі перевірки в CI** (модуль про GitHub Actions): `npm run lint`, `npm run format:check`, `npm run typecheck`.
+
+### Єдина команда якості
+
+Збери перевірки в один скрипт, який однаково запускають людина й CI:
+
+```json
+{
+  "check": "npm run typecheck && npm run lint && npm run format:check"
+}
+```
+
+Тоді в README достатньо одного рядка: `npm run check`.
+
+## Типові помилки
+
+1. **Лінтер без перевірки типів.** `recommended` без `TypeChecked` не знає про `no-floating-promises`. Рішення: type-aware правила через `projectService`/`project`.
+2. **ESLint і Prettier сперечаються.** Файл переформатовується в нескінченному циклі. Рішення: `eslint-config-prettier` останнім у конфігу.
+3. **Правило архітектури, що не спрацьовує.** Патерн не збігається зі шляхом. Рішення: навмисне порушення й перевірка, що лінтер реагує.
+4. **Усе вимкнено через шум.** Команда додає `eslint-disable` скрізь. Рішення: обирай небагато, але суворих правил; кожне `disable` — з причиною.
+5. **Важкий pre-commit.** Hook на 3 хвилини — його обходять `--no-verify`. Рішення: лише staged-файли, швидкі перевірки; решту — в CI.
+6. **Hooks не встановились у колеги.** Теку `.husky` не закомічено або немає скрипта `prepare`. Рішення: коміть `.husky/`, а `prepare` має запускатись при `npm install`.
+7. **Перевірки є лише локально.** Хтось із `--no-verify` проштовхнув код. Рішення: ті самі команди в CI.
+
+## Документація та ресурси
+
+- [ESLint: документація](https://eslint.org/docs/latest/) — flat config, `no-restricted-imports`, `ignores`.
+- [typescript-eslint](https://typescript-eslint.io/) — налаштування type-aware правил (`projectService`), правило `no-floating-promises`.
+- [eslint-plugin-playwright (GitHub)](https://github.com/playwright-community/eslint-plugin-playwright) — перелік правил для Playwright-тестів і підключення flat config.
+- [Prettier: документація](https://prettier.io/docs/) — опції форматування й інтеграція з ESLint.
+- [husky](https://typicode.github.io/husky/) — налаштування git hooks.
+- [lint-staged (GitHub)](https://github.com/lint-staged/lint-staged) — конфігурація запуску лише на змінених файлах.
+
+## Практика
+
+### 🟢 Розминка: Prettier
+
+**Що зробити.** Додай Prettier із `.prettierrc.json`, `.prettierignore` і скриптами `format`, `format:check`. Відформатуй весь фреймворк.
+
+**Критерій готовності.** `npm run format:check` завершується з кодом 0; навмисно зіпсуй відступ у файлі — команда падає й називає файл.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яку різницю між «записати зміни» і «лише перевірити» ти хочеш мати для CI?
+2. Prettier docs: «CLI» — опції `--write` і `--check`.
+3. `"format:check": "prettier --check ."`
+
+</details>
+
+### 🟡 Основне: ESLint з type-aware правилами
+
+**Що зробити.** Налаштуй `eslint.config.mjs` (як вище), додай скрипти `lint`, `typecheck`, `check`. Виправ усі знайдені зауваження (або свідомо вимкни окремі правила з коментарем).
+
+**Критерій готовності.**
+- `npm run check` проходить.
+- Додай тимчасово в тест рядок `expect(page).toHaveURL('/x');` без `await` — `npm run lint` повинен показати `no-floating-promises` (або відповідне правило плагіна). Прибери рядок.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які правила ESLint потребують інформації про типи і що їм для цього потрібно?
+2. typescript-eslint docs: «Typed linting» (`projectService`).
+3. Якщо ESLint скаржиться на файли конфіга, підключи `tseslint.configs.disableTypeChecked` до `**/*.mjs`.
+
+</details>
+
+### 🟡 Основне: межі шарів правилом
+
+**Що зробити.** Додай блоки `no-restricted-imports` для ui, api, db за таблицею з [уроку 1](/track/t07-own-framework/01-architecture-layers/). Перевір кожен навмисним порушенням.
+
+**Критерій готовності.** Для кожного з трьох шарів порушення дає помилку з твоїм повідомленням; після відкату `npm run lint` чистий. Скрипт `check:layers` з першого уроку можна залишити або видалити з поясненням в ADR.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які шляхи імпорту у твоєму коді мають бути заборонені для кожного шару?
+2. ESLint docs: правило `no-restricted-imports`, опція `patterns` з `group`.
+3. Якщо правило нічого не ловить, спробуй у `group` додати і `../api`, і `**/api/**`.
+
+</details>
+
+### 🔴 Виклик: hooks і CI-дзеркало
+
+**Що зробити.** Підключи husky + lint-staged. Переконайся, що коміт із порушенням блокується. Додай у README розділ «Quality checks» з командою `npm run check` та поясненням, чому та сама команда має працювати в CI.
+
+**Критерій готовності.** Коміт із `console.log` у `src/` відхиляється з повідомленням ESLint; після виправлення коміт проходить. Hook виконується менш ніж за кілька секунд на одному зміненому файлі.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому hook має працювати лише зі змінюваними файлами?
+2. husky docs: «Get started»; lint-staged: конфіг у `package.json`.
+3. `.husky/pre-commit` містить рівно `npx lint-staged`.
+
+</details>
+
+### У портфоліо
+
+- `eslint.config.mjs`, `.prettierrc.json`, `.prettierignore`.
+- `.husky/pre-commit`, секція `lint-staged` у `package.json`.
+- Скрипт `npm run check`, а також абзац у `docs/conventions.md`: «що перевіряється й де».
+
+## Самоперевірка
+
+<details>
+<summary>Чим ESLint відрізняється від Prettier?</summary>
+
+ESLint перевіряє правильність коду й архітектурні правила; Prettier автоматично форматує вигляд. Їх розводять через `eslint-config-prettier`.
+
+</details>
+
+<details>
+<summary>Чому `no-floating-promises` така важлива для Playwright?</summary>
+
+Забутий `await` перед перевіркою або дією призводить до тесту, який проходить, не перевіривши нічого, або до гонок. Правило знаходить такі місця статично.
+
+</details>
+
+<details>
+<summary>Як закріпити межі шарів автоматично?</summary>
+
+Правилом `no-restricted-imports` з патернами для кожного шару, плюс перевірка навмисним порушенням.
+
+</details>
+
+<details>
+<summary>Чому hook не має запускати всі тести?</summary>
+
+Він має бути швидким, інакше його обходять. Повні тести виконує CI.
+
+</details>
+
+<details>
+<summary>Навіщо ті самі перевірки в CI, якщо є hooks?</summary>
+
+Hooks можна обійти або не встановити. CI — незалежний остаточний бар'єр.
+
+</details>
+
+<details>
+<summary>Що робить lint-staged?</summary>
+
+Запускає задані команди лише для файлів, що потрапили в коміт, тому перевірка швидка.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Які інструменти якості коду ти налаштовуєш для тестів?** TypeScript strict, ESLint із type-aware правилами й плагіном Playwright, Prettier, husky + lint-staged, ті самі перевірки в CI.
+2. **Яке правило ESLint найкорисніше для Playwright?** `no-floating-promises`: ловить забуті `await`.
+3. **Як гарантуєш архітектурні межі в коді?** Правило `no-restricted-imports` по шарах, документація в README/ADR, review.
+4. **Що ти ставиш у pre-commit, а що в CI?** У pre-commit швидкі перевірки staged-файлів; у CI повний набір (typecheck, lint, format, тести).
+5. **Як працюєш із шумними правилами?** Лишаю невеликий осмислений набір, вимикаю точково з коментарем, не вимикаю глобально.
+6. **Пастка: «Чи достатньо pre-commit hook для контролю якості?»** Ні: hook можна обійти чи не встановити, обов'язкова перевірка має бути в CI.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Which code quality tools do you set up for tests?** Strict TypeScript, ESLint with type-aware rules and the Playwright plugin, Prettier, husky with lint-staged, and the same checks in CI.
+2. **Which ESLint rule is the most useful for Playwright?** `no-floating-promises`: it catches missing `await`.
+3. **How do you enforce architectural boundaries in code?** A `no-restricted-imports` rule per layer, documented in the README or an ADR, backed by code review.
+4. **What goes into pre-commit and what goes into CI?** Pre-commit runs fast checks on staged files; CI runs everything (typecheck, lint, format, tests).
+5. **How do you deal with noisy lint rules?** Keep a small meaningful set, disable locally with a justification, never turn rules off globally to silence noise.
+6. **Trap: "Is a pre-commit hook enough to guarantee quality?"** No. Hooks can be bypassed or not installed; the mandatory check must also run in CI.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Команда / фрагмент |
+|---|---|
+| Перевірити типи | `npm run typecheck` (`tsc --noEmit`) |
+| Перевірити стиль коду | `npm run lint` |
+| Виправити автоматично | `npm run lint:fix`, `npm run format` |
+| Перевірка форматування (CI) | `npm run format:check` |
+| Усе разом | `npm run check` |
+| Заборонити імпорт | `no-restricted-imports` + `patterns.group` |
+| Забутий `await` | `@typescript-eslint/no-floating-promises` |
+| Hook | `.husky/pre-commit` → `npx lint-staged` |
+
+**Золоті правила**
+
+1. Форматування — Prettier, правильність — ESLint, не навпаки.
+2. Правило архітектури перевір навмисним порушенням.
+3. Hook швидкий, CI — остаточний.
+
+<LessonProgress module="t07-own-framework" lesson="09-lint-hooks" />

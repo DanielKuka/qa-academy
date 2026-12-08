@@ -1,14 +1,24 @@
 ---
 import { lessonKey, modules } from '../data/curriculum';
+import { trackModules } from '../data/track';
 import { ui } from '../data/ui';
 import { lessonUrl, localeOf, writtenLessons } from '../lib/site';
+
+interface Props {
+	/** `course` — основний курс (за замовчуванням), `track` — трек «Шлях до Senior SDET». */
+	scope?: 'course' | 'track';
+	/** Без експорту/імпорту/скидання (для сторінок, де вони вже є поруч). */
+	compact?: boolean;
+}
+const { scope = 'course', compact = false } = Astro.props;
+const source = scope === 'track' ? trackModules : modules;
 
 const locale = localeOf(Astro.url);
 const t = ui[locale];
 const written = await writtenLessons();
 
 // Усі уроки курсу в порядку проходження; для «продовжити з» беремо лише написані.
-const all = modules.flatMap((m) =>
+const all = source.flatMap((m) =>
 	m.lessons.map((ls) => ({
 		module: m.id,
 		key: lessonKey(m.id, ls.id),
@@ -32,7 +42,7 @@ const all = modules.flatMap((m) =>
 	</p>
 	<p class="next" data-all-done hidden>{t.allDone}</p>
 
-	<div class="actions">
+	<div class="actions" hidden={compact}>
 		<button type="button" data-export>{t.exportBtn}</button>
 		<label class="qa-button secondary-label">
 			{t.importBtn}
@@ -40,7 +50,7 @@ const all = modules.flatMap((m) =>
 		</label>
 		<button type="button" class="secondary" data-reset data-confirm={t.resetConfirm}>{t.resetBtn}</button>
 	</div>
-	<p class="msg" data-msg data-ok={t.importOk} data-fail={t.importFail} aria-live="polite"></p>
+	<p class="msg" hidden={compact} data-msg data-ok={t.importOk} data-fail={t.importFail} aria-live="polite"></p>
 </div>
 
 <script>
@@ -112,6 +122,7 @@ const all = modules.flatMap((m) =>
 	.overall { display: flex; align-items: baseline; gap: 1rem; font-size: var(--sl-text-xl); }
 	.overall strong { font-size: var(--sl-text-4xl); color: var(--sl-color-accent-high); }
 	.next { margin-top: 0.75rem; }
+	.actions[hidden], .msg[hidden] { display: none; }
 	.actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1.5rem; }
 	.secondary-label { background: transparent; color: var(--sl-color-text); display: inline-flex; align-items: center; }
 	.msg { margin-top: 0.5rem; font-size: var(--sl-text-sm); }

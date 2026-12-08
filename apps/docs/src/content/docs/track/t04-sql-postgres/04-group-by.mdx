@@ -1,0 +1,379 @@
+---
+title: "GROUP BY, агрегати, HAVING, віконні функції"
+description: "Рахуєш статистику по групах, фільтруєш групи через HAVING і користуєшся віконними функціями для рейтингів і порівнянь."
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [JOIN: INNER, LEFT та інші, підзапити](/track/t04-sql-postgres/03-joins/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Перевірка звіту: API каже «середня оцінка події — 4.67», а ти маєш незалежно порахувати це з БД і порівняти.
+- Пошук аномалій: «учасники, що проголосували двічі за одну подію», «події, де голосів більше за місць» — це `GROUP BY … HAVING`.
+- Діагностика даних: «скільки рядків у кожному статусі» дає швидку картину стану системи після нічного прогону.
+
+## Концепція
+
+### Агрегатні функції
+
+Агрегат стискає багато рядків у одне значення.
+
+| Функція | Що робить | Про NULL |
+|---|---|---|
+| `count(*)` | кількість рядків | рахує все |
+| `count(col)` | кількість не-`NULL` значень | пропускає `NULL` |
+| `count(DISTINCT col)` | кількість унікальних значень | пропускає `NULL` |
+| `sum`, `avg`, `min`, `max` | сума, середнє, мінімум, максимум | ігнорують `NULL` |
+| `string_agg(col, ', ')` | склеює значення в рядок | пропускає `NULL` |
+
+```sql
+SELECT count(*) AS votes, round(avg(score), 2) AS avg_score, min(score), max(score)
+FROM votes;
+```
+
+Без `GROUP BY` весь запит дає **один** рядок. Не можна у тому самому `SELECT` змішувати «голі» стовпці й агрегати:
+`SELECT event_id, count(*) FROM votes;` — помилка, бо БД не знає, який із `event_id` показати.
+
+### GROUP BY: по групах
+
+`GROUP BY` ділить рядки на групи за значенням стовпця (стовпців), і агрегат рахується **в кожній групі окремо**.
+
+```sql
+SELECT event_id, count(*) AS votes, round(avg(score), 2) AS avg_score
+FROM votes
+GROUP BY event_id
+ORDER BY event_id;
+```
+
+| event_id | votes | avg_score |
+|---|---|---|
+| 1 | 3 | 4.67 |
+| 2 | 3 | 4.00 |
+| 3 | 3 | 4.67 |
+
+**Правило:** кожен стовпець у `SELECT` має бути або в `GROUP BY`, або всередині агрегата. Якщо хочеш показати ще й назву
+фільму, додай її в `GROUP BY` (або приєднай через `JOIN` після агрегації):
+
+```sql
+SELECT e.id, mv.title, count(v.id) AS votes, round(avg(v.score), 2) AS avg_score
+FROM events e
+JOIN movies mv ON mv.id = e.movie_id
+LEFT JOIN votes v ON v.event_id = e.id
+GROUP BY e.id, mv.title
+ORDER BY e.id;
+```
+
+Подія №4 без голосів дасть `votes = 0` (бо `count(v.id)` ігнорує `NULL`) і `avg_score = NULL`. Групувати можна й за виразом:
+`GROUP BY date_trunc('month', starts_at)` — кількість подій на місяць.
+
+### WHERE проти HAVING
+
+| | Коли працює | Що фільтрує | Чи бачить агрегати |
+|---|---|---|---|
+| `WHERE` | **до** групування | окремі рядки | ні |
+| `HAVING` | **після** групування | групи | так |
+
+```sql
+-- учасники, що проголосували щонайменше двічі
+SELECT mem.name, count(v.id) AS n
+FROM members mem
+LEFT JOIN votes v ON v.member_id = mem.id
+GROUP BY mem.id, mem.name
+HAVING count(v.id) >= 2
+ORDER BY n DESC, mem.name;
+```
+
+Результат: Alice (3), Bob (2), Carol (2), Dave (2). Eve з нулем відсіялась. Якщо умова стосується окремого рядка
+(`score >= 4`), їй місце у `WHERE`: так БД відкине зайве раніше й працюватиме швидше. Умова на агрегат
+(`count(*) >= 2`) — лише у `HAVING`.
+
+### Умовні агрегати: FILTER і CASE
+
+```sql
+SELECT count(*) FILTER (WHERE score >= 4) AS high,
+       count(*)                           AS total
+FROM votes;                               -- 8 із 9
+```
+
+`FILTER (WHERE …)` — компактний PostgreSQL-спосіб порахувати підмножину. Універсальний аналог —
+`count(CASE WHEN score >= 4 THEN 1 END)`; `CASE WHEN … THEN … ELSE … END` — це «if» в SQL, його можна використовувати і в `SELECT`,
+і для групування: `CASE WHEN score >= 4 THEN 'high' ELSE 'low' END AS bucket`.
+
+### Віконні функції (window functions)
+
+**Агрегат із `GROUP BY` «згортає» рядки.** Віконна функція рахує щось «по вікну» рядків, але **залишає кожен рядок на місці**.
+Синтаксис: `функція(...) OVER (PARTITION BY … ORDER BY …)`.
+
+- `PARTITION BY` — на які групи (вікна) ділимо (аналог `GROUP BY`, але рядки не зникають);
+- `ORDER BY` усередині `OVER` — порядок у вікні.
+
+```sql
+-- кожен голос + середня по його події
+SELECT event_id, member_id, score,
+       round(avg(score) OVER (PARTITION BY event_id), 2) AS event_avg
+FROM votes
+ORDER BY event_id, member_id;
+```
+
+Дев'ять рядків залишилось, до кожного додано `event_avg`. З `GROUP BY` ми б отримали три.
+
+#### Ранжування
+
+```sql
+SELECT event_id, member_id, score,
+       row_number() OVER (PARTITION BY event_id ORDER BY score DESC, member_id) AS rn,
+       rank()       OVER (PARTITION BY event_id ORDER BY score DESC)            AS rnk
+FROM votes
+ORDER BY event_id, rn;
+```
+
+| Функція | Поведінка при однакових значеннях |
+|---|---|
+| `row_number()` | завжди унікальні 1, 2, 3… |
+| `rank()` | однакові місця, потім «дірка»: 1, 1, 3 |
+| `dense_rank()` | однакові місця без «дірки»: 1, 1, 2 |
+
+Для події №1 оцінки 5, 5, 4: `row_number` дає 1, 2, 3; `rank` — 1, 1, 3.
+
+#### Попередній/наступний рядок
+
+```sql
+SELECT member_id, event_id, score,
+       lag(score) OVER (PARTITION BY member_id ORDER BY event_id) AS prev_score
+FROM votes
+ORDER BY member_id, event_id;
+```
+
+`lag(x)` бере значення попереднього рядка у вікні, `lead(x)` — наступного. Перший рядок вікна отримує `NULL`.
+Це зручно для «порівняй з попереднім» (наприклад, чи падає оцінка від події до події).
+
+#### Топ-N у кожній групі
+
+Віконні функції не можна ставити у `WHERE`, тож «останній голос кожного учасника» робимо через підзапит або CTE:
+
+```sql
+SELECT event_id, member_id, score
+FROM (
+  SELECT event_id, member_id, score,
+         row_number() OVER (PARTITION BY member_id ORDER BY event_id DESC) AS rn
+  FROM votes
+) t
+WHERE rn = 1
+ORDER BY member_id;
+```
+
+Це один із найкорисніших шаблонів: «дедуплікація — залиш один найновіший запис на ключ».
+
+#### Накопичувальна сума
+
+```sql
+SELECT id, score, sum(score) OVER (ORDER BY id) AS running_total
+FROM votes
+ORDER BY id;
+```
+
+Якщо в `OVER` є `ORDER BY`, агрегат рахується наростаючим підсумком від початку вікна до поточного рядка.
+
+<Aside type="note" title="Порядок виконання">
+Віконні функції обчислюються після `GROUP BY`/`HAVING`, але до `ORDER BY` й `LIMIT` усього запиту. Саме тому в `WHERE` їх
+використовувати не можна, а в `SELECT` — можна.
+</Aside>
+
+## Типові помилки
+
+1. **Стовпець у `SELECT` не в `GROUP BY`** → помилка «must appear in the GROUP BY clause or be used in an aggregate function».
+   Додай у `GROUP BY` або обгорни агрегатом.
+2. **Умова на агрегат у `WHERE`.** `WHERE count(*) > 1` → помилка. Потрібен `HAVING`.
+3. **Усе в `HAVING`.** `HAVING score >= 4` працює лише для стовпців групування й повільніший. Фільтр окремих рядків — у `WHERE`.
+4. **`count(*)` після `LEFT JOIN`.** Для рядка без пари `count(*)` дає `1`, а не `0` (див. урок 03). Рахуй `count(права_таблиця.id)`.
+5. **Середнє від цілих.** `avg(integer)` повертає `numeric` — ок, але ділення цілих (`sum(a) / count(*)`) дає ціле. Приведи: `sum(a)::numeric / count(*)`.
+6. **Очікування, що `GROUP BY` сортує.** Порядок груп не гарантований; потрібен `ORDER BY`.
+7. **Спроба фільтрувати за віконною функцією у `WHERE`.** Обгорни в підзапит/CTE і фільтруй зовні.
+
+## Документація та ресурси
+
+1. [PostgreSQL: Aggregate Functions](https://www.postgresql.org/docs/current/functions-aggregate.html) — повний список агрегатів і `FILTER`.
+2. [PostgreSQL: Tutorial — Window Functions](https://www.postgresql.org/docs/current/tutorial-window.html) — найкраще коротке введення з прикладами.
+3. [PostgreSQL: Window Functions (довідник)](https://www.postgresql.org/docs/current/functions-window.html) — таблиця `row_number`, `rank`, `lag`, `lead` тощо.
+4. [PostgreSQL Exercises: Aggregates, Window functions](https://pgexercises.com/) — відпрацюй задачі з перевіркою.
+5. [SQLBolt, уроки про агрегати](https://sqlbolt.com/) — для швидкого закріплення `GROUP BY`/`HAVING`.
+
+## Практика
+
+Файл: `playground/04-aggregates.sql`.
+
+### 🟢 Розминка
+
+Порахуй кількість голосів, середню, мінімальну й максимальну оцінку в усій таблиці `votes`.
+
+**Готово, коли:** `9`, `4.44` (після `round(…, 2)`), `3`, `5`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Скільки рядків поверне запит без `GROUP BY`?
+2. Таблиця агрегатів вище.
+3. `SELECT count(*), round(avg(score), 2), min(score), max(score) FROM votes;`
+
+</details>
+
+### 🟡 Основне: статистика подій
+
+Для кожної події виведи назву фільму, кількість голосів і середню оцінку, включно з подією без голосів.
+
+**Готово, коли:** 4 рядки; подія з Parasite має `0` голосів і `NULL` середню; решта — `3` голоси.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який `JOIN` збереже подію без голосів? Який стовпець рахувати?
+2. Урок 03 (LEFT JOIN, fan-out) і розділ «GROUP BY».
+3. `count(v.id)` і `GROUP BY e.id, mv.title`.
+
+</details>
+
+### 🟡 Основне: аномалії
+
+(а) Учасники, що проголосували щонайменше двічі. (б) Події, де середня оцінка вища за загальну середню по всіх голосах (підзапит у `HAVING`). (в) Скільки голосів «високих» (≥ 4) і «низьких» — одним запитом через `FILTER` або `CASE`.
+
+**Готово, коли:** (а) Alice, Bob, Carol, Dave; (б) події 1 і 3; (в) 8 і 1.
+
+<details>
+<summary>Підказки</summary>
+
+1. Умова на агрегат живе у `WHERE` чи `HAVING`?
+2. Розділи «WHERE проти HAVING» і «Умовні агрегати».
+3. `HAVING avg(score) > (SELECT avg(score) FROM votes)`
+
+</details>
+
+### 🟡 Основне: вікна
+
+Виведи для кожного голосу ранг оцінки в межах події (найвища оцінка — ранг 1) за `rank()` та `row_number()`. Поясни різницю на подіях 1 і 3.
+
+**Готово, коли:** у подіях 1 і 3 по два голоси з рангом 1 за `rank()`, а `row_number()` дає унікальні номери.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що мають робити однакові оцінки: ділити місце чи ні?
+2. «Ранжування» в цьому уроці та довідник віконних функцій.
+3. `rank() OVER (PARTITION BY event_id ORDER BY score DESC)`
+
+</details>
+
+### 🔴 Виклик: останній голос і тренд
+
+(а) Для кожного учасника, що голосував, виведи його **останній** голос (за `event_id`). (б) Для кожного голосу виведи, на скільки він відрізняється від попереднього голосу того ж учасника (`NULL` для першого).
+
+**Готово, коли:** (а) чотири рядки: Alice, Bob, Carol, Dave (Eve не голосувала), а останній голос Alice — на події 3; (б) у Alice різниці `NULL`, `-1`, `+1`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка віконна функція нумерує рядки в групі? Як відфільтрувати «лише номер 1»?
+2. Шаблон «Топ-N у кожній групі»; для (б) — `lag`.
+3. `score - lag(score) OVER (PARTITION BY member_id ORDER BY event_id)`
+
+</details>
+
+### У портфоліо
+
+- `playground/04-aggregates.sql` з розв'язками.
+- У `src/db` (створимо в уроці 09) знадобиться функція статистики подій — запиши запит «статистика подій» у `db/queries.sql` як заготовку.
+
+## Самоперевірка
+
+<details>
+<summary>У чому різниця між `WHERE` і `HAVING`?</summary>
+
+`WHERE` фільтрує рядки до групування й не бачить агрегатів; `HAVING` фільтрує групи після групування й може використовувати агрегати.
+
+</details>
+
+<details>
+<summary>Чому запит `SELECT event_id, count(*) FROM votes;` не працює?</summary>
+
+`count(*)` згортає все в один рядок, а `event_id` має різні значення; БД не знає, яке показати. Додай `GROUP BY event_id`.
+
+</details>
+
+<details>
+<summary>Чим віконна функція відрізняється від агрегата з `GROUP BY`?</summary>
+
+`GROUP BY` зменшує кількість рядків (по одному на групу). Віконна функція рахує по вікну, але лишає всі вихідні рядки.
+
+</details>
+
+<details>
+<summary>Оцінки 5, 5, 4: що повернуть `row_number`, `rank` і `dense_rank` за спаданням?</summary>
+
+`row_number`: 1, 2, 3; `rank`: 1, 1, 3; `dense_rank`: 1, 1, 2.
+
+</details>
+
+<details>
+<summary>Як залишити по одному найновішому запису на ключ?</summary>
+
+`row_number() OVER (PARTITION BY ключ ORDER BY дата DESC)` у підзапиті, потім `WHERE rn = 1` зовні.
+
+</details>
+
+<details>
+<summary>Чому `count(*)` і `count(col)` можуть різнитися?</summary>
+
+`count(col)` пропускає `NULL`, `count(*)` рахує всі рядки.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+  <TabItem label="Українською">
+
+1. **Різниця між `WHERE` та `HAVING`?** Див. самоперевірку; додай: `WHERE` швидший, бо фільтрує до групування.
+2. **Як порахувати кількість унікальних значень?** `count(DISTINCT col)`.
+3. **Що таке віконна функція? Приклад задачі.** Обчислення по вікну рядків без їх згортання: рейтинг, накопичувальна сума, порівняння з попереднім.
+4. **Як знайти дублікати в таблиці?** `GROUP BY ключ HAVING count(*) > 1`.
+5. **Як вибрати останній запис для кожного ключа?** `row_number() … PARTITION BY … ORDER BY … DESC` + `rn = 1`.
+6. **Пастка: чому після `LEFT JOIN` `count(*)` показує 1 для порожньої групи?** Рядок із `NULL`-ами все одно існує; рахуй стовпець правої таблиці.
+7. **Пастка: чи можна використати псевдонім зі `SELECT` у `HAVING`/`WHERE`?** У PostgreSQL ні (лише в `ORDER BY` і `GROUP BY` за позицією чи ім'ям); повтори вираз.
+
+  </TabItem>
+  <TabItem label="English">
+
+1. **WHERE vs HAVING?** WHERE filters rows before grouping and cannot use aggregates; HAVING filters groups afterwards.
+2. **How do you count distinct values?** `count(DISTINCT col)`.
+3. **What is a window function? Give a use case.** It computes over a set of related rows without collapsing them: ranking, running totals, comparing to the previous row.
+4. **How do you find duplicates?** `GROUP BY key HAVING count(*) > 1`.
+5. **How do you pick the latest row per key?** `row_number() OVER (PARTITION BY key ORDER BY ts DESC)` in a subquery, then keep `rn = 1`.
+6. **Trap: after a LEFT JOIN, why does `count(*)` return 1 for a group with no matches?** The NULL-padded row still exists; count a column of the right table instead.
+7. **Trap: can you use a SELECT alias in WHERE or HAVING?** Not in PostgreSQL; repeat the expression or wrap it in a subquery.
+
+  </TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Кількість / середнє | агрегати | `count(*)`, `avg(score)` |
+| По групах | `GROUP BY` | `GROUP BY event_id` |
+| Фільтр груп | `HAVING` | `HAVING count(*) >= 2` |
+| Лише частина рядків | `FILTER` | `count(*) FILTER (WHERE score >= 4)` |
+| `if` у SQL | `CASE` | `CASE WHEN score >= 4 THEN 'high' ELSE 'low' END` |
+| Дублікати | `GROUP BY … HAVING` | `GROUP BY event_id, member_id HAVING count(*) > 1` |
+| Рейтинг у групі | `rank() OVER` | `rank() OVER (PARTITION BY event_id ORDER BY score DESC)` |
+| Останній на ключ | `row_number()` + `rn = 1` | див. «Топ-N у кожній групі» |
+| Попередній рядок | `lag()` | `lag(score) OVER (PARTITION BY member_id ORDER BY event_id)` |
+| Накопичувальна сума | `sum() OVER (ORDER BY …)` | `sum(score) OVER (ORDER BY id)` |
+
+**Золоті правила:** (1) стовпець у `SELECT` — або в `GROUP BY`, або в агрегаті; (2) рядкові умови — `WHERE`, умови на агрегат — `HAVING`;
+(3) для «найновіший/топ у групі» бери `row_number()` у підзапиті.
+
+<LessonProgress module="t04-sql-postgres" lesson="04-group-by" />

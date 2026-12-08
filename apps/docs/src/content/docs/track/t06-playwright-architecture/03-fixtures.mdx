@@ -1,0 +1,431 @@
+---
+title: "Фікстури: власні fixtures, scope, залежності"
+description: "Ти пишеш власні фікстури з setup і teardown, обираєш scope (test чи worker) і будуєш ланцюжки залежностей."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Page Object: межі відповідальності й компоненти](/track/t06-playwright-architecture/02-page-object/) · [Generics і типи](/track/t01-typescript/) · [async/await](/modules/01-javascript/).
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Візьмемо типовий тест: створити подію через API, відкрити сторінку, проголосувати, **не забути видалити подію**.
+Без фікстур цей код повторюється в кожному тесті, а `afterEach` з очищенням розростається й падає, якщо подія
+не встигла створитися. Через місяць у БД лежать сотні «сміттєвих» подій, а нові тести падають, бо список
+подій став довшим, ніж очікувано.
+
+Фікстура (fixture) вирішує це так: *«хто просить подію, той отримує готову, а після тесту вона гарантовано
+прибирається, навіть якщо тест упав»*. Це головний механізм Playwright, який відрізняє «пишу тести» від
+«будую систему».
+
+## Концепція
+
+### Фікстура: що це
+
+Ти вже користуєшся ними: `async ({ page, request }) => ...`. `page` і `request` це фікстури. Playwright
+**сам** створює їх перед тестом, передає тобі й закриває після.
+
+Фікстура складається з трьох частин:
+
+```ts
+myFixture: async ({ page }, use) => {
+  // 1. setup: підготовка (перед тестом)
+  const value = await prepare();
+  await use(value);     // 2. тест виконується тут, він отримує value
+  await cleanup(value); // 3. teardown: після тесту, навіть якщо він упав
+},
+```
+
+Уяви `use` як паузу: «ось значення, тепер працюйте; коли закінчите, я продовжу з цього місця».
+
+<Aside type="caution" title="use() це не React-хук">
+Функція `use` із Playwright не має стосунку до React. Не викликай її з назвою `use` в інших контекстах і не плутай
+з правилами хуків.
+</Aside>
+
+### Перша власна фікстура: Page Object
+
+Створи `tests/e2e/fixtures/index.ts`:
+
+```ts
+import { test as base } from '@playwright/test';
+import { EventsPage } from '../pages/events-page';
+
+type Fixtures = {
+  eventsPage: EventsPage;
+};
+
+export const test = base.extend<Fixtures>({
+  eventsPage: async ({ page }, use) => {
+    const eventsPage = new EventsPage(page);
+    await eventsPage.goto();
+    await use(eventsPage);
+  },
+});
+
+export { expect } from '@playwright/test';
+```
+
+Тепер у тестах імпортуємо `test` і `expect` **звідси**, а не з `@playwright/test`:
+
+```ts
+import { test, expect } from './fixtures';
+
+test('events list is visible for guest', async ({ eventsPage }) => {
+  await expect(eventsPage.list).toBeVisible();
+});
+```
+
+Тест не створює PO і не відкриває сторінку: це зробила фікстура. Playwright **ліниво** запускає лише ті
+фікстури, які тест запитав у параметрах. Тест, який `eventsPage` не просить, не заплатить за її setup.
+
+<Aside type="note">
+Дженерик `base.extend<Fixtures>` описує **типи** фікстур, і TypeScript у `strict` перевіряє, що в тесті ти
+просиш лише існуючі. Помилка в імені підсвітиться ще в редакторі.
+</Aside>
+
+### Фікстура з teardown: дані, що прибираються самі
+
+Це головна практична користь фікстур. Спершу простий клас-хелпер для API
+(детально API-тести у [наступному уроці](/track/t06-playwright-architecture/04-api-testing/)):
+
+```ts
+// tests/e2e/api/events-api.ts
+import type { APIRequestContext } from '@playwright/test';
+
+export type EventDto = { id: number; title: string; votesCount: number };
+
+export class EventsApi {
+  constructor(private readonly request: APIRequestContext, private readonly token: string) {}
+
+  private get headers() {
+    return { Authorization: `Bearer ${this.token}` };
+  }
+
+  async create(title: string): Promise<EventDto> {
+    const res = await this.request.post('/events', {
+      headers: this.headers,
+      data: { title, startsAt: new Date().toISOString() },
+    });
+    if (!res.ok()) throw new Error(`create event failed: ${res.status()}`);
+    return (await res.json()) as EventDto;
+  }
+
+  async remove(id: number): Promise<void> {
+    await this.request.delete(`/events/${id}`, { headers: this.headers });
+  }
+}
+```
+
+Фікстура, що **створює** подію й **видаляє** її після тесту:
+
+```ts
+type Fixtures = {
+  eventsPage: EventsPage;
+  eventsApi: EventsApi;
+  event: EventDto;
+};
+
+export const test = base.extend<Fixtures>({
+  eventsApi: async ({ request }, use) => {
+    const token = process.env.E2E_ADMIN_TOKEN ?? '';
+    await use(new EventsApi(request, token));
+  },
+
+  event: async ({ eventsApi }, use, testInfo) => {
+    const created = await eventsApi.create(`Подія ${testInfo.testId}`);
+    await use(created);
+    await eventsApi.remove(created.id); // виконається і коли тест червоний
+  },
+  // eventsPage — як вище
+});
+```
+
+Зверни увагу на дві речі: фікстура `event` **залежить** від `eventsApi` (Playwright сам побудує ланцюжок),
+а назва події унікальна завдяки `testInfo` (третій параметр фікстури: метадані поточного тесту). Токен тут
+із змінної оточення; у [уроці про авторизацію](/track/t06-playwright-architecture/06-auth-storage-state/) отримаємо його правильно.
+
+Тест тепер такий:
+
+```ts
+test('vote increases counter', async ({ eventsPage, event }) => {
+  await eventsPage.page.reload();           // подія вже створена API
+  const card = eventsPage.card(event.title);
+  // ...логін і голосування
+  await expect(card.votes).toHaveText('0');
+});
+```
+
+Було: `beforeEach` створює подію, `afterEach` видаляє, змінна `createdId` живе між ними.
+Стало: тест просить `event` і більше про неї не думає.
+
+### Scope: test і worker
+
+Кожна фікстура живе певний час.
+
+| Scope | Створюється | Живе | Для чого |
+|---|---|---|---|
+| `test` (за замовчуванням) | перед кожним тестом | один тест | дані, PO, стан сторінки |
+| `worker` | раз на worker-процес | усі тести цього воркера | дорогі або незмінні речі: токен, підключення, seed-довідники |
+
+Worker (воркер) це окремий процес Node, у якому Playwright запускає частину тестів паралельно (докладно
+в [уроці про паралельність](/track/t06-playwright-architecture/07-parallel-config/)). Звідси важливе правило: **worker-фікстури
+не діляться між воркерами**: кожен воркер має свою копію.
+
+Синтаксис: фікстура-масив із параметром `scope`, а типи йдуть **другим** дженеріком:
+
+```ts
+type TestFixtures = { eventsApi: EventsApi };
+type WorkerFixtures = { adminToken: string };
+
+export const test = base.extend<TestFixtures, WorkerFixtures>({
+  adminToken: [
+    async ({ playwright }, use) => {
+      const ctx = await playwright.request.newContext({ baseURL: process.env.API_URL ?? 'http://localhost:3000' });
+      const res = await ctx.post('/auth/login', {
+        data: { email: process.env.E2E_ADMIN_EMAIL, password: process.env.E2E_ADMIN_PASSWORD },
+      });
+      const { accessToken } = (await res.json()) as { accessToken: string };
+      await ctx.dispose();
+      await use(accessToken);
+    },
+    { scope: 'worker' },
+  ],
+
+  eventsApi: async ({ request, adminToken }, use) => {
+    await use(new EventsApi(request, adminToken));
+  },
+});
+```
+
+Тепер токен запитується з логіну **один раз на воркер**, а не перед кожним тестом. Перевір себе: чому в
+worker-фікстурі ми взяли `playwright`, а не `request`? Бо `request` це test-фікстура, а **worker-фікстура не
+може залежати від test-фікстури** (життя в неї довше). Так само `baseURL` (опція рівня тесту) недоступна: звідси
+адреса береться зі змінної оточення.
+
+### Auto-фікстури й опції
+
+**Auto-фікстура** запускається для кожного тесту, навіть якщо його не просили. Для наскрізних правил:
+
+```ts
+type Fixtures = { failOnPageError: void };
+
+// потрібен import { expect } from '@playwright/test'
+failOnPageError: [
+  async ({ page }, use) => {
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await use();
+    expect(errors, 'Неперехоплені помилки JS на сторінці').toEqual([]);
+  },
+  { auto: true },
+],
+```
+
+**Опція-фікстура** (`{ option: true }`) задає значення за замовчуванням, яке можна перевизначати в конфігу чи
+через `test.use`:
+
+```ts
+type Options = { eventPrefix: string };
+// у extend: eventPrefix: ['e2e', { option: true }],
+// у тесті чи describe: test.use({ eventPrefix: 'smoke' });
+```
+
+### Кілька файлів фікстур: `mergeTests`
+
+Коли фікстур багато, розкладай їх за темами (`ui.fixtures.ts`, `api.fixtures.ts`) і склей:
+
+```ts
+import { mergeTests } from '@playwright/test';
+import { test as uiTest } from './ui.fixtures';
+import { test as apiTest } from './api.fixtures';
+
+export const test = mergeTests(uiTest, apiTest);
+```
+
+### Фікстура чи `beforeEach`?
+
+| | `beforeEach` / `afterEach` | Фікстура |
+|---|---|---|
+| Setup і teardown разом | розкидані по двох місцях | поруч, одна функція |
+| Запускається | для всіх тестів у блоці | лише коли тест просить |
+| Передача значення | через змінну в замиканні | параметр тесту, із типами |
+| Повторне використання | копіювання | `import` або `mergeTests` |
+
+## Типові помилки
+
+1. **Забули `await use(...)`.** Тест не отримає значення або зависне. Завжди `await use(x)` рівно один раз.
+2. **Teardown після `use` не виконується через падіння в setup.** Якщо створення кількох ресурсів, роби
+   по одному ресурсу на фікстуру: кожна прибирає своє.
+3. **Імпорт `test` з `@playwright/test` замість своїх фікстур.** Тоді власних фікстур у тесті немає, і
+   TypeScript скаржиться. Імпортуй із файлу `fixtures`.
+4. **Worker-фікстура залежить від test-фікстури.** Playwright видасть помилку. Використовуй `playwright` або константи.
+5. **Спільний мутований стан у worker-фікстурі.** Усі тести воркера бачать одну подію й псують її одне одному.
+   Дані для тесту лишай у test-scope.
+6. **Auto-фікстура з важкою роботою.** Вона запуститься для всіх тестів, навіть чистих API-тестів. Тримай її легкою.
+
+## Документація та ресурси
+
+1. [Playwright: Fixtures](https://playwright.dev/docs/test-fixtures): прочитай розділи про створення фікстур, override, worker-scoped, automatic, fixture options.
+2. [Playwright: Parallelism](https://playwright.dev/docs/test-parallel): що таке worker; розділ про ізоляцію.
+3. [TypeScript Handbook: Generics](https://www.typescriptlang.org/docs/handbook/2/generics.html): щоб розуміти `extend<TestFixtures, WorkerFixtures>`.
+4. [Playwright: Test API (test.extend)](https://playwright.dev/docs/api/class-test): довідник; перевір актуальні сигнатури для своєї версії.
+
+## Практика
+
+### 🟢 1. Фікстура `eventsPage`
+Створи `fixtures/index.ts` з фікстурою `eventsPage` і перенеси в неї `goto()`. Перепиши два тести з урока 2.
+**Готово, коли:** у тестах немає `new EventsPage(page)`, імпорт `test` йде з `./fixtures`, усе зелене.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме має робити setup, а що teardown у цій фікстурі?
+2. Розділ «Creating a fixture» у документації.
+3. `eventsPage: async ({ page }, use) => { const p = new EventsPage(page); await p.goto(); await use(p); }`
+
+</details>
+
+### 🟡 2. Фікстура `event` із самоочищенням
+Зроби `EventsApi` і фікстуру `event`. Напиши тест, який просить `event` і бачить свою подію в списку. Після прогону
+перевір через Swagger чи `GET /events`, що подія видалена.
+**Готово, коли:** після 3 запусків поспіль у БД не залишається подій із префіксом тесту.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що буде, якщо тест упаде посередині: виконається рядок після `use`?
+2. Спробуй навмисно зробити тест червоним і перевір БД.
+3. Унікальність назви: `Подія ${testInfo.testId}` або `crypto.randomUUID()` з `node:crypto`.
+
+</details>
+
+### 🟡 3. Worker-фікстура з токеном
+Перенеси отримання токена адміна в worker-фікстуру. Додай `console.log` в її setup і запусти 4 тести з
+`--workers=2`.
+**Готово, коли:** логін виконується стільки разів, скільки воркерів (а не тестів), і ти можеш це пояснити.
+
+<details>
+<summary>Підказки</summary>
+
+1. Скільки процесів стартує при `--workers=2`?
+2. Розділ про worker-scoped fixtures.
+3. `[async ({ playwright }, use) => { ... }, { scope: 'worker' }]`; типи другим дженеріком.
+
+</details>
+
+### 🔴 4. Auto-фікстура і `mergeTests`
+Додай auto-фікстуру `failOnPageError`. Розбий фікстури на `ui.fixtures.ts` й `api.fixtures.ts` та склей
+`mergeTests`. Навмисно додай у стенд `throw new Error('boom')` і подивись, що скаже тест.
+**Готово, коли:** тест падає з повідомленням про помилку JS, а після повернення коду все зелене.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи треба тесту просити auto-фікстуру в параметрах?
+2. Подія `pageerror` у документації `Page`.
+3. `export const test = mergeTests(uiTest, apiTest);`
+
+</details>
+
+### У портфоліо
+
+- `tests/e2e/fixtures/` з `ui.fixtures.ts`, `api.fixtures.ts`, `index.ts` (merge).
+- `tests/e2e/api/events-api.ts`.
+- Тест, що користується фікстурою `event`, без жодного `afterEach`.
+
+## Самоперевірка
+
+<details>
+<summary>Що відбувається після `await use(value)`?</summary>
+
+Тест виконується з отриманим значенням, а коли він завершиться (успішно чи ні), код фікстури продовжується з
+місця після `use`: це teardown.
+
+</details>
+
+<details>
+<summary>Чим scope `worker` відрізняється від `test`?</summary>
+
+Worker-фікстура створюється раз на процес-воркер і живе для всіх його тестів; test-фікстура створюється
+для кожного тесту окремо. Між воркерами worker-фікстури не діляться.
+
+</details>
+
+<details>
+<summary>Чому worker-фікстура не може використовувати `page` чи `request`?</summary>
+
+Вони створюються для кожного тесту й живуть коротше. Фікстура не може залежати від довговічнішої залежності
+навпаки; тому worker залежить лише від worker-фікстур (наприклад, `playwright`, `browser`).
+
+</details>
+
+<details>
+<summary>Фікстура не використана в тесті. Чи вона запуститься?</summary>
+
+Ні: фікстури запускаються ліниво, лише коли тест їх просить. Виняток це фікстури з `auto: true`.
+
+</details>
+
+<details>
+<summary>Навіщо `mergeTests`?</summary>
+
+Щоб розкласти фікстури по файлах за темами й зібрати єдиний `test` без одного величезного файлу.
+
+</details>
+
+<details>
+<summary>Чому фікстура краща за `beforeEach` + змінна в замиканні?</summary>
+
+Setup і teardown разом, значення передається типізованим параметром, запускається лише коли тест просить,
+легко перевикористати.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Що таке фікстура в Playwright і чим вона відрізняється від `beforeEach`?
+2. Що робить `use` і коли виконається код після нього?
+3. Поясни scope `test` та `worker`. Що не можна робити з worker-фікстурою?
+4. Для чого `auto: true`? Назви приклад доречного й недоречного використання.
+5. Як у фікстури з'являються залежності одна від одної?
+6. Як організувати 20 фікстур у великому проєкті?
+7. **З пасткою:** «Я створюю в worker-фікстурі подію й користуюсь нею у всіх тестах, так швидше». Що може піти не так? (Підказка: паралельні тести змінюють спільну подію й заважають одне одному.)
+
+</TabItem>
+<TabItem label="English">
+
+1. What is a fixture in Playwright and how does it differ from `beforeEach`?
+2. What does `use` do, and when does the code after it run?
+3. Explain `test` vs `worker` scope. What can't a worker fixture depend on?
+4. What is `auto: true` for? Give a good and a bad use.
+5. How do fixtures depend on one another?
+6. How would you organise 20 fixtures in a big project?
+7. **Trap:** "I create one event in a worker fixture and reuse it in all tests; it's faster." What can go wrong?
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Власний `test` | `base.extend<T>` | `export const test = base.extend<Fixtures>({...})` |
+| Setup + teardown | `use` | `await use(x); await cleanup(x);` |
+| Залежність | параметр | `event: async ({ eventsApi }, use) => ...` |
+| Worker scope | масив + опція | `[fn, { scope: 'worker' }]`, типи: `extend<T, W>` |
+| Для кожного тесту | auto | `[fn, { auto: true }]` |
+| Налаштовуване значення | option | `['e2e', { option: true }]` + `test.use` |
+| Об'єднати файли | `mergeTests` | `mergeTests(uiTest, apiTest)` |
+
+**Золоті правила:** (1) кожна фікстура прибирає за собою; (2) дані тесту в test-scope, дорогі незмінні речі
+у worker-scope; (3) імпортуй `test` лише зі свого файлу фікстур.
+
+<LessonProgress module="t06-playwright-architecture" lesson="03-fixtures" />

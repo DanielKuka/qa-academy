@@ -1,0 +1,502 @@
+---
+title: "node:test, налагодження та логування"
+description: "Ти пишеш тести на вбудованому node:test, налагоджуєш код через inspector і логуєш так, щоб падіння було легко розслідувати."
+sidebar:
+  order: 9
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Процеси й CLI](/track/t02-nodejs/08-child-process-cli/) · [HTTP у Node](/track/t02-nodejs/07-http-fetch/) · [Async у Node](/track/t02-nodejs/06-async-patterns/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+**Тести для власного коду.** Хелпери фреймворку (`waitFor`, `mapLimit`, `loadConfig`) — це код, який тестує інший код.
+Якщо вони ненадійні, flaky стають усі тести над ними. Хелпери самі потребують тестів — і швидких, без важких залежностей.
+
+**Розслідування падіння.** Тест упав у CI, а локально ні. Що в тебе є? Лише логи й артефакти. Якщо лог
+каже «щось пішло не так», ти втрачаєш годину. Якщо в ньому є `requestId`, URL, статус і тіло відповіді — п'ять хвилин.
+
+**Дебаг замість `console.log` на всі боки.** Зупинити виконання, подивитись змінні, пройти кроками — швидше за
+серію правок «додам ще один лог».
+
+## Концепція
+
+### `node:test`: вбудований тест-раннер
+
+Node має власний тест-раннер — нічого ставити не треба. Для utility-коду, скриптів і невеликих сервісів
+цього досить; для e2e/UI у треку далі буде Playwright, для великих проєктів — Vitest/Jest. Принципи
+(arrange-act-assert, ізоляція, хуки) однакові всюди.
+
+```ts
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+function applyDiscount(price: number, percent: number): number {
+  if (percent < 0 || percent > 100) throw new RangeError('percent must be 0..100');
+  return Math.round(price * (100 - percent)) / 100;
+}
+
+describe('applyDiscount', () => {
+  it('знижує ціну на відсоток', () => {
+    assert.equal(applyDiscount(200, 25), 150);
+  });
+
+  it('кидає помилку на некоректний відсоток', () => {
+    assert.throws(() => applyDiscount(100, 150), { name: 'RangeError', message: /0\.\.100/ });
+  });
+});
+```
+
+Запуск:
+
+```sh
+node --test                         # знайде файли за стандартними шаблонами
+node --import tsx --test "src/**/*.test.ts"   # TypeScript через tsx
+node --import tsx --test --test-name-pattern="знижує"   # лише тести за назвою
+node --import tsx --test --watch    # перезапуск при змінах
+```
+
+Файли тестів у Node знаходяться за назвою (`*.test.*`, `*-test.*`, `test-*`, теки `test`); для TypeScript
+явно вказуй глоб, як вище, а перелік шаблонів і підтримку `.ts` у твоїй версії перевір у документації.
+
+<Aside type="note" title="Запуск TS">
+Нові версії Node вміють «зрізати» типи самі (type stripping), але підтримка залежить від версії й має
+обмеження (наприклад, не всі конструкції TS). Для щоденної роботи в треку ми лишаємо `tsx` — він
+працює однаково на всіх версіях.
+</Aside>
+
+### `assert/strict`: перевірки
+
+Модуль `node:assert/strict` використовує **суворе** порівняння (без «магії» `==`).
+
+| Що перевіряєш | Метод |
+|---|---|
+| прості значення | `assert.equal(a, b)` |
+| об'єкти/масиви за змістом | `assert.deepEqual(actual, expected)` |
+| істинність | `assert.ok(value)` |
+| помилка | `assert.throws(() => fn(), { name: 'RangeError' })` |
+| відхилений проміс | `await assert.rejects(promise, { name: 'HttpError' })` |
+| успішний проміс | `await assert.doesNotReject(promise)` |
+
+Порядок аргументів: `assert.equal(actual, expected)` — спершу те, що отримали.
+
+### Структура тесту: AAA
+
+```ts
+it('додає учасника до події', () => {
+  // Arrange: підготовка
+  const event = createEvent('Нічний кіномарафон');
+  // Act: дія
+  event.join('member-1');
+  // Assert: перевірка
+  assert.deepEqual(event.members, ['member-1']);
+});
+```
+
+Один тест — одна поведінка. Назва описує **очікування**, а не реалізацію.
+
+### Хуки: before, after, beforeEach, afterEach
+
+```ts
+import { describe, it, before, after } from 'node:test';
+import { createServer, type Server } from 'node:http';
+import { once } from 'node:events';
+
+describe('API мок', () => {
+  let server: Server;
+  let base = '';
+
+  before(async () => {
+    server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+    server.listen(0);
+    await once(server, 'listening');
+    const addr = server.address();
+    base = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+  });
+
+  after(() => { server.close(); });
+
+  it('відповідає 200', async () => {
+    const res = await fetch(`${base}/health`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+  });
+});
+```
+
+`before`/`after` виконуються один раз на `describe`, `beforeEach`/`afterEach` — перед і після **кожного** тесту.
+Це місце для підйому мока (урок 7) і для прибирання (`finally`-логіка уроку 5). Ресурс, що відкрився у `before`, має закритись
+в `after`, інакше процес не завершиться.
+
+### Тести асинхронного коду
+
+Тест може бути `async` — раннер дочекається. **Завжди `await` проміс** усередині тесту, інакше він «пройде»
+раніше, ніж щось перевірить.
+
+```ts
+it('retry повертає результат з третьої спроби', async () => {
+  let calls = 0;
+  const result = await retry(async () => {
+    calls++;
+    if (calls < 3) throw new Error('тимчасово');
+    return 'ok';
+  }, { baseDelayMs: 1 });
+  assert.equal(result, 'ok');
+  assert.equal(calls, 3);
+});
+```
+
+Зверни увагу: `baseDelayMs: 1` — у тесті **не чекаємо реальні секунди**.
+
+### Mock-и: `mock.fn`, `mock.method`, `mock.timers`
+
+**Mock** — підміна залежності, щоб ізолювати те, що тестуєш.
+
+```ts
+import { mock } from 'node:test';
+
+// шпигун-функція: запам'ятовує виклики
+const notify = mock.fn((msg: string) => msg.length);
+notify('привіт');
+assert.equal(notify.mock.callCount(), 1);
+assert.deepEqual(notify.mock.calls[0]?.arguments, ['привіт']);
+
+// підмінити метод існуючого об'єкта
+const svc = { price: () => 100 };
+mock.method(svc, 'price', () => 5);
+assert.equal(svc.price(), 5);
+mock.restoreAll();                  // повернути оригінали
+assert.equal(svc.price(), 100);
+```
+
+Фальшивий час — щоб не чекати:
+
+```ts
+mock.timers.enable({ apis: ['setTimeout'] });
+let fired = false;
+setTimeout(() => { fired = true; }, 1000);
+mock.timers.tick(1000);             // «промотали» 1 с миттєво
+assert.equal(fired, true);
+mock.timers.reset();
+```
+
+Mock-и API та їхня стабільність залежать від версії Node — актуальні сигнатури дивись у документації
+`node:test`.
+
+### Корисні можливості
+
+| Можливість | Як |
+|---|---|
+| пропустити | `it.skip('...', fn)` або `it('...', { skip: 'причина' }, fn)` |
+| лише вибраний | `it.only` разом із `--test-only` |
+| «ще не зроблено» | `it('...', { todo: true }, fn)` |
+| таймаут тесту | `it('...', { timeout: 2000 }, fn)` |
+| покриття | `--experimental-test-coverage` (експериментальна, перевір версію) |
+| звіт для CI | `--test-reporter=...` (перелік репортерів — у документації) |
+
+Раннер повертає **ненульовий exit code**, якщо є провал, — CI розуміє це без додаткових налаштувань
+(урок 8).
+
+### Налагодження: inspector
+
+Замість «лог на кожен крок» — зупинити програму у потрібному місці.
+
+**Спосіб 1: VS Code.** Відкрий термінал **JavaScript Debug Terminal**, постав breakpoint кліком біля номера
+рядка й запусти звичайну команду (`npx tsx script.ts`). Виконання зупиниться на breakpoint: видно змінні,
+стек викликів, можна крокувати (step over / into / out) і виконувати вирази у консолі.
+
+**Спосіб 2: вбудований inspector.**
+
+```sh
+node --inspect-brk --import tsx scripts/wait-for-url.ts http://localhost:3000
+```
+
+`--inspect-brk` зупиняє виконання на першому рядку й чекає на підключення відладчика (VS Code «Attach» або
+`chrome://inspect` у Chrome). `--inspect` просто відкриває порт без зупинки.
+
+**Оператор `debugger;`** у коді зупинить програму, коли відладчик підключено; без нього — нічого не робить.
+
+**Налагодження тесту:**
+
+```sh
+node --inspect-brk --import tsx --test src/config.test.ts
+```
+
+Source maps для TypeScript: `tsx` їх підтримує; для скомпільованого `tsc`-коду додай `--enable-source-maps`,
+щоб стек показував рядки `.ts`, а не `.js`.
+
+### Читати стек помилки
+
+```text
+Error: GET /events/42 → 500
+    at httpJson (src/utils/http.ts:18:11)
+    at async loadEvent (src/events.ts:9:15)
+    at async main (scripts/seed.ts:21:3)
+```
+
+Читай **згори вниз**: перший рядок — де кинули, нижче — хто викликав. Шукай перший рядок **у твоєму коді**
+(не в `node_modules` і не `node:internal`). Додавай контекст при кидку помилок: `new Error('...', { cause: err })`
+зберігає первинну причину — вона виводиться у стеку.
+
+### Логування
+
+`console.log` для швидких перевірок. Для скриптів і сервісів — **структуроване логування**: рівні й поля.
+
+| Рівень | Коли |
+|---|---|
+| `error` | операція провалилась |
+| `warn` | дивно, але працюємо |
+| `info` | важливі віхи («сервер піднято») |
+| `debug` | деталі для розслідування |
+
+Мінімальний власний логер на базі конфіга (урок 4):
+
+```ts
+type Level = 'debug' | 'info' | 'warn' | 'error';
+const order: Record<Level, number> = { debug: 10, info: 20, warn: 30, error: 40 };
+
+export function createLogger(minLevel: Level) {
+  const write = (level: Level, msg: string, fields: Record<string, unknown> = {}): void => {
+    if (order[level] < order[minLevel]) return;
+    const line = JSON.stringify({ time: new Date().toISOString(), level, msg, ...fields });
+    (level === 'error' || level === 'warn' ? console.error : console.log)(line);
+  };
+  return {
+    debug: (msg: string, f?: Record<string, unknown>) => write('debug', msg, f),
+    info: (msg: string, f?: Record<string, unknown>) => write('info', msg, f),
+    warn: (msg: string, f?: Record<string, unknown>) => write('warn', msg, f),
+    error: (msg: string, f?: Record<string, unknown>) => write('error', msg, f),
+  };
+}
+
+const log = createLogger('info');
+log.info('запит', { method: 'GET', url: '/events/42', status: 500, ms: 120 });
+```
+
+Чому JSON: логи можна фільтрувати й шукати (`grep`, `jq`, системи збору логів). Для серйозних проєктів
+беруть бібліотеки (наприклад, `pino`) — але ідея та сама: рівні + поля + без секретів.
+
+**Що логувати при падінні запиту:** метод, URL (без секретів у query), статус, час, ідентифікатор запиту (якщо є
+заголовок на кшталт `x-request-id`), початок тіла відповіді. **Чого не логувати:** токени, паролі, повні
+персональні дані.
+
+### Швидка діагностика без відладчика
+
+```ts
+console.table(members);                      // табличний вивід масиву об'єктів
+console.time('seed'); await seed(); console.timeEnd('seed');   // заміряти час
+console.dir(deepObject, { depth: null });    // вивести вкладений об'єкт повністю
+```
+
+## Типові помилки
+
+1. **Тест без `await`.** Проміс «плаває», тест зелений, перевірка не виконалась. Завжди `await`/`return`.
+2. **Реальні таймаути в тестах.** `retry` з паузами по секунді робить набір повільним. Параметризуй паузи або
+   використай `mock.timers`.
+3. **Фіксований порт мока.** Конфлікти при паралельному запуску; порт `0`.
+4. **Забутий `server.close()`/ресурс у `after`.** Процес тестів не завершується. Закривай усе, що відкрив.
+5. **Тести залежать один від одного.** Другий падає, якщо перший не виконався. Кожен тест готує свій стан.
+6. **Логи без контексту й із секретами.** «Помилка!» нічого не каже; токен у логах CI — інцидент безпеки.
+7. **`assert.equal` для об'єктів.** Порівнює посилання. Використовуй `deepEqual`.
+
+## Документація та ресурси
+
+1. [Node.js API: Test runner](https://nodejs.org/docs/latest/api/test.html) — `describe/it`, хуки, mock-и, CLI-опції.
+2. [Node.js API: Assert](https://nodejs.org/docs/latest/api/assert.html) — усі перевірки, `strict` режим.
+3. [Node.js Learn](https://nodejs.org/en/learn) — розділи про тестування й діагностику (Debugging, Test Runner).
+4. [VS Code: Debugging Node.js](https://code.visualstudio.com/docs/nodejs/nodejs-debugging) — breakpoints,
+   JavaScript Debug Terminal, launch-конфігурації.
+5. [Node.js API: Debugger](https://nodejs.org/docs/latest/api/debugger.html) — `--inspect`, `--inspect-brk`.
+
+## Практика
+
+Тести пиши поруч із кодом у портфоліо (`src/**/*.test.ts`), скрипт `npm test` — з уроку 3.
+
+### 🟢 Розминка: перший набір
+
+Напиши тести для `applyDiscount` (з уроку): 3 позитивні кейси (0 %, 25 %, 100 %) і 2 негативні (-1, 101).
+**Критерій:** `npm test` показує 5 зелених тестів; зламай функцію навмисно — хоча б один тест червоніє з
+зрозумілим повідомленням; тест із поганим відсотком перевіряє **саме** `RangeError`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод `assert` перевіряє, що функція кинула помилку?
+2. Розділ `assert.throws` у документації: другий аргумент може описувати очікувану помилку.
+3. `assert.throws(() => applyDiscount(100, 101), { name: 'RangeError' })`
+
+</details>
+
+### 🟡 Основне: тести для `async`-хелперів
+
+Покрий тестами `mapLimit`, `retry`, `waitFor` з уроку 6.
+**Критерій:** `mapLimit` — перевірено і порядок результатів, і те, що ліміт не перевищено; `retry` — успіх з
+n-ї спроби та вичерпання спроб (помилка прокидається); `waitFor` — успіх і таймаут. Жоден тест не чекає
+більше ~300 мс; набір проходить 10 разів поспіль (`for i in $(seq 10); do npm test; done`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Як перевірити, що одночасно виконується не більше N завдань?
+2. `await assert.rejects(...)` для очікуваних помилок.
+3. Лічильник активних завдань + «пік»; паузи в тестах — одиниці мілісекунд.
+
+</details>
+
+### 🟡 Основне: тест мока й клієнта
+
+Для мока й `httpJson` з уроку 7: `before` піднімає сервер, `after` зупиняє. Покрий: успішну відповідь,
+`404` → `HttpError`, невалідне тіло → помилка валідації, `503` → `retry` спрацьовує.
+**Критерій:** тести ізольовані (кожен будує потрібний стан), після прогону процес завершується сам (без
+таймаута), порт не фіксований.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому процес може не завершитись після тестів?
+2. Хуки `before`/`after` у документації `node:test`.
+3. Адресу сервера зберігай у змінній, яку заповнює `before`.
+
+</details>
+
+### 🟡 Основне: логер
+
+Зроби `src/utils/logger.ts` (за зразком з уроку, рівень — з конфіга) і підключи його в `wait-for-url.ts`. Напиши
+тест: на рівні `warn` повідомлення `info` не виводяться; токен не потрапляє у вивід.
+**Критерій:** тест перехоплює вивід (підмінивши `console.log` через `mock.method`) і підтверджує обидві умови.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як перехопити `console.log` у тесті?
+2. `mock.method(console, 'log', ...)` і `mock.restoreAll()`.
+3. Передбач функцію маскування полів на кшталт `redact`.
+
+</details>
+
+### 🔴 Виклик: ловимо баг відладчиком
+
+Навмисно внеси в `mapLimit` помилку (наприклад, неправильний індекс у `results[index]`). Знайди її **не логами**, а
+breakpoint-ом: VS Code або `--inspect-brk`. Запиши, що показав відладчик (значення змінних на кроках).
+**Критерій:** у `NOTES.md` — скріншот/опис сесії дебагу й різниця між «bug» і «fix»; тест, який ловить цю помилку,
+доданий у набір (regression test).
+
+<details>
+<summary>Підказки</summary>
+
+1. На якому рядку варто зупинитись, щоб побачити неправильний індекс?
+2. Документація VS Code про breakpoints і «Variables»/«Watch».
+3. Спершу напиши тест, що падає; потім дебаж.
+
+</details>
+
+### У портфоліо
+
+- Тести `*.test.ts` для `async`-хелперів, `loadConfig`, `httpJson`, мока; `npm test` у CI-готовому вигляді.
+- `src/utils/logger.ts` + розділ у README «Як налагоджувати» (inspector, VS Code).
+
+## Самоперевірка
+
+<details>
+<summary>Чому тест `async` без `await` небезпечний?</summary>
+
+Проміс не дочекаються, тест завершиться «успішно» до перевірки: хибна впевненість.
+
+</details>
+
+<details>
+<summary>Чим `deepEqual` відрізняється від `equal`?</summary>
+
+`equal` — порівняння значень/посилань (суворе); `deepEqual` — порівняння структури об'єктів і масивів.
+
+</details>
+
+<details>
+<summary>Для чого `before`/`after`, а для чого `beforeEach`/`afterEach`?</summary>
+
+Перші — один раз на набір; другі — перед і після кожного тесту.
+
+</details>
+
+<details>
+<summary>Навіщо `mock.timers`?</summary>
+
+Щоб не чекати реальний час: «перемотувати» таймери миттєво й тестувати детермінованo.
+
+</details>
+
+<details>
+<summary>Чим `--inspect-brk` відрізняється від `--inspect`?</summary>
+
+`--inspect-brk` зупиняє виконання на першому рядку, чекаючи відладчика; `--inspect` лише відкриває порт.
+
+</details>
+
+<details>
+<summary>Що має бути в корисному логу про провал запиту?</summary>
+
+Метод, URL, статус, час, id запиту, початок тіла; без секретів і зайвих персональних даних.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Яким раннером ти тестуєш утиліти без зайвих залежностей?** Вбудований `node:test` + `node:assert/strict`.
+2. **Як налагодити Node-скрипт?** Breakpoints у VS Code або `--inspect-brk` і підключення DevTools.
+3. **Чим mock відрізняється від spy/stub?** Spy запам'ятовує виклики; stub підміняє поведінку; mock інколи
+   поєднує обидва з перевірками очікувань.
+4. **Як зробити тести з таймерами швидкими й стабільними?** Фейкові таймери або параметризовані затримки.
+5. **Що таке структуроване логування й навіщо?** JSON-рядки з рівнем і полями: легше фільтрувати й агрегувати.
+6. **Як розслідуєш падіння тесту, що не відтворюється локально?** Артефакти й логи, контекст запиту, порівняння
+   середовищ, відтворення в тих самих умовах.
+7. **Пастка:** «Тест зелений, значить код працює». Не обов'язково: тест міг не виконати перевірку (без `await`) або
+   перевіряти не те.
+8. **Пастка:** «`assert.equal({a:1}, {a:1})` пройде». У strict-режимі ні: різні посилання; потрібен `deepEqual`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Which runner do you use for utilities with no extra dependencies?** The built-in `node:test` with `node:assert/strict`.
+2. **How do you debug a Node script?** Breakpoints in VS Code, or `--inspect-brk` and attach DevTools.
+3. **Spy vs stub vs mock?** A spy records calls, a stub replaces behavior, a mock combines them with expectations.
+4. **How do you keep tests with timers fast and stable?** Fake timers or injectable delays, never real waits.
+5. **What is structured logging and why?** JSON lines with level and fields: filterable, searchable, aggregatable.
+6. **How do you investigate a CI-only failure?** Artifacts and logs, request context, environment diff, reproduce under the same conditions.
+7. **Trap: "A green test means the code works."** Not necessarily: a missing `await` or a wrong assertion can make it pass vacuously.
+8. **Trap: "`assert.equal({a:1}, {a:1})` passes."** Under strict mode it fails (different references); use `deepEqual`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Запустити тести | CLI | `node --import tsx --test "src/**/*.test.ts"` |
+| Лише за назвою | `--test-name-pattern` | `--test-name-pattern="retry"` |
+| Набір / тест | `describe` / `it` | `describe('x', () => { it('y', ...) })` |
+| Хуки | `before`, `after`, `beforeEach`, `afterEach` | `after(() => server.close())` |
+| Значення | `assert.equal` | `assert.equal(a, 1)` |
+| Структура | `assert.deepEqual` | `assert.deepEqual(a, { id: 1 })` |
+| Помилка | `assert.throws` / `rejects` | `await assert.rejects(p, { name: 'HttpError' })` |
+| Шпигун | `mock.fn` | `const f = mock.fn(); f.mock.callCount()` |
+| Підміна часу | `mock.timers` | `mock.timers.enable({ apis: ['setTimeout'] })` |
+| Дебаг | inspector | `node --inspect-brk --import tsx file.ts` |
+| Контекст помилки | `cause` | `new Error('msg', { cause: err })` |
+
+**Золоті правила:**
+
+1. Один тест — одна поведінка; завжди `await`; жодних реальних секунд у unit-тестах.
+2. Що відкрив у `before` — закрий в `after`.
+3. Логи: рівень + поля + ніяких секретів.
+
+<LessonProgress module="t02-nodejs" lesson="09-test-runner-debug" />

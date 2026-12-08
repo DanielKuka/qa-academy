@@ -1,0 +1,421 @@
+---
+title: "Конфіги під середовища: dev, staging, ci"
+description: "Ти зробиш типізований конфіг, що перемикає середовище одним параметром TEST_ENV і падає зрозумілою помилкою, якщо чогось бракує."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Архітектура: шари](/track/t07-own-framework/01-architecture-layers/) · [Змінні оточення й конфіги](/track/t02-nodejs/04-env-config/) · [Валідація на межі системи: zod](/track/t01-typescript/11-runtime-validation/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Хтось запустив «прибирання тестових даних» з `.env`, у якому лежала адреса **staging**-бази. Тести чесно видалили чужі записи. Ніхто не хотів цього, просто один рядок у конфігу вказував не туди.
+- Тести зелені локально й червоні в CI, бо в CI `baseURL` інший, а таймаути ті самі, що й на ноутбуці. Година дебагу — а причина в конфігу.
+- Забули виставити змінну, і тест тихо ходить на `undefined/events`. Помилка з'являється лише на 12-й хвилині прогону.
+
+Конфіг — це перше, що має бути **явним, типізованим і перевіреним на старті**. Тоді «не туди» неможливо, а помилки конфігурації видно за секунду.
+
+## Концепція
+
+### Що саме змінюється між середовищами
+
+| Параметр | dev (твій комп'ютер) | ci (контейнери в пайплайні) | staging (спільне) |
+|---|---|---|---|
+| URL застосунку | `http://localhost:3000` | з сервісу в пайплайні | спільний URL |
+| URL API | `http://localhost:3001` | те саме | спільний URL |
+| База даних | локальна `club_test` | тимчасова | **зазвичай недоступна напряму** |
+| Ретраї | 0 | 2 | 1 |
+| Дозволено руйнівні операції з БД | так | так | **ні** |
+| Звіт | `list` | `list` + Allure | `list` + Allure |
+
+Звідси ідея: частина параметрів — **не секрет і однакова для всіх** (таймаути, прапорці) — живе в коді; частина — **секрет** (паролі, токени) — приходить зі змінних оточення; частина — адреси — може мати значення за замовчуванням і перекриватись змінною.
+
+### Пріоритет джерел
+
+```text
+змінна оточення (найвищий)  >  опис середовища в коді  >  значення за замовчуванням
+```
+
+Це дає одночасно зручність (`TEST_ENV=staging npm test`) і гнучкість (CI підставляє свою адресу без змін коду).
+
+### Крок 1. Опис середовищ
+
+Один файл — єдине джерело правди про середовища:
+
+```ts
+// src/config/environments.ts
+export const ENV_NAMES = ['dev', 'staging', 'ci'] as const;
+export type EnvName = (typeof ENV_NAMES)[number];
+
+export interface EnvironmentSettings {
+  webUrl: string;
+  apiUrl: string;
+  retries: number;
+  workers: number | undefined;
+  /** Чи можна чистити й сидити БД з тестів. */
+  allowDestructiveDb: boolean;
+}
+
+export const environments: Record<EnvName, EnvironmentSettings> = {
+  dev: {
+    webUrl: 'http://localhost:3000',
+    apiUrl: 'http://localhost:3001',
+    retries: 0,
+    workers: undefined,
+    allowDestructiveDb: true,
+  },
+  ci: {
+    webUrl: 'http://localhost:3000',
+    apiUrl: 'http://localhost:3001',
+    retries: 2,
+    workers: 2,
+    allowDestructiveDb: true,
+  },
+  staging: {
+    webUrl: 'https://staging.club.example.test',
+    apiUrl: 'https://api.staging.club.example.test',
+    retries: 1,
+    workers: 2,
+    allowDestructiveDb: false,
+  },
+};
+```
+
+Що тут важливо:
+
+- `Record<EnvName, EnvironmentSettings>` змусить TypeScript **вимагати** всі середовища: додав `'qa'` до `ENV_NAMES` — компілятор підкаже, що опису немає.
+- `as const` + `typeof ENV_NAMES[number]` дає union-тип зі списку без дублювання (див. [Types, unions і literal types](/track/t01-typescript/02-basic-types/)).
+- Домени `*.example.test` — заглушки. Свої реальні адреси не коміть, якщо вони приватні; став їх у змінні.
+
+### Крок 2. Секрети і змінні: схема zod
+
+Усе, що приходить ззовні (`process.env`) — це `string | undefined`. Перевіряємо **на межі** схемою:
+
+```ts
+// src/config/index.ts
+import { z } from 'zod';
+import { ENV_NAMES, environments, type EnvironmentSettings } from './environments';
+
+const envSchema = z.object({
+  TEST_ENV: z.enum(ENV_NAMES).default('dev'),
+  WEB_URL: z.string().url().optional(),
+  API_URL: z.string().url().optional(),
+  DATABASE_URL: z.string().min(1),
+  TEST_USER_EMAIL: z.string().email(),
+  TEST_USER_PASSWORD: z.string().min(1),
+});
+
+export interface FrameworkConfig extends EnvironmentSettings {
+  envName: (typeof ENV_NAMES)[number];
+  databaseUrl: string;
+  user: { email: string; password: string };
+}
+
+export function loadConfig(source: NodeJS.ProcessEnv = process.env): FrameworkConfig {
+  const parsed = envSchema.safeParse(source);
+  if (!parsed.success) {
+    const lines = parsed.error.issues.map((i) => `  - ${i.path.join('.')}: ${i.message}`);
+    throw new Error(`Invalid test configuration:\n${lines.join('\n')}\nSee .env.example`);
+  }
+  const env = parsed.data;
+  const base = environments[env.TEST_ENV];
+
+  return {
+    ...base,
+    envName: env.TEST_ENV,
+    webUrl: env.WEB_URL ?? base.webUrl,
+    apiUrl: env.API_URL ?? base.apiUrl,
+    databaseUrl: env.DATABASE_URL,
+    user: { email: env.TEST_USER_EMAIL, password: env.TEST_USER_PASSWORD },
+  };
+}
+```
+
+Що відбувається:
+
+1. `safeParse` не кидає виняток, а повертає результат. Ми самі формуємо зрозуміле повідомлення «що саме не так».
+2. Тип `FrameworkConfig` — наш контракт. Решта коду бачить **вже перевірений** об'єкт, а не `string | undefined`.
+3. `source` за замовчуванням — `process.env`, але в unit-тестах ти передаєш свій об'єкт. Це робить функцію чистою і тестованою.
+4. Пріоритет реалізовано операторами `??`: змінна → опис середовища.
+
+<Aside type="note" title="Версія zod">
+Метод `safeParse` і `error.issues` є і в zod 3, і в zod 4. Окремі допоміжні функції (форматування помилок, `z.url()`) відрізняються між версіями — якщо щось не компілюється, звірся з документацією своєї версії.
+</Aside>
+
+### Крок 3. Завантаження `.env` і ледача ініціалізація
+
+Для локальної роботи значення беруться з файлу `.env`, який **не коміториться**; у репозиторії лежить `.env.example` з назвами змінних і заглушками:
+
+```dotenv
+# .env.example
+TEST_ENV=dev
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/club_test
+TEST_USER_EMAIL=member@example.test
+TEST_USER_PASSWORD=change-me
+```
+
+Завантажити файл можна в `playwright.config.ts` (бібліотека `dotenv`) або вбудованим механізмом Node (`node --env-file`, див. [урок про env](/track/t02-nodejs/04-env-config/)). Приклад із `dotenv`:
+
+```ts
+// playwright.config.ts
+import 'dotenv/config';
+import { defineConfig } from '@playwright/test';
+import { loadConfig } from './src/config';
+
+const config = loadConfig();
+
+export default defineConfig({
+  testDir: './tests',
+  retries: config.retries,
+  workers: config.workers,
+  use: { baseURL: config.webUrl },
+});
+```
+
+Тепер **перемикання середовища — один параметр**:
+
+```sh
+TEST_ENV=staging npm test       # macOS / Linux
+```
+
+На Windows (PowerShell): `$env:TEST_ENV="staging"; npm test`. Щоб не думати про відмінності, додай `cross-env` або npm-скрипти: `"test:staging": "cross-env TEST_ENV=staging playwright test"`.
+
+А в тестах конфіг приходить **через fixture**, а не імпортується де попало:
+
+```ts
+// src/fixtures/index.ts (фрагмент)
+import { test as base } from '@playwright/test';
+import { loadConfig, type FrameworkConfig } from '../config';
+
+export const test = base.extend<{ config: FrameworkConfig }>({
+  config: async ({}, use) => {
+    await use(loadConfig());
+  },
+});
+```
+
+(Порожній `{}` у першому аргументі — вимога Playwright до fixture без залежностей; ESLint може ремствувати, повернемось у уроці про lint.)
+
+### Крок 4. Захисні перемикачі
+
+Прапорець `allowDestructiveDb` — приклад **запобіжника**. Шар БД перевірятиме його перед будь-яким `DELETE`/`TRUNCATE`:
+
+```ts
+export function assertDestructiveAllowed(config: FrameworkConfig): void {
+  if (!config.allowDestructiveDb) {
+    throw new Error(`Destructive DB operations are disabled for "${config.envName}"`);
+  }
+}
+```
+
+Хороше правило: небезпечну дію **забороняй за замовчуванням** і вмикай лише для середовищ, де це безпечно.
+
+### Крок 5. Як тестувати сам конфіг
+
+Конфіг — код. Невеликі unit-тести (у `tests/unit/config.spec.ts`) ловлять регресії:
+
+```ts
+import { test, expect } from '@playwright/test';
+import { loadConfig } from '../../src/config';
+
+const base = {
+  DATABASE_URL: 'postgres://u:p@localhost:5432/club_test',
+  TEST_USER_EMAIL: 'member@example.test',
+  TEST_USER_PASSWORD: 'x',
+};
+
+test('defaults to dev', () => {
+  expect(loadConfig(base).envName).toBe('dev');
+});
+
+test('API_URL overrides environment', () => {
+  const cfg = loadConfig({ ...base, API_URL: 'http://other.test' });
+  expect(cfg.apiUrl).toBe('http://other.test');
+});
+
+test('missing DATABASE_URL gives a readable error', () => {
+  expect(() => loadConfig({ TEST_USER_EMAIL: 'a@b.test' })).toThrow(/DATABASE_URL/);
+});
+```
+
+Це швидкі тести без браузера й мережі — запускаються за мілісекунди.
+
+## Типові помилки
+
+1. **`process.env.X` розкидано по всьому коду.** Кожне місце має власне значення за замовчуванням, і вони розходяться. Рішення: `process.env` читається **лише** у `src/config`.
+2. **Конфіг читається на імпорті модуля.** Тест, що перевіряє «без змінної падає», неможливо написати. Рішення: функція `loadConfig(source)`, яка викликається явно.
+3. **Секрети в `environments.ts`.** Пароль «тільки для dev» потрапляє в публічний репозиторій. Рішення: секрети лише з env; у коді — тільки несекретні налаштування.
+4. **`TEST_ENV=stagin` (друкарська помилка) мовчки дає dev.** Рішення: `z.enum` падає, якщо значення не зі списку. Тільки *відсутня* змінна отримує значення за замовчуванням.
+5. **Руйнівні операції без запобіжника.** `cleanup` працює проти будь-якої БД. Рішення: `allowDestructiveDb` і додаткова перевірка імені бази (урок про БД).
+6. **`.env` закомічено.** Рішення: `.env` у `.gitignore`, у репо лише `.env.example`. Якщо секрет потрапив в історію — вважай його скомпрометованим і заміни.
+
+## Документація та ресурси
+
+- [Playwright: Test configuration](https://playwright.dev/docs/test-configuration) — `use`, `retries`, `workers`, `projects`; які опції можна задавати на рівні конфіга.
+- [Playwright: Test use options](https://playwright.dev/docs/test-use-options) — де задається `baseURL` та інше.
+- [zod: документація](https://zod.dev/) — розділ про `safeParse`, `enum`, `default`, `optional`.
+- [Node.js: process.env](https://nodejs.org/api/process.html#processenv) — що таке `process.env` і чому всі значення — рядки.
+- [The Twelve-Factor App: Config](https://12factor.net/config) — класичне обґрунтування «конфіг у змінних оточення».
+
+## Практика
+
+### 🟢 Розминка: опис середовищ
+
+**Що зробити.** Створи `src/config/environments.ts` з `dev`, `ci`, `staging` (як вище, адреси — заглушки або твої локальні).
+
+**Критерій готовності.** `npm run typecheck` проходить. Додай тимчасово `'qa'` у `ENV_NAMES` — компілятор повинен показати помилку про відсутній опис; прибери зміну.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який тип ключів у `Record` змусить компілятор вимагати кожне середовище?
+2. TS Handbook: розділ про `as const` та indexed access types (`typeof X[number]`).
+3. `export type EnvName = (typeof ENV_NAMES)[number];`
+
+</details>
+
+### 🟡 Основне: `loadConfig` і `.env.example`
+
+**Що зробити.** Реалізуй `src/config/index.ts` зі схемою zod, пріоритетом «змінна > середовище > дефолт» і зрозумілим повідомленням про помилку. Додай `.env.example`, `.env` у `.gitignore`. Підключи конфіг у `playwright.config.ts` (`baseURL`, `retries`, `workers`) і fixture `config`.
+
+**Критерій готовності.**
+- `npm test` з валідним `.env` працює.
+- Видали `DATABASE_URL` — запуск падає **до** першого тесту з повідомленням, що називає змінну.
+- `TEST_ENV=staging npx playwright test --list` показує інші налаштування (наприклад, виведи `config.envName` у `console.log` у конфігу тимчасово).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що повертає `safeParse` у разі помилки і де в результаті лежить перелік проблем?
+2. Zod: `z.enum`, `.default()`, `.optional()`.
+3. `const lines = parsed.error.issues.map((i) => i.path.join('.') + ': ' + i.message);`
+
+</details>
+
+### 🟡 Основне: unit-тести конфіга
+
+**Що зробити.** Напиши 4–5 тестів у `tests/unit/config.spec.ts`: дефолт, перекриття URL, невідоме середовище, відсутній обов'язковий параметр, `staging` має `allowDestructiveDb === false`.
+
+**Критерій готовності.** `npx playwright test tests/unit` зелений і виконується менше секунди; якщо зламати пріоритет (поміняти місцями `??`), мінімум один тест червоніє.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому `loadConfig` приймає аргумент, а не читає `process.env` напряму?
+2. Як перевірити, що функція кидає виняток, у `expect`?
+3. `expect(() => loadConfig({ ...base, TEST_ENV: 'qa' })).toThrow();` — зверни увагу на типи: `NodeJS.ProcessEnv` приймає рядки.
+
+</details>
+
+### 🔴 Виклик: захист від «не тієї бази»
+
+**Що зробити.** Додай до схеми перевірку: якщо `TEST_ENV` — `staging`, а `DATABASE_URL` не задано або вказує на хост, не з білого списку, конфіг має кинути помилку з поясненням. Також функція `assertDestructiveAllowed` має бути покрита тестами.
+
+**Критерій готовності.** Тести доводять обидві гілки; ти можеш пояснити, чому перевірка стоїть у конфігу, а не в коді очищення.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що, окрім самого прапорця, можна дізнатись з `DATABASE_URL`?
+2. Zod: `.superRefine` або `.refine` на всій схемі; MDN: клас `URL`.
+3. `const host = new URL(env.DATABASE_URL).hostname;`
+
+</details>
+
+### У портфоліо
+
+- `src/config/` (середовища + `loadConfig`) і `.env.example`.
+- `tests/unit/config.spec.ts`.
+- Розділ «Configuration» в `docs/architecture-notes.md`: таблиця змінних, пріоритет джерел, як перемкнути середовище.
+
+## Самоперевірка
+
+<details>
+<summary>Чому `loadConfig` приймає `source` замість читання `process.env`?</summary>
+
+Так функцію легко тестувати: передаєш довільний об'єкт, нічого не змінюючи в процесі. Це чиста функція, а не прихована залежність від глобального стану.
+
+</details>
+
+<details>
+<summary>Що буде, якщо `TEST_ENV` має значення, якого немає у списку?</summary>
+
+`z.enum` не пройде перевірку, і конфіг кине помилку з описом. Значення за замовчуванням застосовується лише коли змінної немає взагалі.
+
+</details>
+
+<details>
+<summary>Який пріоритет джерел і чому саме такий?</summary>
+
+Змінна оточення, потім опис середовища в коді, потім дефолт. CI й розробник можуть перекрити адресу без зміни коду, а за відсутності змінної працює розумне значення.
+
+</details>
+
+<details>
+<summary>Навіщо `Record<EnvName, EnvironmentSettings>`, а не простий об'єкт?</summary>
+
+Компілятор вимагає опис для **кожного** середовища зі списку: забути одне не вдасться.
+
+</details>
+
+<details>
+<summary>Чому секрети не лежать в `environments.ts`?</summary>
+
+Файл потрапляє в репозиторій, а історія git зберігає все. Секрети приходять зі змінних оточення або сховища секретів.
+
+</details>
+
+<details>
+<summary>Для чого прапорець `allowDestructiveDb`?</summary>
+
+Це запобіжник: небезпечні операції з БД дозволені лише там, де це свідомо ввімкнено, тож помилка в конфігурації не знищить спільні дані.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як у твоєму фреймворку перемикаються середовища?** Параметр `TEST_ENV` вибирає опис із типізованого `Record`; адреси можна перекрити змінними; секрети тільки з env.
+2. **Чому конфіг валідується на старті?** Щоб помилка була миттєвою й зрозумілою (fail fast), а не посеред прогону.
+3. **Як ти зберігаєш секрети для тестів?** Локально `.env` поза git, у CI — secrets пайплайна; у коді тільки назви змінних.
+4. **Як не дати тестам зачепити спільну базу?** Прапорець дозволу руйнівних операцій, перевірка хоста/імені бази, окрема тестова БД.
+5. **Де зберігати значення за замовчуванням?** У описі середовища в коді (несекретні), а не розкидані по тестах.
+6. **Пастка: «Чи можна просто читати `process.env.API_URL` у кожному тесті?»** Технічно так, але значення за замовчуванням і валідація розповзуться, помилку не видно до виклику, а тип — `string | undefined` скрізь.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you switch environments in your framework?** A `TEST_ENV` variable selects a typed settings object; URLs can be overridden by env vars; secrets only come from the environment.
+2. **Why validate config at startup?** To fail fast with a readable message instead of in the middle of a run.
+3. **How do you handle test secrets?** A git-ignored `.env` locally, pipeline secrets in CI; the code only knows variable names.
+4. **How do you stop tests from touching a shared database?** A destructive-operations flag, a check of the DB host or name, and a dedicated test database.
+5. **Where do defaults live?** In the typed environment description in code (non-secret values), not scattered across tests.
+6. **Trap: "Can't tests just read `process.env.API_URL` directly?"** They can, but defaults and validation spread everywhere, a missing value is found late, and every usage is typed `string | undefined`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Перемкнути середовище | змінна `TEST_ENV` | `TEST_ENV=staging npm test` |
+| Перекрити адресу | змінна `API_URL` | `API_URL=http://x.test npm test` |
+| Перевірити env | zod `safeParse` | `envSchema.safeParse(process.env)` |
+| Тип з переліку | `as const` + індекс | `(typeof NAMES)[number]` |
+| Вимагати всі ключі | `Record<Union, T>` | `Record<EnvName, Settings>` |
+| Windows-сумісна змінна | `cross-env` | `cross-env TEST_ENV=ci playwright test` |
+
+**Золоті правила**
+
+1. `process.env` читається в одному місці — `src/config`.
+2. Конфіг перевіряється на старті, помилка називає змінну.
+3. Небезпечне вимкнено за замовчуванням і вмикається явно.
+
+<LessonProgress module="t07-own-framework" lesson="02-config-environments" />

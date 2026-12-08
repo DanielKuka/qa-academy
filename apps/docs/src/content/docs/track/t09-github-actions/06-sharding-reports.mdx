@@ -1,0 +1,382 @@
+---
+title: "Шардинг Playwright і публікація звітів (Pages)"
+description: "Ти ділиш прогін Playwright на shard-и, зливаєш їхні звіти в один і публікуєш його на GitHub Pages."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Сервіси в CI: PostgreSQL як service, Compose у пайплайні](/track/t09-github-actions/05-services-ci/) · [Кеш і артефакти](/track/t09-github-actions/03-cache-artifacts/) · [Шардинг і паралельні джоби](/modules/11-ci-cd/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Набір із 400 UI-тестів іде 40 хвилин. Розробники перестали чекати на нього перед злиттям, а значить, набір більше
+не виконує своєї ролі. Збільшувати `workers` на одній машині — доходить межа CPU й пам'яті runner-а.
+
+**Шардинг (sharding)** ділить набір на частини й запускає кожну на **окремій машині**. Чотири shard-и по
+10 хвилин замість одного на 40. Побічний ефект: тепер у тебе **чотири** окремі звіти. Ніхто не хоче відкривати
+чотири zip-и, тож їх треба злити в один і опублікувати за посиланням, яке можна кинути в чат команди.
+
+## Концепція
+
+### Workers і shards: різні рівні паралелізму
+
+| | Що | Де |
+|---|---|---|
+| **workers** | паралельні процеси браузера | **в межах однієї машини** |
+| **shards** | частини набору | **на різних машинах** (jobs) |
+
+Спершу виміряй, чи не вистачає виставити `workers` під кількість ядер runner-а. Shard-и мають сенс, коли одна машина
+вже вичерпана. Зверни увагу: кожен shard платить «податок» (checkout, `npm ci`, браузери), тож 20 shard-ів для набору в
+3 хвилини — марнотратство.
+
+### Прапорець `--shard`
+
+Playwright вміє розділити тести сам:
+
+```sh
+npx playwright test --shard=1/4
+npx playwright test --shard=2/4
+```
+
+`--shard=X/N` запускає X-ту частину з N. Тести розподіляються між частинами детерміновано, тож сума всіх N прогонів
+= повний набір. Деталі розподілу (за файлами чи за тестами залежно від налаштувань) дивись на сторінці
+Playwright Sharding.
+
+### Шардинг у workflow: матриця з номерами
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shardIndex: [1, 2, 3, 4]
+        shardTotal: [4]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Run tests (shard ${{ matrix.shardIndex }}/${{ matrix.shardTotal }})
+        run: npx playwright test --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: blob-report-${{ matrix.shardIndex }}
+          path: blob-report/
+          retention-days: 7
+```
+
+Матриця з `shardIndex: [1,2,3,4]` створює чотири jobs. `shardTotal` тримаємо окремо, щоб число «4» було в одному
+місці. `fail-fast: false` — щоб падіння одного shard-а не ховало решту.
+
+Назву артефакта робимо унікальною (`blob-report-1`, …), як у попередніх уроках.
+
+### Blob reporter: звіт, який можна злити
+
+Звичайний HTML-звіт — це готова сторінка для одного прогону; злити кілька таких неможливо. Для shard-ів Playwright
+має **blob reporter**: компактний «сирий» формат, який потім об'єднується. У `playwright.config.ts`:
+
+```ts
+import { defineConfig } from '@playwright/test';
+
+export default defineConfig({
+  reporter: process.env.CI ? 'blob' : 'html',
+  retries: process.env.CI ? 1 : 0,
+});
+```
+
+У CI (змінна `CI` виставлена автоматично) звіт пишеться як blob у теку `blob-report/`, а локально — як
+звичайний HTML. Перевір на сторінці Playwright «Reporters», як налаштувати blob для твоєї версії.
+
+### Злиття: окремий job `merge-reports`
+
+```yaml
+  merge-reports:
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+
+      - uses: actions/download-artifact@v4     # версію дивись у Marketplace
+        with:
+          path: all-blob-reports
+          pattern: blob-report-*
+          merge-multiple: true
+
+      - run: npx playwright merge-reports --reporter html ./all-blob-reports
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 14
+```
+
+Ключове:
+
+- `needs: test` + `if: ${{ !cancelled() }}` — злиття запускається **навіть коли shard-и впали**, інакше саме звіт про
+  падіння ніхто не побачить;
+- `pattern: blob-report-*` і `merge-multiple: true` — зібрати всі shard-артефакти в одну теку;
+- `npx playwright merge-reports --reporter html ./all-blob-reports` — об'єднує blob-и в один HTML-звіт.
+
+Результат: один артефакт `playwright-report` замість чотирьох.
+
+### Публікація на GitHub Pages
+
+Артефакт — це zip, який треба качати. **GitHub Pages** дає звіту постійне посилання. Для цього в налаштуваннях
+репозиторію (Settings → Pages) обираємо джерелом **GitHub Actions**, а workflow публікує сторінку. Каркас — такий самий,
+як у `ci.yml` цього репозиторію (там публікується сайт курсу):
+
+```yaml
+  publish-report:
+    needs: merge-reports
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: playwright-report
+          path: site/
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/
+      - id: deployment
+        uses: actions/deploy-pages@v5
+```
+
+Що відбувається: беремо готовий HTML-звіт, пакуємо як Pages-артефакт, `deploy-pages` публікує. Версії
+actions подано як приклад (див. `ci.yml` цього репозиторію), актуальні дивись у Marketplace.
+
+Важливі обмеження:
+
+- публікуй **лише з `main`** (умова вище): PR не мають права перезаписувати публічний звіт;
+- сторінка Pages **публічна** для публічного репозиторію. У звіті не повинно бути секретів і персональних даних:
+  трейси й скриншоти можуть їх містити. Для звітів за PR краще залишати артефакт;
+- Pages показує лише **одну**, останню версію. Історію прогонів тримають окремо (наприклад, Allure з історією;
+  детальніше про історію дивись у документації Allure).
+
+### Allure на Pages: загальна схема
+
+Playwright вміє писати результати для Allure через відповідний reporter-пакунок (`allure-playwright`; **перевір
+актуальне підключення й версії в документації Allure для твоєї версії**). Схема така сама, як для blob-звіту:
+
+1. кожен shard пише `allure-results/` і вивантажує його артефактом (унікальне ім'я);
+2. job злиття збирає всі `allure-results-*` в одну теку;
+3. генеруєш звіт (`allure generate` з пакета Allure; синтаксис залежить від мажорної версії);
+4. публікуєш результат на Pages так само, як вище.
+
+Головна ідея: **збирати результати → зливати → генерувати → публікувати**. Інструмент звіту можна змінити, пайплайн лишається.
+
+### Чи справді shard-и прискорили?
+
+Дивись на **найповільніший shard**: загальний час = час найдовшого shard-а + merge. Якщо shard 3 вдвічі довший за інші, то
+розподіл нерівномірний (кілька важких файлів в одному shard-і). Тоді допомагає розбити важкі файли або
+перерозподілити тести. Бонус: у шардингу краще, щоб тести були **незалежними**: порядок і сусіди не мають значення (це і є
+вимога до хороших тестів із попередніх модулів).
+
+## Типові помилки
+
+1. **Звичайний `html` reporter у shard-ах** → чотири окремі звіти, які не злити. Використовуй `blob` у CI.
+2. **Однакове ім'я артефакта в shard-ах** → конфлікт імен. `blob-report-${{ matrix.shardIndex }}`.
+3. **`merge-reports` без `if: ${{ !cancelled() }}`** → при падінні shard-ів злиття пропускається, і звіт не з'являється саме тоді, коли потрібен.
+4. **`fail-fast: true` за замовчуванням** → при падінні одного shard-а інші скасовуються, а звіт неповний.
+5. **Публікація звіту з PR на Pages** → будь-який PR міг би підмінити публічний звіт. Публікуй лише з `main`.
+6. **Забули, що тести мають бути незалежними** → у шардингу тест, який залежить від попереднього, падає «випадково».
+   Виправляй залежність, а не кількість shard-ів.
+
+## Документація та ресурси
+
+1. [Playwright: Sharding](https://playwright.dev/docs/test-sharding) — прапорець `--shard`, blob reporter, приклад workflow зі злиттям.
+2. [Playwright: Reporters](https://playwright.dev/docs/test-reporters) — `blob`, `html` та інші.
+3. [Playwright: Continuous Integration](https://playwright.dev/docs/ci) — рекомендації щодо CI і workers.
+4. [GitHub Pages: custom workflows](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages) —
+   публікація через Actions (якщо сторінка переїхала, шукай «Using custom workflows with GitHub Pages»).
+5. [Allure Report: документація](https://allurereport.org/docs/) — підключення до Playwright й генерація (дивись версію).
+
+## Практика
+
+Працюй у портфоліо-репозиторії ([Портфоліо-проєкт](/track/portfolio/)). Для вправ потрібен принаймні десяток-півтора UI/API
+тестів Playwright; якщо їх мало, створи кілька дрібних у `playground/`.
+
+### 🟢 Розминка: ручний shard
+
+Запусти локально `npx playwright test --shard=1/3`, `--shard=2/3`, `--shard=3/3` з `--list` (якщо використовуєш
+`--list`, тести не виконуються, а лише перелічуються).
+
+**Критерій готовності:** три списки не перетинаються, а разом дають повний перелік тестів.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як порахувати, що сума трьох частин = усе?
+2. Сторінка Playwright Sharding.
+3. Команда `npx playwright test --list --shard=1/3` лише друкує перелік.
+
+</details>
+
+### 🟡 Основне: shard-матриця з blob-звітами
+
+Зроби workflow `full-run.yml`: матриця з 4 shard-ів, blob reporter у CI, артефакти `blob-report-N`.
+
+**Критерій готовності:** у запуску чотири jobs і чотири артефакти `blob-report-1…4`; кожен job запускає лише свою частину
+тестів (видно в лозі).
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки job дізнається свій номер shard-а?
+2. Документація Playwright Sharding, розділ про GitHub Actions.
+3. Матриця `shardIndex: [1,2,3,4]`, команда з `--shard=${{ matrix.shardIndex }}/4`.
+
+</details>
+
+### 🟡 Основне: злий звіти
+
+Додай job `merge-reports` (з `needs` і `!cancelled()`), що завантажує всі blob-артефакти, виконує `merge-reports` і вивантажує один
+`playwright-report`.
+
+**Критерій готовності:** навмисно зламай один тест; shard-job червоний, але артефакт `playwright-report` усе одно є, а в
+ньому HTML-звіт показує всі тести з усіх shard-ів, із падінням.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що станеться з job-ом, що `needs` червоний job, без умови `if`?
+2. `download-artifact`: параметри `pattern` та `merge-multiple`.
+3. `npx playwright merge-reports --reporter html ./all-blob-reports`.
+
+</details>
+
+### 🟡 Основне: публікація на Pages
+
+Увімкни Pages (джерело: GitHub Actions) і додай job публікації, що працює лише на `main`.
+
+**Критерій готовності:** після злиття в `main` у Environments → github-pages з'являється посилання; сторінка відкривається і
+показує звіт; з PR публікація не запускається.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чим публікація на Pages відрізняється від артефакта запуску?
+2. Приклад у `.github/workflows/ci.yml` цього репозиторію: `upload-pages-artifact` та `deploy-pages`, блок `permissions`.
+3. Умова `if: github.ref == 'refs/heads/main'` та `environment: github-pages`.
+
+</details>
+
+### 🔴 Виклик: оптимальна кількість shard-ів
+
+Виміряй загальний час прогону з 1, 2, 4 і 8 shard-ами. Побудуй у `docs/ci-notes.md` таблицю «shard-и → час найповільнішого
+shard-а → сумарні хвилини runner-ів» і поясни, де діапазон оптимуму.
+
+**Критерій готовності:** таблиця з реальними цифрами та висновок: після якої кількості shard-ів виграш у часі менший за додаткові
+витрати.
+
+### У портфоліо
+
+- `.github/workflows/full-run.yml`: шардинг на N частин, blob-звіти, `merge-reports`, публікація на Pages з `main`.
+- `playwright.config.ts` з `reporter: process.env.CI ? 'blob' : 'html'`.
+- Таблиця вимірів шардингу в `docs/ci-notes.md` та посилання на опублікований звіт у `README.md`.
+
+## Самоперевірка
+
+<details>
+<summary>Чим workers відрізняються від shards?</summary>
+
+Workers — паралельні процеси на одній машині. Shards — частини набору, що виконуються на різних машинах (jobs).
+</details>
+
+<details>
+<summary>Навіщо blob reporter, а не html у shard-ах?</summary>
+
+Blob — проміжний формат, який можна об'єднати командою `merge-reports`. Звичайний HTML-звіт зливати не можна, вийде кілька окремих.
+</details>
+
+<details>
+<summary>Чому job злиття має умову `!cancelled()`?</summary>
+
+Щоб він запускався і тоді, коли якийсь shard упав: падіння — саме те, що має бути у звіті.
+</details>
+
+<details>
+<summary>Як залежить загальний час від розподілу shard-ів?</summary>
+
+Загальний час = час найповільнішого shard-а плюс злиття. Нерівномірний розподіл важких тестів знижує виграш.
+</details>
+
+<details>
+<summary>Чому публікувати звіт у Pages треба лише з `main`?</summary>
+
+Pages — публічне, одне й те саме місце. Якби PR могли його перезаписувати, будь-хто міг би підмінити звіт або
+викласти туди чутливі дані.
+</details>
+
+<details>
+<summary>Який ризик у публічному звіті Playwright або Allure?</summary>
+
+Скриншоти, трейси й тексти запитів можуть містити токени чи персональні дані. Перевіряй, що потрапляє у звіт, до публікації.
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+- Як прискорити набір UI-тестів, що йде 40 хвилин?
+- Чим шардинг відрізняється від паралельних workers?
+- Як зібрати єдиний звіт із кількох shard-ів у Playwright?
+- Як працює публікація звіту на GitHub Pages?
+- Що впливає на ефективність шардингу? Чому «більше shard-ів» не завжди краще?
+- Як ви працюєте з flaky-тестами у великому прогоні? (retries, quarantine, аналіз у звіті)
+- **З пасткою:** «Ми зробили 10 shard-ів, але загальний час майже не зменшився. Чому?» (Імовірно, один shard містить важкі файли й домінує; плюс фіксовані накладні витрати кожного shard-а й merge. Дивись на найповільніший shard.)
+</TabItem>
+<TabItem label="English">
+- How would you speed up a UI suite that takes 40 minutes?
+- What is the difference between sharding and parallel workers?
+- How do you produce a single report from several Playwright shards?
+- How does publishing a report to GitHub Pages work?
+- What affects sharding efficiency? Why isn't more shards always better?
+- How do you handle flaky tests in a large run? (retries, quarantine, analysing the report)
+- **Trap:** "We went to 10 shards but total time barely improved. Why?" (Probably one shard holds heavy files and dominates, plus fixed per-shard overhead and the merge. Look at the slowest shard.)
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Запустити частину | `--shard` | `npx playwright test --shard=2/4` |
+| Shard-матриця | `strategy.matrix` | `shardIndex: [1,2,3,4]` |
+| Звіт для злиття | blob reporter | `reporter: process.env.CI ? 'blob' : 'html'` |
+| Артефакт shard-а | унікальне ім'я | `blob-report-${{ matrix.shardIndex }}` |
+| Зібрати всі blob-и | `download-artifact` | `pattern: blob-report-*`, `merge-multiple: true` |
+| Злити | CLI | `npx playwright merge-reports --reporter html ./all-blob-reports` |
+| Merge навіть при падінні | умова | `if: ${{ !cancelled() }}` |
+| Публікація | Pages | `upload-pages-artifact` + `deploy-pages`, лише `main` |
+
+**Золоті правила:**
+1. Shard-и — коли одна машина вичерпана; вимірюй, не вгадуй.
+2. У CI — blob reporter, злиття завжди (навіть при падінні).
+3. Публічний звіт тільки з `main` і без чутливих даних.
+
+<LessonProgress module="t09-github-actions" lesson="06-sharding-reports" />

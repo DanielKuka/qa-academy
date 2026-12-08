@@ -1,0 +1,406 @@
+---
+title: "Звуження типів: type guards, discriminated unions, unknown, never"
+description: "Після уроку ти безпечно працюватимеш зі значеннями union і unknown: звужуватимеш типи, описуватимеш стани через discriminated unions і перевірятимеш вичерпність через never."
+sidebar:
+  order: 7
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Utility types](/track/t01-typescript/06-utility-types/) · [Типи, анотації та inference, union і literal types](/track/t01-typescript/02-basic-types/).
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+- Відповідь API буває успішною (`{ status: 'ok', data }`) або помилкою (`{ status: 'error', message }`). Тест
+  читає `data` без перевірки. Коли сервер повертає помилку, тест падає з незрозумілим `undefined`.
+- Нова версія API додала статус голосування `'archived'`. У `switch` у хелпері його ніхто не обробив, і тест мовчки
+  проходить. З перевіркою вичерпності компілятор сам покаже, де забули нову гілку.
+- Тіло, що прийшло з мережі, ти не знаєш. Правильно позначити його `unknown` і перевірити, а не писати `any`.
+
+Звуження — це спосіб сказати компілятору: «я перевірив, тепер це точно такий тип».
+
+## Концепція
+
+### Що таке narrowing
+
+У [другому уроці](/track/t01-typescript/02-basic-types/) ми бачили: з `string | number` можна робити лише спільне. Після перевірки
+TS **звужує** (narrows) тип у відповідній гілці коду.
+
+```ts
+function len(x: string | number): number {
+  if (typeof x === 'string') {
+    return x.length;        // x: string
+  }
+  return x;                 // x: number
+}
+```
+
+Компілятор «розуміє» перевірки й відстежує тип по гілках (це називають аналізом потоку керування, control flow).
+
+### Вбудовані способи звуження
+
+| Перевірка | Що звужує | Приклад |
+|---|---|---|
+| `typeof x === 'string'` | примітиви | `string`, `number`, `boolean` |
+| `x === null` / `x === undefined` | відсутні значення | прибрати `null` |
+| `if (x)` (truthy) | відсутні значення, але й `0`/`''` | обережно |
+| `x instanceof Date` | екземпляри класів | `Date`, `Error` |
+| `'name' in obj` | наявність поля | відрізнити форми об'єктів |
+| `Array.isArray(x)` | масиви | відрізнити від решти |
+| `x === 'open'` | літерали | вибір варіанта union |
+
+```ts
+function printLength(value: string | string[] | null): number {
+  if (value === null) return 0;
+  if (Array.isArray(value)) return value.length;   // string[]
+  return value.length;                              // string
+}
+```
+
+<Aside type="caution" title="Truthy-перевірка і число 0">
+`if (count)` відсіче і `undefined`, і `0`. Якщо `0` — коректне значення (кількість голосів!), пиши явно
+`if (count !== undefined)`. Це та сама пастка з уроку про типи з курсу JS.
+</Aside>
+
+### Власний type guard: `x is T`
+
+Коли вбудованих перевірок мало, пиши функцію, що повертає **предикат типу**:
+
+```ts
+interface Member { id: number; name: string }
+interface Guest { guestName: string }
+
+function isMember(person: Member | Guest): person is Member {
+  return 'id' in person;
+}
+
+function title(person: Member | Guest): string {
+  return isMember(person) ? person.name : person.guestName;
+}
+```
+
+`person is Member` — обіцянка: якщо функція повернула `true`, значення має тип `Member`. Компілятор не
+перевіряє, чи ти чесний, тож пиши перевірку уважно.
+
+### Discriminated union: стани з «міткою»
+
+Це найкорисніший патерн модуля. **Discriminated union** (розрізнене об'єднання) — union об'єктів, кожен із
+яких має спільне поле-**мітку** (discriminant) з літеральним значенням.
+
+```ts
+interface Success<T> {
+  status: 'ok';
+  data: T;
+}
+
+interface Failure {
+  status: 'error';
+  message: string;
+  code: number;
+}
+
+type ApiResult<T> = Success<T> | Failure;
+
+function handle(result: ApiResult<Member>): string {
+  if (result.status === 'ok') {
+    return result.data.name;                // тут точно Success
+  }
+  return `Помилка ${result.code}: ${result.message}`;   // тут точно Failure
+}
+```
+
+Перевіривши мітку `status`, ти отримуєш доступ саме до тих полів, що є в цьому варіанті. Не потрібні ні `as`, ні
+`any`. Так само зручно описувати стани UI й події:
+
+```ts
+type VoteEvent =
+  | { type: 'created'; voteId: number; value: number }
+  | { type: 'changed'; voteId: number; from: number; to: number }
+  | { type: 'removed'; voteId: number };
+```
+
+### `switch` по мітці й перевірка вичерпності з `never`
+
+`never` — тип «такого значення не існує». З ним можна змусити компілятор вимагати обробки всіх варіантів:
+
+```ts
+function assertNever(value: never): never {
+  throw new Error(`Необроблений варіант: ${JSON.stringify(value)}`);
+}
+
+function describe(event: VoteEvent): string {
+  switch (event.type) {
+    case 'created':
+      return `Новий голос: ${event.value}`;
+    case 'changed':
+      return `Було ${event.from}, стало ${event.to}`;
+    case 'removed':
+      return `Голос ${event.voteId} прибрано`;
+    default:
+      return assertNever(event);
+  }
+}
+```
+
+Після того як усі гілки оброблено, у `default` змінна `event` має тип `never`. Якщо додати новий варіант
+(`{ type: 'archived' }`) і не оновити `switch`, у `default` лишиться непустий тип, і рядок `assertNever(event)` стане помилкою компіляції.
+Тож **компілятор показує всі місця**, які треба доповнити. Для тестів це потужна страховка проти «тихих» пропусків.
+
+### `unknown`: безпечний «невідомий» тип
+
+Коли тип справді невідомий (JSON з мережі, `catch`, зовнішній ввід), використовуй `unknown`, а не `any`.
+
+| | `any` | `unknown` |
+|---|---|---|
+| Присвоїти будь-що | так | так |
+| Користуватись без перевірки | **так** (небезпечно) | **ні** (треба звузити) |
+
+```ts
+function parse(json: string): unknown {
+  return JSON.parse(json);
+}
+
+const value = parse('{"id": 1}');
+value.id;                 // помилка: unknown не можна використовувати напряму
+
+if (typeof value === 'object' && value !== null && 'id' in value) {
+  // тут value: object з полем id (тип поля — unknown)
+}
+```
+
+З `unknown` доводиться **доводити** компілятору форму даних. Це неприємніше за `any`, але чесніше. Для складних
+структур писати такі перевірки вручну довго, тому на практиці використовують бібліотеки валідації
+(див. [урок про zod](/track/t01-typescript/11-runtime-validation/)).
+
+### Type guard для `unknown`
+
+```ts
+interface MemberDto { id: number; name: string }
+
+function isMemberDto(value: unknown): value is MemberDto {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'id' in value && typeof value.id === 'number' &&
+    'name' in value && typeof value.name === 'string'
+  );
+}
+```
+
+Після `'id' in value` TS знає, що поле `id` існує, і дозволяє перевірити `typeof value.id`. Така функція
+— «ручна» валідація; вона має бути **точною**, інакше тип збреше.
+
+### Assertion functions (коротко)
+
+Функція, що **кидає помилку**, якщо умова хибна, і звужує тип після себе:
+
+```ts
+function assertDefined<T>(value: T | null | undefined, name: string): asserts value is T {
+  if (value === null || value === undefined) {
+    throw new Error(`${name} має бути визначено`);
+  }
+}
+
+const found = members.find((m) => m.id === 1);
+assertDefined(found, 'member');
+found.name;   // тут found: Member
+```
+
+Зручно у тестах: «якщо тут `undefined`, тест має впасти з зрозумілим повідомленням».
+
+### Non-null assertion `!` і приведення `as`
+
+```ts
+const el = maybeMember!;      // «я певен, що не null»: компілятор вірить, перевірки нема
+const m = data as Member;     // «я певен, що це Member»
+```
+
+Обидва **вимикають** перевірку й ховають баги. Використовуй їх рідко й свідомо, а в тестах краще
+`assertDefined` із повідомленням. Правило: якщо можна звузити, а не приводити, — звужуй.
+
+## Типові помилки
+
+1. **`as` замість перевірки.** `data as Member` не доводить нічого. Використай type guard або валідацію.
+2. **`!` на кожному кроці.** Один `!` може приховати `null`, що вибухне в CI. Краще `assertDefined`.
+3. **Truthy-перевірка для чисел і рядків.** `if (count)` відкидає `0`. Пиши `!== undefined`.
+4. **Забутий `default` у `switch` по union.** Без `assertNever` нова гілка стане «тихою» помилкою.
+5. **Type guard бреше.** `isMemberDto` повертає `true`, не перевіривши поля: типи гарантують те, чого немає.
+6. **`any` замість `unknown` для зовнішніх даних.** Втрачається вся захисна сила; використовуй `unknown` і звужуй.
+
+## Документація та ресурси
+
+1. [TypeScript Handbook: Narrowing](https://www.typescriptlang.org/docs/handbook/2/narrowing.html) — головна сторінка: усі способи звуження, type predicates, discriminated unions, `never`, exhaustiveness.
+2. [TypeScript Handbook: Everyday Types](https://www.typescriptlang.org/docs/handbook/2/everyday-types.html) — нагадування про union.
+3. [TypeScript Handbook: Object Types](https://www.typescriptlang.org/docs/handbook/2/objects.html) — для порівняння форм об'єктів.
+4. [Full Stack Open, частина 9](https://fullstackopen.com/en/part9) — приклади зі звуженням та перевіркою вхідних даних.
+
+## Практика
+
+### 🟢 Розминка: звузити `string | number | null`
+
+Напиши `normalize(value: string | number | null): string`: `null` → `'порожньо'`, число → `'#' + value`, рядок →
+обрізаний `trim()`. Перевір усі три гілки.
+
+**Готово, коли:** немає жодного `as`, у кожній гілці при наведенні курсора видно звужений тип.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яку перевірку робити першою: `null` чи `typeof`?
+2. Handbook, Narrowing → `typeof` type guards.
+3. `if (value === null) return 'порожньо';`
+
+</details>
+
+### 🟡 Основне: `ApiResult`
+
+Опиши `ApiResult<T>` як discriminated union (`ok` / `error`). Напиши `unwrap<T>(result: ApiResult<T>): T`: повертає `data`, а для
+помилки кидає `Error` з повідомленням і кодом. Перевір на обох варіантах.
+
+**Готово, коли:** у гілці `ok` доступне `data` без `as`, у гілці `error` — `message`/`code`; спроба
+прочитати `result.data` до перевірки не компілюється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яке поле є в обох варіантах і відрізняється значенням?
+2. Handbook, Narrowing → Discriminated unions.
+3. `if (result.status === 'ok') return result.data; throw new Error(...)`
+
+</details>
+
+### 🟡 Основне: вичерпний `switch`
+
+Опиши `VoteEvent` (три варіанти з уроку), напиши `describe(event)` із `assertNever`. Додай четвертий варіант `'archived'`
+у тип і переконайся, що компілятор вказав на `describe`. Потім обробити його.
+
+**Готово, коли:** після додавання варіанта `npm run typecheck` падає саме в `assertNever(event)`, а після обробки — чистий.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який тип матиме `event` у `default`, якщо всі варіанти оброблено?
+2. Handbook, Narrowing → Exhaustiveness checking.
+3. `default: return assertNever(event);`
+
+</details>
+
+### 🔴 Виклик: безпечний розбір `unknown`
+
+Напиши `parseMember(input: unknown): MemberDto` без `as` та `any`, що перевіряє `id` (число) і `name` (непорожній рядок),
+а інакше кидає зрозумілу помилку («поле name має бути рядком»). Протестуй на п'яти вхідних значеннях
+(валідне, `null`, масив, об'єкт без `name`, об'єкт з `id` рядком).
+
+**Готово, коли:** валідне значення повертає `MemberDto`, а чотири некоректні дають чотири різні змістовні повідомлення.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що треба переконатись перед тим, як перевіряти поля: що це взагалі об'єкт і не `null`?
+2. Handbook, Narrowing → `in` operator narrowing; type predicates.
+3. `typeof input === 'object' && input !== null && 'id' in input` — далі перевіряй тип самого `input.id`.
+
+</details>
+
+### У портфоліо
+
+- `src/utils/assert.ts`: `assertNever`, `assertDefined`.
+- `src/types/result.ts`: `ApiResult<T>` і `unwrap`.
+
+## Самоперевірка
+
+<details>
+<summary>Що таке discriminated union?</summary>
+
+Union об'єктів зі спільним полем-міткою, що має літеральні значення. Перевірка мітки звужує тип до конкретного варіанта.
+
+</details>
+
+<details>
+<summary>Для чого `assertNever` у `default`?</summary>
+
+Якщо всі варіанти оброблено, змінна має тип `never`. Нова необроблена гілка зробить виклик помилкою компіляції.
+
+</details>
+
+<details>
+<summary>Чим `unknown` кращий за `any`?</summary>
+
+`any` дозволяє все без перевірки; `unknown` вимагає спершу звузити тип.
+
+</details>
+
+<details>
+<summary>Що означає `value is MemberDto` у сигнатурі?</summary>
+
+Type predicate: якщо функція повернула `true`, TS вважатиме `value` типом `MemberDto`.
+
+</details>
+
+<details>
+<summary>Чому `as` небезпечніший за звуження?</summary>
+
+`as` лише наказує компілятору повірити; звуження спирається на реальну перевірку під час виконання.
+
+</details>
+
+<details>
+<summary>Чому `if (count)` небезпечний для чисел?</summary>
+
+`0` є falsy, тож коректне значення відсікається. Перевіряй `count !== undefined`.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке narrowing?** Звуження типу в гілці коду після перевірки (`typeof`, `in`, `instanceof`, рівність).
+2. **Що таке discriminated union і де ти його застосуєш?** Union із літеральною міткою; для результатів API,
+   станів, подій. Дає безпечний доступ до полів варіанта.
+3. **`unknown` проти `any`?** `unknown` змушує звужувати перед використанням; `any` вимикає перевірки.
+4. **Як гарантувати, що `switch` покриває всі варіанти?** `default` з `never`-перевіркою (`assertNever`).
+5. **Що таке type predicate?** Функція з типом результату `x is T`, що звужує тип у місці виклику.
+6. **З пасткою: чи безпечна `isMemberDto`, що перевіряє лише `'id' in value`?** Ні: вона може повернути
+   `true` для об'єкта з `id: 'abc'`. Type guard має перевіряти все, що обіцяє тип.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is narrowing?** Refining a type within a branch after a check (`typeof`, `in`, `instanceof`, equality).
+2. **What is a discriminated union and where would you use it?** A union with a literal tag field; API results,
+   states, events. It gives safe access to each variant's fields.
+3. **`unknown` vs `any`?** `unknown` forces narrowing before use; `any` turns checking off.
+4. **How do you ensure a `switch` is exhaustive?** A `default` branch with a `never` check (`assertNever`).
+5. **What is a type predicate?** A function whose return type is `x is T`, narrowing the type at the call site.
+6. **Trap: is an `isMemberDto` that only checks `'id' in value` safe?** No. It may return `true` for an object
+   with `id: 'abc'`. A type guard must verify everything the type promises.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Запис |
+|---|---|
+| Примітив | `typeof x === 'string'` |
+| `null` / `undefined` | `x === null`, `x !== undefined` |
+| Клас | `x instanceof Date` |
+| Є поле | `'id' in obj` |
+| Масив | `Array.isArray(x)` |
+| Власний guard | `function f(x: unknown): x is T` |
+| Мітка union | `if (r.status === 'ok')` |
+| Вичерпність | `default: return assertNever(x)` |
+| Невідомий тип | `const v: unknown = ...` |
+| Кинути, якщо `undefined` | `assertDefined(x, 'name')` |
+
+**Золоті правила**
+
+1. Зовнішні дані — `unknown`; звужуй, а не приводи через `as`.
+2. Стани й результати — discriminated union із міткою.
+3. `switch` по union завершуй `assertNever`.
+
+<LessonProgress module="t01-typescript" lesson="07-narrowing" />

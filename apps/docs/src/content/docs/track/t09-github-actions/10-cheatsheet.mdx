@@ -1,0 +1,231 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зведена шпаргалка по GitHub Actions, топ типових помилок і наскрізна задача: повний пайплайн для портфоліо від PR-перевірки до публікації звіту."
+sidebar:
+  order: 10
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Quality gates: branch protection, обов’язкові перевірки](/track/t09-github-actions/09-quality-gates/)
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+### Основи ([урок 1](/track/t09-github-actions/01-actions-basics/))
+
+| Задача | Як |
+|---|---|
+| Структура | файл у `.github/workflows/`: `name`, `on`, `jobs` → `runs-on`, `steps` |
+| Крок-команда / крок-action | `run: npm ci` / `uses: actions/checkout@vN` |
+| Код на runner | `actions/checkout` (runner чистий) |
+| Node | `setup-node` + `node-version-file: .nvmrc` + `cache: npm` |
+| Залежність jobs | `needs: lint` |
+| Змінні | `env` на workflow, job або step |
+| Страховка | `timeout-minutes` |
+
+### Тригери й матриці ([урок 2](/track/t09-github-actions/02-triggers-matrix/))
+
+| Задача | Як |
+|---|---|
+| PR / після злиття | `pull_request` / `push` + `branches: [main]` |
+| Лише за змін | `paths` (не на обов'язкових перевірках!) |
+| Вручну | `workflow_dispatch` (+ `inputs`) |
+| Розклад | `schedule: cron` (UTC, default-гілка) |
+| Скасувати старе | `concurrency` + `cancel-in-progress: true` (не для деплою) |
+| Матриця | `strategy.matrix`, `include`, `exclude`, `fail-fast: false` |
+
+### Кеш і артефакти ([урок 3](/track/t09-github-actions/03-cache-artifacts/))
+
+| Задача | Як |
+|---|---|
+| Кеш npm | `setup-node` → `cache: npm` |
+| Власний кеш | `actions/cache`: `key` з `hashFiles(lock)`, `restore-keys` |
+| Зберегти звіт | `upload-artifact` з `if: ${{ !cancelled() }}`, `retention-days` |
+| Між jobs | `upload-artifact` → `download-artifact` |
+| У матриці | унікальне `name` з `matrix.*` |
+
+### Секрети й середовища ([урок 4](/track/t09-github-actions/04-secrets-environments/))
+
+| Задача | Як |
+|---|---|
+| Секрет / змінна | `${{ secrets.X }}` / `${{ vars.X }}` |
+| Вузький scope | `env` на кроці, `environment: staging` |
+| Права токена | `permissions: contents: read` + точкові розширення |
+| Чужий текст | через `env`, не в `run` напряму |
+| Витік | відкликати, потім чистити |
+
+### Сервіси ([урок 5](/track/t09-github-actions/05-services-ci/))
+
+| Задача | Як |
+|---|---|
+| БД поруч | `services.postgres` + `ports` + `--health-cmd` |
+| Адреса | `localhost:порт` (runner) / ім'я сервісу (job у контейнері) |
+| Весь стек | `docker compose up -d --build --wait` |
+| Діагностика | `docker compose logs` у `if: failure()` |
+
+### Шардинг і звіти ([урок 6](/track/t09-github-actions/06-sharding-reports/))
+
+| Задача | Як |
+|---|---|
+| Частина набору | `npx playwright test --shard=X/N` |
+| Reporter у CI | `process.env.CI ? 'blob' : 'html'` |
+| Злити | `download-artifact` (`pattern`, `merge-multiple`) → `npx playwright merge-reports --reporter html ./all-blob-reports` |
+| Публікація | `upload-pages-artifact` + `deploy-pages`, лише з `main` |
+
+### Нічні прогони й сповіщення ([урок 7](/track/t09-github-actions/07-schedule-notifications/))
+
+| Задача | Як |
+|---|---|
+| Нічний | `schedule` + `workflow_dispatch` |
+| Сигнал | окремий job `notify` з `needs` і `if: failure()` |
+| Канал | webhook (URL у `secrets`) або `gh issue create` + `issues: write` |
+
+### Reusable ([урок 8](/track/t09-github-actions/08-reusable-workflows/))
+
+| Задача | Як |
+|---|---|
+| Спільні кроки | composite action: `runs: using: composite`, `shell: bash` |
+| Спільний job | `on: workflow_call` + `uses: ./.github/workflows/x.yml` у job |
+| Параметри | `inputs` (типи), `secrets` / `secrets: inherit` |
+
+### Quality gates ([урок 9](/track/t09-github-actions/09-quality-gates/))
+
+| Задача | Як |
+|---|---|
+| Заборонити червоне | branch protection / ruleset + required status checks |
+| Одна обов'язкова перевірка | gate-job: `needs: [...]`, `if: always()`, перевірка `needs.*.result` |
+| Перевірити | негативний PR із червоним тестом |
+
+## Типові помилки модуля
+
+Топ-10 зведено з усіх уроків:
+
+1. **Забутий `checkout` або `npm install` замість `npm ci`.** Runner чистий; код і залежності ставиш сам ([урок 1](/track/t09-github-actions/01-actions-basics/)).
+2. **`push` + `pull_request` на всі гілки й відсутній `concurrency`.** Дублі й черги запусків ([урок 2](/track/t09-github-actions/02-triggers-matrix/)).
+3. **Матриця тестів з `fail-fast` за замовчуванням.** Падіння однієї комбінації ховає решту ([урок 2](/track/t09-github-actions/02-triggers-matrix/)).
+4. **Артефакт-звіт без `!cancelled()`.** Після падіння звіту немає саме тоді, коли він потрібен ([урок 3](/track/t09-github-actions/03-cache-artifacts/)).
+5. **Секрет у коді, у `echo` або в артефакті.** Витік означає відклик ([урок 4](/track/t09-github-actions/04-secrets-environments/)).
+6. **Чужий текст прямо в `run` (script injection).** Передавай через `env` ([урок 4](/track/t09-github-actions/04-secrets-environments/)).
+7. **`sleep` замість healthcheck / `--wait`.** Флейки при старті сервісів ([урок 5](/track/t09-github-actions/05-services-ci/)).
+8. **HTML reporter у shard-ах і merge без `!cancelled()`.** Кілька звітів або жодного при падінні ([урок 6](/track/t09-github-actions/06-sharding-reports/)).
+9. **Сповіщення кроком після тестів.** Після падіння воно пропускається; роби окремий job ([урок 7](/track/t09-github-actions/07-schedule-notifications/)).
+10. **Gate без `if: always()` і required check з `paths`.** `skipped` вважається пройденим, а PR поза шляхами зависає ([урок 9](/track/t09-github-actions/09-quality-gates/)).
+
+## Підсумкова практика
+
+Одна наскрізна задача: зібрати **повний пайплайн якості** портфоліо-репозиторію ([Портфоліо-проєкт](/track/portfolio/)).
+Мінімальний прийнятний варіант — 🟡; повний — 🔴.
+
+### 🟡 Пайплайн PR: швидкий і заблокований
+
+Побудуй workflow `pr-check.yml`: на `pull_request` (з `concurrency`) виконати lint, швидкі тести й API-тести з PostgreSQL,
+використовуючи composite action `setup-project`. Додай `PR gate` і налаштуй захист `main`.
+
+**Критерій готовності:**
+- на PR є перевірки lint, API-тести та `PR gate`; весь прогін швидший за кілька хвилин і кешує залежності;
+- PR із навмисно червоним тестом не можна злити; прямий push у `main` відхиляється;
+- кожен workflow має явний блок `permissions` і не містить секретів у коді;
+- у `docs/ci-notes.md` — чому саме така структура.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який job має бути єдиною обов'язковою перевіркою і чому?
+2. Уроки 5, 8 та 9; документація «Creating PostgreSQL service containers».
+3. Каркас: `lint` і `api` jobs → `gate` з `needs: [lint, api]` та `if: always()`.
+
+</details>
+
+### 🔴 Повний цикл: shard-прогін, нічний і звіт
+
+Додай `full-run.yml` (повний прогін зі шардингом на `main` і ручним запуском), `nightly.yml` (розклад і сповіщення про падіння) та
+публікацію звіту (Allure або HTML Playwright) на GitHub Pages. Спільну логіку тестового прогону винеси в reusable workflow.
+
+**Критерій готовності:**
+- shard-матриця створює N jobs; після `merge-reports` є один звіт, який відкривається за посиланням на Pages і містить падіння,
+  навіть коли shard червоний;
+- нічний прогін можна запустити вручну; навмисне падіння дає повідомлення (issue або чат) із посиланням на запуск;
+- публікація працює лише з `main`; звіт не містить секретів чи персональних даних (перевір вручну);
+- `docs/ci-notes.md` має таблицю «shard-и → час» і розділ «що де запускається й чому».
+
+<details>
+<summary>Підказки</summary>
+
+1. Що спільного в `full-run` і `nightly`? Це кандидат у reusable workflow.
+2. Уроки 6, 7 та 8; документація Playwright Sharding.
+3. Схема: `test (matrix shardIndex)` → `merge-reports` (`!cancelled()`) → `publish-report` (лише `main`); `notify` з `needs` на тести і `if: failure()`.
+
+</details>
+
+## Чекліст: що я маю вміти після модуля
+
+Основні вміння (з контрольних навичок модуля):
+
+- [ ] Я пишу workflow із матрицею, кешем і артефактами.
+- [ ] Я шаблюю прогін на N shard-ів і зливаю звіти.
+- [ ] Я не пускаю секрети в логи й розумію їхній scope.
+- [ ] Я блокую merge, якщо тести червоні.
+
+Деталізація:
+
+- [ ] Пояснюю workflow, job, step, runner, event і чим `run` відрізняється від `uses`.
+- [ ] Вибираю тригери під задачу (`pull_request`, `push`, `schedule`, `workflow_dispatch`) і не допускаю дублів запусків.
+- [ ] Налаштовую `concurrency`, `timeout-minutes` та мінімальні `permissions`.
+- [ ] Розрізняю cache й artifacts, будую ключ кешу від lock-файлу.
+- [ ] Завантажую звіти й трейси навіть при падінні (`!cancelled()`), даю унікальні імена артефактам у матрицях.
+- [ ] Розрізняю secrets, variables, environments; знаю, чому PR від форку не бачить секретів.
+- [ ] Знаю, що таке script injection, і передаю чужий текст через `env`.
+- [ ] Піднімаю PostgreSQL як service або стек через Compose й чекаю готовності без `sleep`.
+- [ ] Запускаю Playwright у shard-ах, використовую blob reporter і `merge-reports`.
+- [ ] Публікую звіт на Pages лише з `main`.
+- [ ] Налаштовую нічні прогони й сповіщення через окремий job.
+- [ ] Виношу спільне в composite action та reusable workflow.
+- [ ] Роблю gate-job, захищаю `main` й перевіряю захист негативним PR.
+
+## Міні-завдання для портфоліо
+
+Додай у репозиторій `.github/workflows`: PR-перевірка (lint + API-тести), повний прогін зі шардингом, нічний прогін і публікація
+Allure на Pages. Кроки:
+
+1. **Підготовка.** Створи composite action `.github/actions/setup-project` (Node за `.nvmrc`, кеш, `npm ci`, опційно браузери).
+2. **PR-перевірка.** `pr-check.yml`: `pull_request`, `concurrency`, lint, API-тести з PostgreSQL (service або Compose), job `PR gate`. Налаштуй захист `main` з
+   обов'язковою перевіркою `PR gate`.
+3. **Повний прогін.** `full-run.yml`: матриця shard-ів, blob-артефакти, job `merge-reports`, публікація на Pages з `main`.
+4. **Allure.** Підключи Allure reporter за актуальною документацією для твоєї версії, збери `allure-results` з усіх shard-ів,
+   згенеруй звіт і опублікуй. Перевір, що звіт на Pages не містить секретів.
+5. **Нічний прогін.** `nightly.yml`: `schedule` + `workflow_dispatch`, виклик спільного reusable workflow, job сповіщення при падінні.
+6. **Документація.** `docs/ci-notes.md` і `docs/quality-gates.md`: що де запускається, права, секрети, як перевірити gate; бейджі статусу в `README.md`.
+7. **Самоаудит.** Пройди чеклістом: немає секретів у коді й логах, усі workflow мають `permissions`, версії actions закріплені (актуальні дивись у Marketplace).
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+- Опишіть CI-пайплайн для автотестів, який ви збудували: події, jobs, кеш, артефакти, звіти.
+- Як ви прискорюєте набір із 40 хвилин? Чим шардинг відрізняється від workers?
+- Як зібрати один звіт із кількох shard-ів і де його опублікувати?
+- Де й як зберігаєте секрети? Чому PR із форку їх не бачить? Що таке script injection?
+- Як підняти базу даних для інтеграційних тестів у CI? Чому healthcheck, а не `sleep`?
+- Що запускаєте на PR, а що за розкладом? Як гарантуєте, що про нічне падіння дізнаються?
+- Як прибрати дублювання між workflow? Composite action чи reusable workflow?
+- Як гарантувати, що червоний код не потрапить у `main`? Що таке gate-job?
+- Як ви працюєте з flaky-тестами в CI? Що робите, якщо вони блокують merge?
+- **З пасткою:** «Кнопка Merge активна, хоча обов'язкова перевірка `test (3)` червона. Де шукати причину?» (Подивитись, чи саме ця перевірка справді обрана в required checks під цим іменем; чи не перейменовано job; чи є `skipped`, що вважається пройденим; чи правила діють на адмінів; чи є gate-job з `if: always()`.)
+</TabItem>
+<TabItem label="English">
+- Describe a CI pipeline for automated tests you built: events, jobs, cache, artifacts, reports.
+- How do you speed up a 40-minute suite? How is sharding different from workers?
+- How do you produce a single report from several shards and where do you publish it?
+- Where and how do you store secrets? Why can't a fork PR see them? What is script injection?
+- How do you start a database for integration tests in CI? Why a healthcheck rather than `sleep`?
+- What runs on a pull request versus on a schedule? How do you make sure someone learns about a nightly failure?
+- How do you remove duplication between workflows? Composite action or reusable workflow?
+- How do you guarantee red code can't reach `main`? What is a gate job?
+- How do you deal with flaky tests in CI? What if they block merging?
+- **Trap:** "The Merge button is enabled although the required check `test (3)` is red. Where do you look?" (Check that this exact check name is actually selected as required; whether the job was renamed; whether a `skipped` result counts as passing; whether rules apply to admins; whether a gate job with `if: always()` is in place.)
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t09-github-actions" lesson="10-cheatsheet" />

@@ -1,0 +1,384 @@
+---
+title: "Реляційна модель і запуск PostgreSQL"
+description: "Розумієш, як влаштована реляційна БД, запускаєш PostgreSQL, працюєш у psql і створюєш перші таблиці клубу переглядів."
+sidebar:
+  order: 1
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** модуль [Node.js](/track/t02-nodejs/) (потрібен лише термінал і вміння запускати команди).
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+Три ситуації, у яких SQL рятує інженера якості:
+
+- UI показує «Ви зареєстровані», API повернув `201`, а в таблиці реєстрацій рядка **немає**. Без доступу до БД ти
+  не доведеш, що баг на бекенді, а не у фронтенді.
+- Тест падає через те, що в БД лишилися дані минулого прогону. Ти мусиш підготувати чистий стан і сам його
+  очистити — а це SQL.
+- Після релізу «сторінка подій відкривається по 8 секунд». Причина — один запит без індексу. Знайти його можна тільки
+  зазирнувши в базу.
+
+У цьому модулі ти збудуєш **БД клубу переглядів фільмів**: учасники (`members`), фільми (`movies`), події-перегляди
+(`events`) і голоси (`votes`). Кожен урок додає шматок схеми, а в кінці ти напишеш TS-тести, що працюють із цією БД.
+
+## Концепція
+
+### Що таке реляційна БД
+
+Реляційна база даних зберігає дані в **таблицях** (tables). Таблиця схожа на аркуш Excel із суворими правилами:
+
+| Поняття | Що це | Аналогія |
+|---|---|---|
+| Таблиця (table) | Набір однотипних сутностей | аркуш |
+| Стовпець (column) | Одна властивість із фіксованим типом | заголовок колонки |
+| Рядок (row) | Один екземпляр сутності | рядок аркуша |
+| Первинний ключ (primary key, PK) | Значення, що унікально ідентифікує рядок | `id` |
+| Зовнішній ключ (foreign key, FK) | Посилання на PK іншої таблиці | «ця подія — про фільм №3» |
+
+«Реляційна» означає, що таблиці **пов'язані** (relation) між собою ключами, а не що вони «в зв'язку». Ми не
+дублюємо назву фільму в кожній події, а зберігаємо тільки `movie_id`. Тоді назву можна виправити в одному місці.
+
+**SQL** (Structured Query Language) — мова, якою ти описуєш, *що* хочеш отримати чи змінити. Як саме виконати
+запит, обирає сама БД. Це відрізняє SQL від JavaScript: ти не пишеш цикл, а описуєш результат.
+
+### PostgreSQL
+
+**PostgreSQL** («Postgres») — безкоштовна open-source реляційна СУБД (система керування базами даних, DBMS).
+Вона працює як **сервер**, що слухає порт `5432`. До нього підключаються клієнти: консольна `psql`, застосунок на Node,
+графічні програми. Для навчання ти запускатимеш сервер на власному комп'ютері.
+
+### Запуск PostgreSQL: обери один шлях
+
+<Tabs>
+  <TabItem label="Інсталятор / пакетний менеджер">
+
+Це основний шлях, Docker тобі не потрібен.
+
+**macOS (Homebrew):**
+
+```sh
+brew install postgresql@17
+brew services start postgresql@17
+```
+
+Homebrew каже, куди додати `bin` у `PATH` (вивід після встановлення), — зроби це, щоб команда `psql` працювала.
+На macOS користувач за замовчуванням збігається з твоїм системним, пароль не потрібен.
+
+**Windows:** завантаж інсталятор зі сторінки [postgresql.org/download/windows](https://www.postgresql.org/download/windows/),
+залиш порт `5432`, а пароль користувача `postgres` запам'ятай (локальний навчальний пароль, не використовуй його
+ніде більше). Додай теку `bin` встановленої версії в `PATH` або запускай «SQL Shell (psql)» зі Start.
+
+**Linux (Debian/Ubuntu):**
+
+```sh
+sudo apt install postgresql
+sudo systemctl start postgresql
+```
+
+Перевірка:
+
+```sh
+psql --version
+```
+
+Має вивести версію (наприклад, `psql (PostgreSQL) 17.x`). Для курсу підійде будь-яка підтримувана актуальна версія.
+
+  </TabItem>
+  <TabItem label="Docker (необов'язково)">
+
+Докер ти докладно вивчиш пізніше, у модулі про Docker. Якщо він у тебе вже встановлений, це найшвидший спосіб:
+
+```sh
+docker run --name movieclub-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgres:17
+```
+
+Що тут: `--name` — ім'я контейнера, `-e` — змінна оточення з паролем (локальна заглушка), `-p 5432:5432` —
+відкриває порт на твоєму комп'ютері, `-d` — запуск у фоні. Зайти в `psql` всередині контейнера:
+
+```sh
+docker exec -it movieclub-pg psql -U postgres
+```
+
+Зупинити й видалити: `docker rm -f movieclub-pg` (дані зникнуть разом із контейнером, для навчання це навіть зручно).
+
+  </TabItem>
+</Tabs>
+
+<Aside type="caution" title="Паролі">
+Пароль `postgres` — лише заглушка для локальної навчальної БД. Реальні паролі ніколи не потрапляють у код чи
+коміти: у наступних уроках рядок підключення житиме в змінній оточення.
+</Aside>
+
+### psql: консоль для розмови з БД
+
+Підключення (інсталятор; для Docker див. команду вище):
+
+```sh
+psql -U postgres
+```
+
+Якщо сервер на macOS запущений від твого користувача, спрацює просто `psql -d postgres`. Тут і далі `-U` — користувач,
+`-d` — база, `-h localhost` — хост (додай, якщо просить пароль чи не знаходить сокет).
+
+Усередині `psql` є два види команд:
+
+- **SQL** — закінчується крапкою з комою `;`. Без неї `psql` чекатиме продовження (змінить запрошення на `-#`).
+- **Мета-команди** — починаються з backslash `\`, `;` не потрібна. Це команди самого `psql`, не SQL.
+
+| Мета-команда | Що робить |
+|---|---|
+| `\l` | список баз даних |
+| `\c movieclub` | підключитися до бази |
+| `\dt` | список таблиць поточної бази |
+| `\d members` | структура таблиці: стовпці, типи, ключі, обмеження |
+| `\i db/schema.sql` | виконати SQL-файл |
+| `\x` | перемкнути розгорнутий вивід (корисно для широких рядків) |
+| `\q` | вийти |
+
+### Перша база
+
+```sql
+CREATE DATABASE movieclub;
+```
+
+Потім `\c movieclub`. Одна **база даних** — це ізольований набір таблиць; сервер може тримати їх багато.
+Для кожного проєкту (і для тестів — див. урок 09) зазвичай завів окрему базу.
+
+### Перші таблиці
+
+Створимо учасників і фільми. Зараз не заглиблюйся в кожне слово: типи й обмеження докладно розберемо в уроках
+[05](/track/t04-sql-postgres/05-dml-constraints/) і [06](/track/t04-sql-postgres/06-schema-design/).
+
+```sql
+CREATE TABLE members (
+  id        integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name      text NOT NULL,
+  email     text NOT NULL,
+  phone     text,
+  joined_on date NOT NULL DEFAULT CURRENT_DATE
+);
+
+CREATE TABLE movies (
+  id           integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  title        text NOT NULL,
+  release_year integer,
+  genre        text,
+  rating       numeric(3,1)
+);
+```
+
+Розбір одного рядка: `id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY` — стовпець `id` типу «ціле число», значення
+БД **видає сама** (1, 2, 3…), і він є первинним ключем. `NOT NULL` забороняє порожнє значення. Стовпець `phone` без
+`NOT NULL` — телефон необов'язковий, тобто може бути `NULL` («невідомо»; про це поговоримо в наступному уроці).
+`numeric(3,1)` — число з одним знаком після коми, до трьох цифр загалом (8.8).
+
+Додаємо дані:
+
+```sql
+INSERT INTO members (name, email, phone, joined_on) VALUES
+  ('Alice', 'alice@example.test', '+380000000001', '2024-09-01'),
+  ('Bob',   'bob@example.test',   NULL,            '2024-09-15'),
+  ('Carol', 'carol@example.test', '+380000000003', '2024-10-02'),
+  ('Dave',  'dave@example.test',  NULL,            '2024-11-20'),
+  ('Eve',   'eve@example.test',   '+380000000005', '2024-12-05');
+
+INSERT INTO movies (title, release_year, genre, rating) VALUES
+  ('Inception',      2010, 'sci-fi',   8.8),
+  ('The Matrix',     1999, 'sci-fi',   8.7),
+  ('Amelie',         2001, 'comedy',   8.3),
+  ('Parasite',       2019, 'thriller', 8.5),
+  ('Paddington 2',   2017, 'comedy',   NULL),
+  ('Untitled Draft', NULL, NULL,       NULL);
+```
+
+Перевір: `SELECT count(*) FROM members;` має повернути `5`, а `\d members` — показати стовпці.
+
+### Файли замість ручного набору
+
+Усе, що ти набираєш у `psql`, пропаде. Тому SQL живе у файлах репозиторію й запускається повторно:
+
+```sh
+psql -d movieclub -f db/schema.sql
+psql -d movieclub -f db/seed.sql
+```
+
+- `db/schema.sql` — `CREATE TABLE …` (структура).
+- `db/seed.sql` — `INSERT …` (початкові дані).
+
+Щоб файл можна було запускати багато разів, на початок `schema.sql` додай `DROP TABLE IF EXISTS … CASCADE;` для
+своїх таблиць. Тоді «перезбірка» бази — це дві команди. Саме цей прийом ти використаєш у тестах.
+
+## Типові помилки
+
+1. **Забув `;` наприкінці SQL** → `psql` мовчить і показує `movieclub-#`. Це не зависання: допиши `;` й Enter.
+2. **Підключився не до тієї бази.** Таблиці «зникли» — просто ти в базі `postgres`, а не `movieclub`. Дивись
+   запрошення (`movieclub=#`) або виконай `SELECT current_database();`.
+3. **Мета-команда з крапкою з комою чи SQL з backslash.** `\dt;` зазвичай працює, але плутає. Запам'ятай: `\…` — це
+   `psql`, а не SQL, і в застосунку/тестах вони не існують.
+4. **Подвійний запуск `INSERT` із seed.** Отримуєш дублікати учасників. Тому seed запускають після перезбірки схеми, а не
+   «ще раз зверху».
+5. **Порт 5432 зайнятий.** Уже запущений інший Postgres (наприклад, інсталятор і Docker одночасно). Зупини один
+   або мапи Docker на інший порт: `-p 5433:5432` і підключайся з `-p 5433`.
+6. **Паролі у файлах репозиторію.** Навіть «тестові». Рядок підключення — тільки у змінній оточення.
+
+## Документація та ресурси
+
+1. [PostgreSQL: Tutorial](https://www.postgresql.org/docs/current/tutorial.html) — розділи 1.1–1.4: що таке БД, створення
+   таблиць, наповнення. Читай як офіційний «вступ».
+2. [PostgreSQL: Download](https://www.postgresql.org/download/) — інсталятори й інструкції для всіх ОС.
+3. [psql: довідка](https://www.postgresql.org/docs/current/app-psql.html) — повний список мета-команд (достатньо
+   переглянути таблицю опцій і розділ Meta-Commands).
+4. [SQLBolt](https://sqlbolt.com/) — інтерактивні уроки в браузері: добре для перших вправ без встановлення.
+
+## Практика
+
+### 🟢 Розминка: підняти сервер
+
+Запусти PostgreSQL (будь-яким шляхом), зайди в `psql`, виконай `SELECT version();`.
+
+**Готово, коли:** бачиш рядок із версією PostgreSQL, а `\l` показує список баз.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка команда з'єднує тебе із сервером? Перевір, що сервер узагалі запущений (`brew services list`, служби Windows,
+   `docker ps`).
+2. Дивись розділ «Запуск PostgreSQL» вище й сторінку Download на postgresql.org.
+3. Якщо просить пароль, додай хост: `psql -h localhost -U postgres`.
+
+</details>
+
+### 🟡 Основне: схема клубу в файлі
+
+Створи базу `movieclub`, а в портфоліо-репозиторії — `db/schema.sql` (`DROP TABLE IF EXISTS` + два `CREATE TABLE`)
+та `db/seed.sql` (дані з уроку). Виконай обидва через `psql -f`.
+
+**Готово, коли:** після двох запусків підряд (schema, потім seed) `SELECT count(*) FROM members;` дає `5`, а
+`SELECT count(*) FROM movies;` — `6`. Запусти ще раз обидві команди: лічильники **не** подвоїлись.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що потрібно зробити з таблицями перед `CREATE`, щоб файл можна було запускати повторно?
+2. Документація: `DROP TABLE` (параметр `IF EXISTS`).
+3. Початок файлу: `DROP TABLE IF EXISTS movies, members CASCADE;`
+
+</details>
+
+### 🔴 Виклик: свій вигляд сутності
+
+Додай у `movies` стовпець `duration_minutes integer`, а в `seed.sql` — значення для всіх фільмів. Потім поясни
+письмово (3–4 речення в `db/NOTES.md`), чому `movie_id` у майбутній таблиці подій краще, ніж копія назви фільму.
+
+**Готово, коли:** `\d movies` показує новий стовпець, а нотатка згадує дублювання даних і виправлення в одному місці.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що станеться, якщо назву фільму зберігати в кожній із 50 подій і потім знайти помилку?
+2. Дивись «Що таке реляційна БД» вище.
+3. `duration_minutes integer` — просто ще один рядок у `CREATE TABLE`, не забудь кому.
+
+</details>
+
+### У портфоліо
+
+- `db/schema.sql` і `db/seed.sql` для `members` та `movies`.
+- У README портфоліо — розділ «Як підняти БД» з командами для твоєї ОС.
+
+## Самоперевірка
+
+<details>
+<summary>Чим первинний ключ відрізняється від зовнішнього?</summary>
+
+Первинний ключ унікально ідентифікує рядок у своїй таблиці. Зовнішній — стовпець, що посилається на первинний ключ
+іншої таблиці й гарантує, що такий рядок існує.
+
+</details>
+
+<details>
+<summary>Чому `\dt` не можна виконати з Node-коду?</summary>
+
+Це мета-команда `psql`, а не SQL. Сервер її не розуміє. У коді користуйся SQL (наприклад, запит до
+`information_schema.tables`).
+
+</details>
+
+<details>
+<summary>`psql` показує `movieclub-#` і нічого не робить. Що сталося?</summary>
+
+Запит не завершено: немає `;`. `psql` чекає продовження. Допиши `;`.
+
+</details>
+
+<details>
+<summary>Навіщо `DROP TABLE IF EXISTS` на початку `schema.sql`?</summary>
+
+Щоб файл можна було виконувати повторно: без цього друге `CREATE TABLE` впаде з помилкою «таблиця вже існує».
+`IF EXISTS` не дає впасти, якщо таблиці ще немає.
+
+</details>
+
+<details>
+<summary>Чим база даних (database) відрізняється від таблиці?</summary>
+
+База — контейнер для багатьох таблиць, ізольований від інших баз на тому ж сервері. Таблиця — один набір однотипних даних усередині бази.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+  <TabItem label="Українською">
+
+1. **Що таке реляційна БД і чим вона відрізняється від, наприклад, JSON-файлу?** Дані в таблицях із типами,
+   зв'язки через ключі, цілісність гарантує сама БД, запити — декларативною мовою SQL.
+2. **Що таке первинний і зовнішній ключ?** Див. самоперевірку; додай, що FK не дозволяє посилатися на неіснуючий рядок.
+3. **Навіщо SDET знати SQL?** Підготувати й очистити дані, перевірити побічні ефекти API у БД, діагностувати
+   повільні запити й дублікати.
+4. **Чим SQL-команда відрізняється від мета-команди `psql`?** Мета-команди — функції клієнта, без `;`, у коді не працюють.
+5. **Як ти відтворюєш чисту БД для тестів?** Окрема база, `schema.sql` (з `DROP … IF EXISTS`) і `seed.sql`; усе в
+   репозиторії й запускається однією командою.
+6. **Пастка: «`NULL` — це те саме, що порожній рядок `''`?»** Ні. `NULL` означає «невідомо/немає значення», `''` — це
+   відоме значення «порожній текст». Вони по-різному поводяться у порівняннях (див. наступний урок).
+
+  </TabItem>
+  <TabItem label="English">
+
+1. **What is a relational database, and how does it differ from a JSON file?** Typed tables, relationships via keys,
+   integrity enforced by the engine, and a declarative query language.
+2. **Primary key vs foreign key?** A PK uniquely identifies a row; an FK references another table's PK and guarantees
+   the referenced row exists.
+3. **Why does an SDET need SQL?** To seed and clean test data, verify what an API really persisted, and investigate
+   slow queries or duplicates.
+4. **What is the difference between SQL and a `psql` meta-command?** Meta-commands are client features starting with
+   a backslash, no semicolon, and they do not exist for application code.
+5. **How do you get a clean database for tests?** A dedicated database plus version-controlled `schema.sql` and
+   `seed.sql`, reproducible with one command.
+6. **Trap: is `NULL` the same as an empty string?** No. `NULL` means unknown or missing; an empty string is a known
+   value. They behave differently in comparisons and aggregates.
+
+  </TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Підключитися | `psql -h localhost -U postgres -d movieclub` | |
+| Створити БД | `CREATE DATABASE` | `CREATE DATABASE movieclub;` |
+| Список таблиць / структура | мета-команди | `\dt`, `\d members` |
+| Виконати файл | `-f` або `\i` | `psql -d movieclub -f db/schema.sql` |
+| Автоінкремент `id` | `GENERATED ALWAYS AS IDENTITY` | `id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY` |
+| Вставити рядки | `INSERT INTO … VALUES` | `INSERT INTO members (name, email) VALUES ('A','a@example.test');` |
+| Повторюваний скрипт | `DROP TABLE IF EXISTS … CASCADE` | на початку `schema.sql` |
+| Docker (необов'язково) | `docker run` | `docker run --name movieclub-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgres:17` |
+
+**Золоті правила:** (1) SQL живе у файлах репозиторію, а не в голові; (2) кожен SQL-запит закінчується `;`;
+(3) паролі — тільки у змінних оточення.
+
+<LessonProgress module="t04-sql-postgres" lesson="01-relational-setup" />

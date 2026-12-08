@@ -1,0 +1,426 @@
+---
+title: "Healthcheck, порядок старту, profiles і override"
+description: "Ти налаштовуєш healthcheck і порядок старту, ділиш стенд на profiles і керуєш dev/CI-відмінностями через override-файли."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Стек «API + PostgreSQL + тести» в Compose](/track/t08-docker/05-app-db-tests-compose/) · [docker-compose: сервіси, залежності, env](/track/t08-docker/04-compose/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Найпідступніший вид флейку в контейнерних стендах — **гонка при старті**. Тести пройшли 9 разів з 10, а на десятий CI
+повідомив `ECONNREFUSED`. Причина: БД або API були «запущені», але ще не «готові». Якщо ти лікуєш це `sleep 10` у
+скрипті, то або втрачаєш час у кожному прогоні, або все одно іноді програєш гонку на повільному раннері.
+
+Друга біль: один і той самий compose-файл потрібен у трьох режимах: локальна розробка (порти відкриті, код
+змонтований), CI (нічого зайвого, прогін тестів) і «просто підніми мені стенд, тести не запускай». Копіювати файли — шлях до
+розбіжностей. Для цього є **profiles** і **override**.
+
+## Концепція
+
+### «Запущений» ≠ «готовий»
+
+Контейнер має стани: створений, запущений, завершений. Але Docker не знає, що відбувається всередині процесу:
+PostgreSQL може ще виконувати ініціалізацію, Nest — підключатися до БД. Для цього є **healthcheck**: команда, яку Docker
+виконує періодично, щоб дізнатися, чи сервіс справді працює.
+
+Стани здоров'я: `starting` → `healthy` (або `unhealthy`). Дивись їх у `docker compose ps`.
+
+### Анатомія healthcheck
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U club -d club"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+```
+
+| Поле | Значення |
+|---|---|
+| `test` | Команда перевірки. Код виходу 0 = здоровий, 1 = ні |
+| `interval` | Як часто запускати перевірку |
+| `timeout` | Скільки чекати на відповідь команди |
+| `retries` | Скільки поспіль невдач, щоб визнати сервіс `unhealthy` |
+| `start_period` | «Пільговий» час на старт: невдачі в ньому не рахуються до `retries` |
+
+Форми `test`:
+
+- `["CMD", "бінарник", "арг"]` — запуск без shell (передбачуваніше, не потребує shell у контейнері).
+- `["CMD-SHELL", "команда"]` — через shell (потрібно для пайпів і змінних).
+- `["NONE"]` — вимкнути healthcheck, успадкований з образу.
+
+**Яку перевірку писати.** Для PostgreSQL — `pg_isready` (є в образі). Для HTTP-сервісу — запит до **лише
+легкого ендпоінта `/health`**, який відповідає 200, коли застосунок готовий (і, за потреби, БД доступна). Не роби
+healthcheck через важкий ендпоінт (логін, великі вибірки): його викликають кожні кілька секунд.
+
+У `slim`-образі Node немає `curl`/`wget`, тож перевірку роблять самим Node:
+
+```yaml
+healthcheck:
+  test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+  interval: 3s
+  timeout: 3s
+  retries: 20
+  start_period: 5s
+```
+
+Така ж перевірка може бути вшита й у Dockerfile інструкцією `HEALTHCHECK`; у Compose значення з файлу має пріоритет. Для
+тестового стенду зручніше тримати її в compose-файлі, де видно весь стенд.
+
+### Порядок старту: `depends_on` з `condition`
+
+```yaml
+services:
+  api:
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+```
+
+| Умова | Коли залежний сервіс стартує |
+|---|---|
+| `service_started` | Коли залежність запущена (за замовчуванням) |
+| `service_healthy` | Коли залежність стала `healthy` |
+| `service_completed_successfully` | Коли залежність завершилась з кодом 0 (одноразові задачі) |
+
+Це **правильна відповідь на гонки при старті** замість `sleep`. Якщо залежність так і не стає healthy, Compose
+повідомить про помилку, а не залишить стенд у стані «щось не так».
+
+### Що залишається на стороні застосунку
+
+Healthcheck не відміняє стійкості самого застосунку. Навіть у production БД може перезапуститись, тож застосунок мусить
+вміти повторювати підключення. Для стенду достатньо healthcheck, але пам'ятай про розділ про стійкість у модулі про архітектуру.
+
+Іноді потрібен «ручний» очікувач — наприклад, скрипт `scripts/wait-for-url.ts` з модуля про Node.js. Він вміє чекати
+URL і зазвичай корисний у CI, коли сервіс стоїть поза Compose. Усередині Compose перевага за healthcheck.
+
+### Profiles: частина стенду за вимогою
+
+**Profile** — мітка на сервісі. Сервіс із профілем **не стартує за замовчуванням**, лише коли профіль
+активовано.
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    # без profiles: стартує завжди
+
+  api:
+    build: ./apps/api
+    depends_on:
+      db:
+        condition: service_healthy
+
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.tests
+    profiles: ["test"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  adminer:
+    image: adminer:4
+    profiles: ["tools"]
+    ports:
+      - "8081:8080"
+```
+
+Тепер:
+
+```sh
+docker compose up -d                          # db + api; без тестів і без adminer
+docker compose --profile tools up -d          # + веб-інтерфейс БД
+docker compose --profile test up --abort-on-container-exit --exit-code-from tests
+```
+
+Активувати профіль можна й змінною: `COMPOSE_PROFILES=test,tools docker compose up`. Прапорець `--profile` пишеться
+**перед** підкомандою.
+
+Корисний нюанс: якщо ти явно вкажеш сервіс з профілем у команді (`docker compose run --rm tests`), Compose запустить його без
+додавання `--profile`. Тож `run` зручний для разового прогону тестів.
+
+Типовий поділ:
+
+| Profile | Що містить |
+|---|---|
+| (нема) | Ядро стенду: `db`, `migrate`, `api` |
+| `test` | `tests` (Playwright) |
+| `tools` | Допоміжне для людини: Adminer/pgAdmin, Mailhog тощо |
+
+### Override: різні режими з одного файлу
+
+Compose автоматично читає **два файли**: `docker-compose.yml` і, якщо він є, `docker-compose.override.yml`, та зливає їх. Значення з
+override доповнюють або перевизначають базові.
+
+```yaml
+# docker-compose.yml — база, однакова всюди
+services:
+  api:
+    build: ./apps/api
+    environment:
+      NODE_ENV: test
+```
+
+```yaml
+# docker-compose.override.yml — лише для локальної розробки (підхоплюється автоматично)
+services:
+  api:
+    ports:
+      - "3000:3000"
+  db:
+    ports:
+      - "5433:5432"
+```
+
+Локально `docker compose up` дає відкриті порти для зручності. У CI ми **не хочемо** override, тому явно вказуємо файли:
+
+```sh
+docker compose -f docker-compose.yml up --build --abort-on-container-exit --exit-code-from tests
+```
+
+Якщо `-f` задано, автоматичний пошук override **не відбувається**. Окремий CI-варіант теж можна зробити файлом:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.ci.yml --profile test up ...
+```
+
+Правила злиття: скаляри (рядки, числа) перезаписуються; мапи (наприклад, `environment`) зливаються по ключах; списки
+`ports`, `volumes` додаються. Не впевнений у результаті — виведи `docker compose config`.
+
+<Aside type="tip" title="Що в базі, що в override">
+База: те, без чого стенд не працює (образи, залежності, healthchecks). Override: зручності розробника (порти, bind mount
+коду, додаткові сервіси). CI-файл: лише відмінності CI (змінні, прапорці).
+</Aside>
+
+### Логи й діагностика healthcheck
+
+```sh
+docker compose ps                         # колонка STATUS: healthy/unhealthy
+docker inspect --format "{{json .State.Health}}" <контейнер>   # історія перевірок
+docker compose logs -f api
+```
+
+У `State.Health.Log` видно вивід і код виходу останніх перевірок — це перше, що треба відкрити, якщо сервіс «чомусь unhealthy».
+
+### Чекаємо, але не вічно
+
+Healthcheck із `retries: 20` і `interval: 2s` дає сервісу близько 40 секунд. Підбирай з запасом для **найповільнішого** середовища (CI-раннер),
+а не свого ноутбука. Але й не став нескінченних очікувань: якщо стенд справді зламаний, пайплайн має швидко впасти з
+діагностичним повідомленням, а не висіти.
+
+## Типові помилки
+
+1. **`sleep 10` замість healthcheck.** Або марнуєш час, або на повільній машині не вистачає. Використовуй
+   `service_healthy`.
+2. **Healthcheck, що завжди «зелений».** `test: ["CMD", "true"]` або перевірка лише порту. Перевіряй реальну готовність (`pg_isready`,
+   `/health` зі статусом 200).
+3. **`curl` у healthcheck образу, де його немає.** Перевірка падає, сервіс `unhealthy`, а застосунок насправді працює. Використовуй Node
+   або встанови `curl` свідомо.
+4. **Забути `start_period`.** Повільний старт рахується як невдачі й виводить сервіс в `unhealthy` ще до готовності.
+5. **Override підхоплюється в CI.** Відкриті порти й bind mount-и лишаються в пайплайні й дають різну поведінку.
+   У CI вказуй `-f` явно.
+6. **`--profile` після підкоманди.** `docker compose up --profile test` не спрацює; правильно: `docker compose --profile test up`.
+7. **Дублювання сервісів у кількох файлах замість override.** Розходиться конфігурація, чого й намагались уникнути.
+
+## Документація та ресурси
+
+1. [Compose: порядок запуску](https://docs.docker.com/compose/how-tos/startup-order/) — `depends_on`, healthcheck і чому важливо чекати готовності.
+2. [Compose: profiles](https://docs.docker.com/compose/how-tos/profiles/) — як вмикати групи сервісів.
+3. [Compose: кілька файлів і merge](https://docs.docker.com/compose/how-tos/multiple-compose-files/) — override, `-f`, правила злиття.
+4. [Compose file reference: healthcheck](https://docs.docker.com/reference/compose-file/services/#healthcheck) — повний перелік полів.
+5. [Образ postgres на Docker Hub](https://hub.docker.com/_/postgres) — що встановлено в образі (`pg_isready`).
+
+## Практика
+
+🟢 **Розминка: побачити стани.**
+Додай `healthcheck` для `db` і `api` у своєму compose-файлі. Підніми стенд і виконуй `docker compose ps`
+кілька разів протягом старту.
+*Критерій готовності:* ти бачиш перехід `starting` → `healthy` обох сервісів; у нотатках — скільки секунд зайняв старт кожного.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка команда з образу postgres перевіряє готовність БД?
+2. Compose file reference: `healthcheck`.
+3. Фрагмент: `test: ["CMD-SHELL", "pg_isready -U club -d club"]`.
+
+</details>
+
+🟡 **Основне: довести, що `sleep` не потрібен.**
+Прибери з пайплайна будь-які паузи. Заміни на `depends_on` з `condition`. Запусти повний прогін 5 разів поспіль.
+*Критерій готовності:* 5 з 5 прогонів проходять без помилок підключення; у нотатках — які саме залежності ти налаштував.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка умова гарантує, що БД готова приймати запити?
+2. Розділ про startup order у документації Compose.
+3. Фрагмент: `depends_on: { db: { condition: service_healthy } }` — запиши його блочним YAML.
+
+</details>
+
+🟡 **Основне: profiles.**
+Додай профілі: `test` для сервісу `tests`, `tools` для Adminer (веб-інтерфейс БД, порт 8081).
+*Критерій готовності:* `docker compose up -d` не запускає `tests` і `adminer`; `--profile tools` додає Adminer, який відкривається в браузері й
+підключається до `db`; `docker compose run --rm tests` запускає тести без явного `--profile`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який ключ сервісу робить його «опційним»?
+2. Compose: profiles; порядок `--profile` і підкоманди.
+3. Фрагмент: `profiles: ["tools"]`.
+
+</details>
+
+🟡 **Основне: dev і CI з одного файлу.**
+Винеси публікацію портів у `docker-compose.override.yml`. Перевір, що локально `docker compose up -d` відкриває порти, а команда з
+`-f docker-compose.yml` — ні. Онови `scripts/test-docker.ts` так, щоб він завжди використовував `-f docker-compose.yml`.
+*Критерій готовності:* `docker compose -f docker-compose.yml config` не містить `ports`, а `docker compose config` — містить.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що відбувається з автоматичним override, коли вказано `-f`?
+2. Compose: multiple files, правила merge.
+3. Фрагмент: `compose('-f', 'docker-compose.yml', '--profile', 'test', 'up', ...)`.
+
+</details>
+
+🔴 **Виклик: «зламаний» healthcheck.**
+Підлаштуй так, щоб API стартував повільніше (наприклад, штучна затримка 20 секунд у `main.ts` через змінну `STARTUP_DELAY_MS` — лише для
+експерименту). Подивись, що буде з різними `start_period`/`retries`. Знайди мінімальні значення, за яких стенд стабільно піднімається, і дай запас.
+Окремо навмисно зроби `/health`, що повертає 500, і покажи, як Compose повідомляє про проблему.
+*Критерій готовності:* у нотатках — таблиця «налаштування → результат»; ти пояснюєш, чому для CI запас має бути більшим, ніж для ноутбука.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що рахується невдачею під час `start_period`?
+2. `docker inspect` і `State.Health.Log`.
+3. Фрагмент: `docker inspect --format "{{json .State.Health}}" назва_контейнера`.
+
+</details>
+
+### У портфоліо
+
+- Оновлений `docker-compose.yml` із healthcheck-ами, `depends_on` з `condition`, профілями `test` і `tools`.
+- `docker-compose.override.yml` для локальної розробки; `scripts/test-docker.ts` використовує лише базовий файл.
+- У `docs/docker-notes.md` — розділ «Порядок старту й profiles»: таблиця умов `depends_on` і приклади команд.
+
+## Самоперевірка
+
+<details>
+<summary>Чому `depends_on` без `condition` не рятує від `ECONNREFUSED`?</summary>
+
+Він чекає лише запуску контейнера, а не готовності процесу всередині. Потрібен healthcheck і `service_healthy`.
+
+</details>
+
+<details>
+<summary>Для чого `start_period`?</summary>
+
+Дає сервісу час на старт: невдалі перевірки в цьому вікні не рахуються до `retries`, тож повільний старт не помічається як поломка.
+
+</details>
+
+<details>
+<summary>Для чого `service_completed_successfully`?</summary>
+
+Для одноразових задач (міграції, seed): залежний сервіс стартує лише після завершення задачі з кодом 0.
+
+</details>
+
+<details>
+<summary>Що таке profile і коли він корисний?</summary>
+
+Мітка, що робить сервіс опційним. Корисно для тестів, інструментів розробника та інших частин стенду, які не потрібні завжди.
+
+</details>
+
+<details>
+<summary>Як працює `docker-compose.override.yml`?</summary>
+
+Compose автоматично зливає його з базовим файлом, якщо `-f` не вказано; значення з override доповнюють чи перезаписують базові.
+
+</details>
+
+<details>
+<summary>Як у CI гарантувати, що override не підхопився?</summary>
+
+Явно вказати `-f docker-compose.yml` (і потрібні додаткові файли): автопошук override тоді вимикається.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке healthcheck і навіщо він у тестовому стенді?** Періодична перевірка готовності; усуває гонки при старті.
+2. **Як налаштувати порядок: БД → міграції → API → тести?** `depends_on` з `service_healthy` і `service_completed_successfully`.
+3. **`sleep` чи healthcheck?** Healthcheck: детермінований, не марнує час, не залежить від потужності машини.
+4. **Що таке profiles?** Опційні групи сервісів, що вмикаються `--profile`/`COMPOSE_PROFILES`.
+5. **Як розділити dev і CI конфігурацію?** Базовий файл + `docker-compose.override.yml` для dev; у CI явний `-f`.
+6. **Як діагностувати `unhealthy`?** `docker compose ps`, `docker inspect` (`State.Health.Log`), логи сервісу.
+7. **Питання з пасткою:** «Сервіс `healthy`, отже все працює?» Лише те, що перевіряє тест: легка перевірка може не виявити
+   проблем з БД, міграціями чи залежностями.
+8. **Питання з пасткою:** «Чому в CI прогін повільніший і падає по таймауту healthcheck, а локально ні?» Раннер повільніший;
+   `start_period`/`retries` підібрані під ноутбук.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is a healthcheck and why use it in a test environment?** A periodic readiness probe; it removes startup
+   races between dependent services.
+2. **How do you order DB, migrations, API and tests?** `depends_on` with `service_healthy` and
+   `service_completed_successfully`.
+3. **`sleep` or healthcheck?** Healthcheck: deterministic, no wasted time, independent of machine speed.
+4. **What are Compose profiles?** Optional groups of services activated via `--profile` or `COMPOSE_PROFILES`.
+5. **How do you separate local and CI configuration?** A base file plus an override for local development; in CI
+   pass explicit `-f` files so the override is not picked up.
+6. **How do you debug an unhealthy service?** `docker compose ps`, `docker inspect` for `State.Health.Log`, service logs.
+7. **Trap: "The service is healthy, so it works."** Only what the probe checks. A shallow probe can miss database
+   or dependency problems.
+8. **Trap: "The stack comes up locally but times out in CI."** The runner is slower; `start_period` and `retries`
+   were tuned to a laptop. Leave headroom for the slowest environment.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Healthcheck БД | `pg_isready` | `test: ["CMD-SHELL", "pg_isready -U club -d club"]` |
+| Healthcheck API без curl | `node -e fetch` | `["CMD","node","-e","fetch(...)..."]` |
+| Чекати готовності | `condition` | `service_healthy` |
+| Чекати завершення | `condition` | `service_completed_successfully` |
+| Пільговий старт | `start_period` | `start_period: 5s` |
+| Опційний сервіс | `profiles` | `profiles: ["test"]` |
+| Увімкнути profile | прапорець/змінна | `docker compose --profile test up` · `COMPOSE_PROFILES=test` |
+| Dev-налаштування | override-файл | `docker-compose.override.yml` |
+| CI без override | `-f` | `docker compose -f docker-compose.yml up` |
+| Перевірити злиття | `config` | `docker compose config` |
+| Дивитись стан | `ps`, `inspect` | `docker inspect --format "{{json .State.Health}}" X` |
+
+**Золоті правила:**
+1. Готовність — це healthcheck + `service_healthy`, а не `sleep`.
+2. База — для всіх, override — для зручності розробника, `-f` — для відтворюваного CI.
+3. Підбирай таймаути під найповільніше середовище й перевіряй справжню готовність, а не лише «порт відкритий».
+
+<LessonProgress module="t08-docker" lesson="06-healthchecks-profiles" />

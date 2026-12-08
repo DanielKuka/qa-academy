@@ -1,0 +1,454 @@
+---
+title: "Стійкість: таймаути, ретраї, circuit breaker, ідемпотентність"
+description: "Ти розумієш патерни стійкості й умієш перевіряти тестами, що система переживає збої залежностей без каскаду й дублікатів."
+sidebar:
+  order: 8
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Трасування: OpenTelemetry](/track/t12-architecture/07-tracing-otel/) · [Черги: BullMQ](/track/t12-architecture/03-queues-bullmq/) · [Взаємодія сервісів](/track/t12-architecture/02-service-communication/).
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Сервіс `members` став відповідати по 30 секунд. `votes` чекає кожну відповідь, його потоки заповнюються
+запитами, що висять; тепер повільний і `votes`, а за ним — API-шлюз. Один хворий сервіс поклав усе. Це
+**каскадна відмова (cascading failure)**.
+
+Інший випадок: клієнт натиснув «Проголосувати», з'єднання обірвалось, застосунок автоматично повторив запит.
+Тепер у БД два голоси від одного користувача. Мережа ненадійна, повтор неминучий, тому **сервер має вміти
+безпечно приймати повтор** — ідемпотентність.
+
+QA в розподіленій системі не лише перевіряє «працює в хорошу погоду», а й питає: «що буде, якщо залежність
+повільна, мертва чи відповідає напівправду?» Це і є тестування стійкості (resilience).
+
+## Концепція
+
+### Принцип: збій — норма
+
+У розподіленій системі збої не рідкість, а звичайний режим. **Стійкість (resilience)** — здатність системи
+продовжувати працювати (можливо, у обмеженому режимі) й відновлюватись при збоях залежностей. Набір базових
+захистів:
+
+| Патерн | Проти чого | Одним реченням |
+|---|---|---|
+| **Таймаут** | Зависання | Не чекати вічно |
+| **Retry** (повтор) | Тимчасові збої | Спробувати ще, але розумно |
+| **Circuit breaker** | Каскад | Перестати бити по хворому сервісу |
+| **Fallback** | Недоступність | Дати спрощену відповідь |
+| **Ідемпотентність** | Дублікати від повторів | Повтор не змінює результат |
+| **Bulkhead** | Витік збою на все | Окремі «відсіки» ресурсів |
+
+### 1. Таймаути
+
+Запит без таймауту може висіти скільки завгодно. У Node.js (`fetch`) таймаут задається сигналом:
+
+```ts
+const res = await fetch(`${process.env.MEMBERS_URL}/v1/members/${id}`, {
+  signal: AbortSignal.timeout(2000),   // через 2 секунди запит буде перервано з помилкою
+});
+```
+
+Як обирати значення: орієнтуйся на **p99 нормальної відповіді** (з метрик!) + запас, а не на «10 секунд, щоб
+напевно». Загальний час запиту користувача має бути більшим за суму таймаутів у ланцюжку, але таймаут
+залежності — меншим, ніж таймаут клієнта, що чекає на тебе.
+
+Тест таймауту — завжди окремий: запусти «залежність», що відповідає повільно (локальний сервер з `setTimeout`),
+і перевір, що твій код зупиняється за ≈ таймаут і повертає зрозумілу помилку.
+
+### 2. Retry: повторювати розумно
+
+Повтор допомагає від **тимчасових** збоїв. Але наївний повтор шкодить:
+
+- **retry storm**: сервіс захворів, усі клієнти повторюють одночасно й добивають його;
+- повтор **неідемпотентної** операції створює дублікати;
+- повтор помилок 4xx безглуздий.
+
+Правила розумного повтору:
+
+1. Повторюй лише **тимчасові** помилки: таймаут, обрив з'єднання, 502/503/504, 429 (з урахуванням `Retry-After`).
+2. Обмеж кількість спроб.
+3. **Exponential backoff** + **jitter** (випадковий розкид), щоб клієнти не повторювали синхронно.
+4. Повторюй лише ідемпотентні операції (або з ключем ідемпотентності).
+
+```ts
+export async function withRetry<T>(
+  fn: (attempt: number) => Promise<T>,
+  opts: { attempts: number; baseDelayMs: number; shouldRetry?: (err: unknown) => boolean },
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= opts.attempts; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastError = err;
+      const retryable = opts.shouldRetry ? opts.shouldRetry(err) : true;
+      if (!retryable || attempt === opts.attempts) break;
+      const ceiling = opts.baseDelayMs * 2 ** (attempt - 1);   // 100, 200, 400, ...
+      await new Promise((r) => setTimeout(r, Math.random() * ceiling));   // «full jitter»
+    }
+  }
+  throw lastError;
+}
+```
+
+Це продовження функції `retry` з [Т01](/track/t01-typescript/). У черзі BullMQ те саме робить `attempts` + `backoff`
+(урок [3](/track/t12-architecture/03-queues-bullmq/)).
+
+### 3. Circuit breaker
+
+**Circuit breaker** (автоматичний вимикач) — стежить за помилками виклику й, коли їх забагато, **перестає
+викликати** залежність на певний час, одразу повертаючи помилку. Це дає хворому сервісу видихнути, а
+тобі — швидку відмову замість зависання.
+
+Три стани:
+
+```text
+        помилок >= порогу
+CLOSED ──────────────────► OPEN
+(усе проходить)           (одразу відмова)
+   ▲                          │ минув resetTimeout
+   │ пробний успіх            ▼
+   └──────────────────── HALF-OPEN
+                        (пускає пробний запит;
+                         невдача -> знову OPEN)
+```
+
+Мінімальна реалізація з **ін'єкцією годинника** (щоб тестувати без очікування):
+
+```ts
+type State = 'closed' | 'open' | 'half-open';
+
+export class CircuitBreaker {
+  private state: State = 'closed';
+  private failures = 0;
+  private openedAt = 0;
+  private readonly failureThreshold: number;
+  private readonly resetTimeoutMs: number;
+  private readonly now: () => number;
+
+  constructor(failureThreshold: number, resetTimeoutMs: number, now: () => number = Date.now) {
+    this.failureThreshold = failureThreshold;
+    this.resetTimeoutMs = resetTimeoutMs;
+    this.now = now;
+  }
+
+  getState(): State {
+    return this.state;
+  }
+
+  async exec<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.state === 'open') {
+      if (this.now() - this.openedAt < this.resetTimeoutMs) throw new Error('circuit open');
+      this.state = 'half-open';                       // час минув: пробуємо
+    }
+    try {
+      const result = await fn();
+      this.failures = 0;
+      this.state = 'closed';
+      return result;
+    } catch (err) {
+      this.failures += 1;
+      if (this.state === 'half-open' || this.failures >= this.failureThreshold) {
+        this.state = 'open';
+        this.openedAt = this.now();
+      }
+      throw err;
+    }
+  }
+}
+```
+
+У реальних проєктах беруть перевірену бібліотеку (наприклад, `opossum` для Node.js; перевір її документацію),
+а власна реалізація тут — щоб зрозуміти механіку й навчитись тестувати.
+
+Тест без `sleep` завдяки підміненому годиннику:
+
+```ts
+import { test, expect } from '@playwright/test';
+
+test('breaker відкривається після помилок і закривається після успіху', async () => {
+  let time = 0;
+  const breaker = new CircuitBreaker(2, 1000, () => time);
+  const fail = async () => { throw new Error('boom'); };
+
+  await breaker.exec(fail).catch(() => {});
+  await breaker.exec(fail).catch(() => {});
+  expect(breaker.getState()).toBe('open');
+
+  await expect(breaker.exec(async () => 'ok')).rejects.toThrow('circuit open');   // запит навіть не виконано
+
+  time = 1500;                                           // «минуло» 1,5 секунди
+  expect(await breaker.exec(async () => 'ok')).toBe('ok');
+  expect(breaker.getState()).toBe('closed');
+});
+```
+
+### 4. Fallback і деградація
+
+Коли залежність недоступна, іноді можна дати **спрощений результат**: кеш із застарілими даними, значення
+за замовчуванням, відкладену обробку через чергу. Приклад: профіль користувача без аватара, якщо сервіс картинок
+лежить. Важливо проектувати свідомо: що **критично** (голос має зберегтись), а що **«приємно мати»**
+(сповіщення, аватар).
+
+### 5. Ідемпотентність
+
+Операція **ідемпотентна**, якщо повторне виконання з тими ж вхідними даними дає той самий результат, що й одне.
+
+- `GET`, `PUT`, `DELETE` за визначенням HTTP мають бути ідемпотентними;
+- `POST` — ні, тому для нього вводять **ключ ідемпотентності (idempotency key)**: клієнт додає заголовок
+  `Idempotency-Key: <унікальне значення>`, сервер запам'ятовує результат за ключем і при повторі повертає його.
+
+```ts
+export class IdempotencyStore<T> {
+  private readonly done = new Map<string, T>();   // у реальності — БД чи Redis із TTL
+
+  async run(key: string, fn: () => Promise<T>): Promise<T> {
+    const existing = this.done.get(key);
+    if (existing !== undefined) return existing;  // повтор: віддаємо збережений результат
+    const result = await fn();
+    this.done.set(key, result);
+    return result;
+  }
+}
+```
+
+Це спрощена версія: у ній є **гонка** (два одночасні запити з одним ключем обоє пройдуть). У продакшні
+використовують унікальне обмеження в БД (`UNIQUE (idempotency_key)`) або атомарне `SET NX` у Redis. Для QA
+це готовий тест: два паралельні запити з одним ключем -> лише один побічний ефект.
+
+Той самий принцип — у воркері черги: перевірка за `eventId` ([урок 3](/track/t12-architecture/03-queues-bullmq/)).
+
+### 6. Bulkhead (відсіки)
+
+Як у кораблі: пробоїна в одному відсіку не топить увесь корабель. У коді це **окремі пули ресурсів**: окрема
+черга/ліміт паралельності для повільної залежності, щоб її проблеми не «з'їли» всі потоки чи з'єднання
+(наприклад, `concurrency` воркера для сповіщень окремо від основного API).
+
+### Як тестувати стійкість
+
+| Що перевіряємо | Як |
+|---|---|
+| Таймаут спрацьовує | Повільна залежність-заглушка, вимір часу відмови |
+| Ретраї помірні | Залежність, що падає N разів, потім успіх; лічильник викликів |
+| Breaker відкривається/закривається | Підміна годинника, перелік станів |
+| Ідемпотентність | Той самий запит двічі та паралельно; один побічний ефект |
+| Деградація | Вимкнути залежність (`docker compose stop`) і перевірити режим |
+| Каскад | Навантаження (k6) при повільній залежності: чи лишається API живим |
+
+Щоб навмисно **ламати мережу**, є інструменти фаз «chaos»: наприклад, Toxiproxy (проксі, що додає затримки,
+обриви). Для навчання зазвичай вистачає `docker compose stop/pause` і власних заглушок із затримкою.
+
+<Aside type="tip" title="Спостереження під час збою">
+Тестуючи стійкість, відкрий Grafana й Jaeger поруч: після відмови залежності має зрости лічильник помилок
+і з'явитись спрацьований breaker; трейс покаже швидку відмову замість довгого очікування. Метрики стану breaker
+(`circuit_state`) — гарна ідея для власної інструментації.
+</Aside>
+
+## Типові помилки
+
+1. **Без таймаутів.** Один повільний сервіс блокує все. Правильно: таймаут на кожен вихідний виклик.
+2. **Повтор без jitter і без межі.** Retry storm. Правильно: exponential backoff + jitter + ліміт спроб.
+3. **Повторювати `POST` без ключа ідемпотентності.** Дублікати голосів і платежів. Правильно: `Idempotency-Key`
+   і унікальність на сервері.
+4. **Повторювати 4xx.** Помилка клієнта не зникне. Правильно: `shouldRetry` лише для тимчасових помилок.
+5. **Breaker із тестами на `sleep`.** Повільно й нестабільно. Правильно: ін'єкція годинника.
+6. **Ідемпотентність без атомарності.** Гонка між перевіркою й записом. Правильно: унікальний індекс або `SET NX`.
+7. **Фолбек, що ховає проблему.** Система «працює» на заглушках, ніхто не знає. Правильно: метрика й лог при спрацюванні.
+
+## Документація та ресурси
+
+- [MDN: AbortSignal.timeout()](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static) — як працює таймаут для `fetch`.
+- [Martin Fowler: CircuitBreaker](https://martinfowler.com/bliki/CircuitBreaker.html) — класичний опис патерну.
+- [microservices.io: Circuit Breaker](https://microservices.io/patterns/reliability/circuit-breaker.html) — патерн у контексті мікросервісів.
+- [AWS Architecture Blog: Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/) — чому jitter важливий (перевір, що стаття відкривається).
+- [opossum (GitHub)](https://github.com/nodeshift/opossum) — готовий circuit breaker для Node.js.
+- [Toxiproxy (GitHub)](https://github.com/Shopify/toxiproxy) — інструмент для імітації мережевих збоїв (для огляду).
+
+## Практика
+
+### 🟢 Розминка: таймаут
+
+Створи заглушку-залежність, що відповідає через 3 секунди (простий HTTP-сервер у `playground/`). Виклич її з `fetch`
+і `AbortSignal.timeout(500)`.
+
+**Критерій готовності:** виклик завершується за ≈ 500 мс помилкою; скрипт друкує тривалість і ім'я помилки.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яке ім'я має помилка, що кидається при таймауті: перевір `err.name`.
+2. Подивись у MDN `AbortSignal.timeout()`.
+3. `const t0 = performance.now(); ... console.log(performance.now() - t0)`.
+
+</details>
+
+### 🟡 Основне 1: retry з тестами
+
+Додай `withRetry` у `src/utils`. Напиши тести: (а) залежність падає двічі й повертає успіх -> 3 виклики; (б) помилка 400 не
+повторюється; (в) після вичерпання спроб кидається остання помилка.
+
+**Критерій готовності:** тести зелені й виконуються менш ніж за секунду (`baseDelayMs` малий); у (б) лічильник
+викликів дорівнює 1.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як функція дізнається, що помилка нетимчасова?
+2. Подивись на параметр `shouldRetry`.
+3. `shouldRetry: (e) => !(e instanceof HttpError && e.status < 500)`.
+
+</details>
+
+### 🟡 Основне 2: circuit breaker
+
+Реалізуй або підключи breaker навколо виклику «зовнішньої» залежності (наприклад, відправника сповіщень). Покрий
+тестами всі три стани з підміною годинника. Додай `Gauge` зі станом (0 — closed, 1 — open, 2 — half-open).
+
+**Критерій готовності:** тест проходить без `sleep`; у `/metrics` видно стан breaker, що змінюється під час
+ручного експерименту.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що має статись у стані half-open після невдалого пробного запиту?
+2. Згадай `Gauge` із [уроку про метрики](/track/t12-architecture/06-metrics/).
+3. `breakerState.set({ closed: 0, open: 1, 'half-open': 2 }[breaker.getState()])`.
+
+</details>
+
+### 🟡 Основне 3: ідемпотентний POST
+
+Додай підтримку заголовка `Idempotency-Key` для `POST /votes`. Збережи ключ у БД з унікальним обмеженням.
+
+**Критерій готовності:** два **паралельні** запити (`Promise.all`) з одним ключем дають один запис у БД й однакову
+відповідь; запит без ключа поводиться як раніше.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи достатньо «перевірити, а потім записати» при паралельних запитах?
+2. Подивись `INSERT ... ON CONFLICT` у документації PostgreSQL.
+3. Таблиця `idempotency_keys(key text primary key, response jsonb)`.
+
+</details>
+
+### 🔴 Виклик: каскад під навантаженням
+
+Зроби «залежність» із затримкою 5 секунд. Запусти k6-навантаження на ендпоінт, що її викликає: (а) без таймауту
+й breaker; (б) з таймаутом 500 мс і breaker. Порівняй p95, кількість помилок і час відповіді API на інших
+ендпоінтах (наприклад, `GET /events`).
+
+**Критерій готовності:** у нотатці — таблиця «до/після» з цифрами; у варіанті (б) решта ендпоінтів лишаються
+швидкими, у (а) деградують.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме вичерпується в (а): потоки, з'єднання, пам'ять?
+2. Скористайся thresholds із [Т10](/track/t10-performance-k6/).
+3. Для швидкого порівняння запусти той самий сценарій двічі зі змінною середовища `RESILIENCE=on/off`.
+
+</details>
+
+### У портфоліо
+
+- `src/utils/retry.ts`, `src/utils/circuit-breaker.ts`, підтримка `Idempotency-Key`.
+- Тести стійкості: retry, breaker із підміною годинника, ідемпотентність при паралельних запитах.
+- У `docs/architecture.md` — розділ «Стійкість»: таймаути, політика повторів, поведінка при збої залежностей.
+
+## Самоперевірка
+
+<details>
+<summary>Чим небезпечний повтор без jitter?</summary>
+
+Усі клієнти повторюють синхронно й добивають сервіс (retry storm). Jitter розносить повтори в часі.
+
+</details>
+
+<details>
+<summary>Які три стани має circuit breaker?</summary>
+
+Closed (пропускає), open (одразу відмова), half-open (пробний запит після паузи).
+
+</details>
+
+<details>
+<summary>Що таке ідемпотентність і чому `POST` потребує ключа?</summary>
+
+Повтор дає той самий результат. `POST` за природою створює новий ресурс, тому ключ дозволяє розпізнати повтор.
+
+</details>
+
+<details>
+<summary>Чому таймаут має бути меншим за таймаут клієнта?</summary>
+
+Інакше клієнт уже відмовився, а сервер усе ще чекає й витрачає ресурси.
+
+</details>
+
+<details>
+<summary>Як тестувати breaker без `sleep`?</summary>
+
+Передати в нього функцію-годинник і в тесті «перемотати» час.
+
+</details>
+
+<details>
+<summary>Що таке каскадна відмова?</summary>
+
+Збій одного сервісу тягне інших через очікування, вичерпання ресурсів і повтори.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як би ти перевірив стійкість сервісу до збою залежності?** Заглушка з затримкою/помилками, вимкнення залежності,
+   перевірка таймаутів, ретраїв, breaker і деградації; спостереження метрик і трейсів.
+2. **Що таке circuit breaker?** Вимикач, що після серії помилок тимчасово припиняє виклики залежності.
+3. **Як зробити `POST` безпечним до повторів?** Ключ ідемпотентності: сервер зберігає результат за ключем,
+   унікальність гарантує БД.
+4. **Чому retry може зашкодити?** Retry storm, дублікати неідемпотентних операцій, повтор безнадійних помилок.
+5. **Що таке bulkhead?** Ізоляція ресурсів, щоб збій в одній частині не з'їв усе.
+6. **З пасткою: «Додамо retry на всі виклики, і буде надійніше».** Ні: без ідемпотентності, backoff, jitter і
+   меж retry посилює збій і створює дублікати.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How would you test a service's resilience to a failing dependency?** A stub with latency or errors, shutting
+   the dependency down, checking timeouts, retries, breaker and degradation, while watching metrics and traces.
+2. **What is a circuit breaker?** A switch that stops calling a dependency for a while after a run of failures.
+3. **How do you make a `POST` safe to retry?** An idempotency key: the server stores the outcome by key and the
+   database enforces uniqueness.
+4. **Why can retries hurt?** Retry storms, duplicates from non-idempotent operations, retrying hopeless errors.
+5. **What is a bulkhead?** Isolating resources so a failure in one part cannot consume everything.
+6. **Trap: "Let's add retries everywhere to be more reliable."** No: without idempotency, backoff, jitter and a
+   cap, retries amplify the failure and create duplicates.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Таймаут `fetch` | `AbortSignal.timeout` | `fetch(url, { signal: AbortSignal.timeout(2000) })` |
+| Розумний retry | backoff + jitter + ліміт | `withRetry(fn, { attempts: 3, baseDelayMs: 100 })` |
+| Не повторювати | `shouldRetry` | лише 5xx/таймаут |
+| Швидка відмова | circuit breaker | `breaker.exec(() => call())` |
+| Безпечний POST | `Idempotency-Key` | унікальний індекс у БД |
+| Тест часу | ін'єкція годинника | `new CircuitBreaker(2, 1000, () => time)` |
+
+Золоті правила:
+
+1. Кожен вихідний виклик: таймаут + план на збій.
+2. Повторюй лише те, що безпечно повторити, і з jitter.
+3. Тестуй не «чи працює», а «що буде, коли залежність лягла».
+
+<LessonProgress module="t12-architecture" lesson="08-resilience" />

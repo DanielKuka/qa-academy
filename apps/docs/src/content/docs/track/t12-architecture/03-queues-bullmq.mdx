@@ -1,0 +1,523 @@
+---
+title: "Черги: BullMQ і Redis, ретраї, dead letters"
+description: "Ти додаєш у застосунок фонову чергу з ретраями й тестуєш її поведінку: успіх, повтор, остаточну відмову, дублікати."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Взаємодія сервісів](/track/t12-architecture/02-service-communication/) · [Docker](/track/t08-docker/) · [async/await](/modules/02-async/).
+> **Час:** ≈ 8 год
+
+## Навіщо це SDET
+
+Користувач проголосував — організатор мав отримати email. Не отримав. У логах API тиша: HTTP-відповідь була
+`201`, а сповіщення «загубилось». Де? Можливо, задачу не поклали в чергу; можливо, воркер впав; можливо,
+SMTP відповів помилкою, і задача тихо зникла після єдиної спроби.
+
+Інший сценарій: нічний прогін показує, що тест «після голосування надходить сповіщення» зелений рівно в 70 %
+запусків. Тест перевіряє результат одразу, а воркер ще не встиг. Це не «флейкі тест», а нерозуміння асинхронності.
+
+Черга змінює правила: **відповідь API більше не означає, що робота зроблена**. Інженер якості мусить уміти
+(1) бачити стан черги, (2) змушувати воркер падати й перевіряти повтори, (3) чекати результату без `sleep`.
+
+## Концепція
+
+### Навіщо потрібна черга
+
+**Черга (queue)** — буфер між тим, хто створює роботу (producer), і тим, хто її виконує (worker/consumer).
+
+```text
+API (producer) --> [ черга в Redis ] --> Worker --> SMTP / інший сервіс
+   відповідає           зберігає           виконує
+   одразу               задачі             у фоні
+```
+
+Що це дає:
+
+- API відповідає швидко: повільна робота (email, звіт, зображення) йде у фон;
+- **згладжування піків**: 1000 голосів за секунду не кладуть SMTP, їх розбирають у власному темпі;
+- **повтори**: збій сторонньої системи не втрачає задачу;
+- масштабування воркерів незалежно від API.
+
+Ціна: **кінцева узгодженість** (результат не одразу), ризик дублікатів і необхідність моніторингу черги.
+
+### Redis і BullMQ: що це
+
+**Redis** — швидке сховище «ключ-значення» в пам'яті. **BullMQ** — бібліотека для Node.js, що реалізує
+чергу поверх Redis: зберігає задачі (jobs), розподіляє їх між воркерами, керує повторами й затримками.
+
+Підніми Redis у `docker-compose.yml` портфоліо:
+
+```yaml
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+```
+
+```sh
+docker compose up -d redis
+docker compose exec redis redis-cli ping   # PONG
+```
+
+Встанови бібліотеку: `npm install bullmq`. (У NestJS є обгортка `@nestjs/bullmq` — перевір її документацію
+й версії; нижче використовуємо «чистий» BullMQ, щоб зрозуміти суть.)
+
+### Життєвий цикл задачі
+
+```text
+ add()                       воркер бере
+  │                              │
+  ▼                              ▼
+waiting ───────────────────► active ──► completed
+  ▲   (delayed: чекає час)      │
+  │                             ├──► (помилка, спроби лишились) ──► delayed ──► waiting
+  └─────────────────────────────┘
+                                └──► failed (спроби вичерпано)
+```
+
+Стани, які ти будеш бачити: `waiting`, `active`, `delayed`, `completed`, `failed`. Це і є «що спостерігати».
+
+### Продюсер: кладемо задачу
+
+```ts
+import { Queue } from 'bullmq';
+
+const connection = { host: process.env.REDIS_HOST ?? 'localhost', port: 6379 };
+
+export const notificationsQueue = new Queue('notifications', { connection });
+
+export async function enqueueVoteNotification(payload: {
+  eventId: string;       // id повідомлення (з уроку про контракти)
+  organizerEmail: string;
+  movieTitle: string;
+}) {
+  await notificationsQueue.add('vote-cast', payload, {
+    jobId: payload.eventId,                          // захист від дублікатів: той самий id — одна задача
+    attempts: 3,                                     // загалом 3 спроби
+    backoff: { type: 'exponential', delay: 1000 },   // паузи ~1с, ~2с, ...
+    removeOnComplete: 100,                           // зберігаємо лише 100 останніх виконаних
+    removeOnFail: false,                             // невдалі лишаємо для розбору
+  });
+}
+```
+
+Пояснення параметрів:
+
+- `jobId` — ключ ідемпотентності на вході: якщо задача з таким id уже є в черзі, нова не створюється
+  (перевір у документації BullMQ поведінку для вже виконаних і видалених задач для твоєї версії);
+- `attempts` — **загальна кількість** спроб, включно з першою;
+- `backoff` — пауза між спробами; `exponential` подвоює її щоразу;
+- `removeOnComplete` / `removeOnFail` — політика зберігання: без неї Redis росте безкінечно, а з
+  `removeOnFail: true` ти втрачаєш докази збою.
+
+### Воркер: виконуємо
+
+```ts
+import { Worker, Job } from 'bullmq';
+
+type NotificationJob = { eventId: string; organizerEmail: string; movieTitle: string };
+
+export function createNotificationWorker(send: (job: NotificationJob) => Promise<void>) {
+  const worker = new Worker<NotificationJob>(
+    'notifications',
+    async (job: Job<NotificationJob>) => {
+      await send(job.data);        // кинув виняток -> задача вважається невдалою
+    },
+    { connection, concurrency: 5 }, // до 5 задач одночасно
+  );
+
+  worker.on('completed', (job) => console.log('done', job.id));
+  worker.on('failed', (job, err) => console.warn('failed', job?.id, err.message));
+  return worker;
+}
+```
+
+Важливі моменти:
+
+- **Виняток = збій.** Якщо функція кинула помилку, BullMQ повторить спробу згідно з `attempts`.
+  Якщо завершилась нормально — задача `completed`.
+- Функція `send` передається ззовні (**dependency injection**): у продакшні — справжня відправка, у тесті —
+  підробка. Це і є **тестованість**, про яку ми говоритимемо в уроці [9](/track/t12-architecture/09-testing-distributed/).
+- `concurrency` керує паралельністю: більше значення — вища пропускна здатність, але й більше шансів
+  на гонки та навантаження на залежність.
+
+### Ретраї: коли повторювати, а коли ні
+
+Не кожну помилку варто повторювати:
+
+| Помилка | Повторювати? | Чому |
+|---|---|---|
+| Таймаут SMTP, 503 | Так | Тимчасова проблема |
+| 400 «неправильний email» | **Ні** | Повтор нічого не змінить |
+| Баг у коді | Ні | Повтори лише засмічують чергу |
+
+Для помилок «повтор безглуздий» BullMQ має спеціальний тип:
+
+```ts
+import { UnrecoverableError } from 'bullmq';
+
+async function processor(job: Job<NotificationJob>) {
+  if (!job.data.organizerEmail.includes('@')) {
+    throw new UnrecoverableError('invalid email'); // одразу failed, без повторів
+  }
+  await send(job.data);
+}
+```
+
+### Dead letters: що робити з остаточно невдалими
+
+**Dead letter queue (DLQ, «черга мертвих листів»)** — місце, куди потрапляють повідомлення, які не вдалося
+обробити після всіх спроб. Їх не губимо, а розбираємо: чому впало, чи можна повторити вручну.
+
+У BullMQ невдалі задачі лишаються в стані `failed` (за `removeOnFail: false`), тож вони вже «зберігаються»;
+окремої DLQ вбудовано немає — за потреби її роблять **патерном**: у обробнику події `failed` після
+остаточної спроби кладуть копію задачі в чергу `notifications-dead`.
+
+```ts
+const deadLetters = new Queue('notifications-dead', { connection });
+
+worker.on('failed', async (job, err) => {
+  if (!job) return;
+  const maxAttempts = job.opts.attempts ?? 1;
+  if (job.attemptsMade >= maxAttempts) {           // це була остання спроба
+    await deadLetters.add('dead', { original: job.data, reason: err.message });
+  }
+});
+```
+
+Для QA тут важлива **перевірка**: після 3 невдач задача **не зникає**, а потрапляє у `failed`/DLQ із причиною.
+Це поведінка, яку треба покрити тестом.
+
+### Гарантії: «принаймні один раз»
+
+Черги зазвичай дають **at-least-once delivery**: задача виконається **щонайменше один раз**, але можливі
+дублікати (воркер виконав роботу, але впав до підтвердження — задача повернеться). Тому **обробник має бути
+ідемпотентним**: повторне виконання не повинно давати подвійний ефект (два листи). Способи: перевіряти,
+чи вже відправлено (за `eventId`), або використовувати унікальні ключі в БД. Детально — в уроці
+[Стійкість](/track/t12-architecture/08-resilience/).
+
+### Як тестувати чергу
+
+Три рівні:
+
+1. **Unit** — функція-обробник з підробленою залежністю (`send`): швидко, без Redis.
+2. **Інтеграційний** — реальний Redis (з docker-compose), реальна черга й воркер, підроблений `send`.
+3. **Наскрізний** — API кладе задачу, воркер виконує, перевіряємо побічний ефект (наприклад, у фейковому SMTP).
+
+Інтеграційний тест повторів — серце цього уроку:
+
+```ts
+import { test, expect } from '@playwright/test';
+import { Queue, Worker } from 'bullmq';
+
+const connection = { host: 'localhost', port: 6379 };
+
+test('задача повторюється й завершується після двох збоїв', async () => {
+  const name = `test-notifications-${Date.now()}`;   // унікальна черга на тест: ізоляція
+  const queue = new Queue(name, { connection });
+  let calls = 0;
+
+  const worker = new Worker(name, async () => {
+    calls += 1;
+    if (calls < 3) throw new Error('smtp unavailable');   // перші 2 рази — збій
+  }, { connection });
+
+  try {
+    const job = await queue.add('x', { eventId: 'e1' }, {
+      attempts: 3,
+      backoff: { type: 'fixed', delay: 50 },              // у тесті паузи короткі
+    });
+
+    await expect.poll(async () => (await queue.getJob(job.id!))?.finishedOn, {
+      timeout: 5000,
+    }).toBeTruthy();                                       // чекаємо умову, а не час
+
+    expect(calls, 'очікували 3 виклики: 2 збої + 1 успіх').toBe(3);
+  } finally {
+    await worker.close();
+    await queue.obliterate({ force: true });
+    await queue.close();
+  }
+});
+```
+
+Що тут важливо:
+
+- **Унікальна назва черги** — тести не заважають один одному;
+- **Короткий `backoff`** для тесту (50 мс замість секунд);
+- **`expect.poll`** (Playwright) повторює перевірку, поки умова не справдиться або не мине тайм-аут;
+  жодних `sleep`;
+- **Прибирання у `finally`**: закрити воркер і чергу, видалити дані.
+
+Аналогічно пишеться тест «остаточної відмови»: обробник завжди кидає, `attempts: 2`, очікуємо, що
+`queue.getFailedCount()` стане `1` (а `calls` — `2`).
+
+### Спостереження за чергою вручну
+
+```sh
+docker compose exec redis redis-cli
+> KEYS bull:notifications:*          # ключі BullMQ (у dev-середовищі; у проді краще SCAN)
+> LLEN bull:notifications:wait       # скільки задач чекає
+> ZCARD bull:notifications:failed    # скільки невдалих
+```
+
+Або програмно:
+
+```ts
+const counts = await notificationsQueue.getJobCounts('waiting', 'active', 'delayed', 'failed', 'completed');
+console.log(counts); // наприклад: { waiting: 0, active: 1, delayed: 2, failed: 0, completed: 14 }
+```
+
+<Aside type="caution" title="Назви ключів — деталь реалізації">
+Внутрішні ключі BullMQ (`bull:<queue>:wait` тощо) можуть змінюватися між версіями. Для тестів надійніше
+користуватися API (`getJobCounts`, `getJob`, `getFailed`), а `redis-cli` — для ручного дослідження.
+</Aside>
+
+### Коректне завершення (graceful shutdown)
+
+Воркер, якого «вбили» посеред задачі, залишає її в `active`; BullMQ згодом визнає її завислою (stalled)
+і поверне в чергу. Щоб не провокувати дублікатів, при зупинці очікуємо завершення поточних задач:
+
+```ts
+process.on('SIGTERM', async () => {
+  await worker.close();   // дочекається активних задач
+  process.exit(0);
+});
+```
+
+Тест на це — окрема цікава перевірка (виклик 🔴 нижче).
+
+## Типові помилки
+
+1. **`sleep(3000)` у тесті, щоб «дочекатися воркера».** Повільно й нестабільно. Правильно:
+   `expect.poll` на умову (`finishedOn`, лічильник, побічний ефект).
+2. **Спільна черга між тестами.** Задачі одного тесту потрапляють у воркер іншого. Правильно: унікальна назва
+   черги на тест і `obliterate` у `finally`.
+3. **Нескінченні повтори безглуздої помилки.** Повторюється задача з невалідними даними. Правильно:
+   `UnrecoverableError` або валідація до постановки в чергу.
+4. **`removeOnFail: true`.** Знищує докази збою. Правильно: тримати невдалі задачі (з лімітом за віком/кількістю)
+   й налаштувати алерт.
+5. **Неідемпотентний обробник.** Дубль задачі = два листи. Правильно: перевірка за `eventId` або
+   унікальний ключ.
+6. **Не закривати з'єднання в тестах.** Процес не завершується, CI «висне». Правильно: `worker.close()`,
+   `queue.close()` у `finally`/`afterAll`.
+7. **Перевіряти відповідь API і вважати сповіщення надісланим.** `201` означає «поставлено в чергу», а не
+   «виконано».
+
+## Документація та ресурси
+
+- [BullMQ: Introduction й Quick Start](https://docs.bullmq.io/) — почни з розділу Quick Start, потім «Queues», «Workers».
+- [BullMQ: Retrying failing jobs та Going to production](https://docs.bullmq.io/) — через пошук по документації: сторінки про `attempts`, `backoff` та рекомендації для проду (перевір актуальні назви розділів).
+- [Redis: документація](https://redis.io/docs/latest/) — розділ про `redis-cli` і базові типи даних.
+- [Playwright: expect.poll](https://playwright.dev/docs/test-assertions) — розділ «Polling» у сторінці з assertions.
+- [microservices.io: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html) — навіщо потрібен патерн, коли «запис у БД» і «постановка в чергу» мають бути узгоджені (для розширення кругозору).
+
+## Практика
+
+Усі завдання — у портфоліо (`apps/api`) та `playground/`. Це головний крок портфоліо-завдання модуля.
+
+### 🟢 Розминка: Redis і перша задача
+
+Додай `redis` у `docker-compose.yml`, підніми його й поклади в чергу `notifications` одну задачу скриптом
+`playground/enqueue.ts` (без воркера).
+
+**Критерій готовності:** `docker compose exec redis redis-cli ping` повертає `PONG`; скрипт друкує
+`getJobCounts()`, де `waiting` дорівнює `1`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який порт відкриває Redis і як до нього підключається `Queue`?
+2. Подивись у Quick Start BullMQ приклад із `new Queue(...)` і `queue.add(...)`.
+3. `console.log(await queue.getJobCounts('waiting', 'active'));` і не забудь `await queue.close()`.
+
+</details>
+
+### 🟡 Основне 1: воркер сповіщень у `apps/api`
+
+Зроби сервіс сповіщень: при `POST` голосування API кладе задачу `vote-cast` у чергу, а воркер «відправляє»
+сповіщення (поки просто запис у таблицю `notifications` або в лог). `send` передавай як залежність.
+
+**Критерій готовності:** після голосування відповідь API приходить швидко (`201`), а за секунду в таблиці/лозі
+з'являється запис про сповіщення з тим самим `eventId`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що має робити контролер: виконати відправку чи лише поставити задачу?
+2. Згадай модульну структуру NestJS із [Т05](/track/t05-nestjs/): зручно зробити окремий провайдер для черги.
+3. Каркас: `await this.queue.add('vote-cast', payload, { jobId: payload.eventId, attempts: 3 })`.
+
+</details>
+
+### 🟡 Основне 2: тест повторів і остаточної відмови
+
+Напиши два інтеграційних тести за прикладом із уроку: (а) два збої й успіх з третьої спроби; (б) постійний збій
+→ задача в `failed` після `attempts`, причина збою збережена.
+
+**Критерій готовності:** обидва тести зелені, не містять `sleep`, використовують унікальну чергу й прибирають за
+собою; запусти їх 10 разів поспіль — без жодного падіння.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме ти очікуєш побачити в `failed` — і де це прочитати: `job.failedReason`?
+2. Подивись у документації методи `getFailed` і `getFailedCount`.
+3. `await expect.poll(() => queue.getFailedCount(), { timeout: 5000 }).toBe(1);`
+
+</details>
+
+### 🟡 Основне 3: недоступний Redis
+
+Зупини Redis (`docker compose stop redis`) і зроби голосування через API. Опиши, що відбувається: чи відповідає
+API, який код, що в логах. Вирішення: яка поведінка правильна для бізнесу — відмовити голосуванню чи прийняти
+голос і сповістити пізніше?
+
+**Критерій готовності:** у `docs/architecture.md` — спостереження й обґрунтоване рішення; якщо вирішено «приймати
+голос без черги», є реалізація й тест.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи має збій сповіщень ламати критичну дію (голос)?
+2. Який патерн дозволяє зберегти намір у БД, а в чергу покласти пізніше (див. «transactional outbox» у ресурсах)?
+3. Мінімальний варіант: ловити помилку `add`, логувати її з `eventId` і повертати успіх голосування.
+
+</details>
+
+### 🔴 Виклик: дубль і SIGTERM
+
+(а) Зроби обробник ідемпотентним: одна й та сама задача, поставлена двічі з однаковим `eventId`, дає **один**
+запис сповіщення. Підтверди тестом, який навмисно виконує обробник двічі. (б) Перевір graceful shutdown:
+почни довгу задачу, надішли воркеру сигнал зупинки й переконайся, що задача завершилась, а не стала stalled.
+
+**Критерій готовності:** тест ідемпотентності зелений; є нотатка, як ти перевірив поведінку при зупинці.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де зберегти «вже оброблено»: у БД з унікальним індексом чи в Redis?
+2. Унікальне обмеження в Postgres (`UNIQUE (event_id)`) і `INSERT ... ON CONFLICT DO NOTHING`.
+3. Для (б) подивись у документації BullMQ розділ про graceful shutdown і подію `stalled`.
+
+</details>
+
+### У портфоліо
+
+- Черга BullMQ для сповіщень у `apps/api` + воркер із ін'єкцією `send`.
+- Інтеграційні тести (повтор, остаточна відмова, ідемпотентність) у `apps/api/tests/queue/`.
+- У `docs/architecture.md` — діаграма «API -> Redis -> Worker» і опис політики ретраїв.
+
+## Самоперевірка
+
+<details>
+<summary>Що означає відповідь `201` від API, який ставить задачу в чергу?</summary>
+
+Лише те, що задачу поставлено. Виконання відбудеться пізніше, тож тест мусить чекати на умову.
+
+</details>
+
+<details>
+<summary>Чим `attempts: 3` відрізняється від «3 повтори»?</summary>
+
+`attempts` — загальна кількість спроб, включно з першою: одна спроба й два повтори.
+
+</details>
+
+<details>
+<summary>Що таке at-least-once і чому потрібна ідемпотентність?</summary>
+
+Задача виконається щонайменше раз, дублікати можливі. Ідемпотентний обробник дає той самий результат
+при повторі.
+
+</details>
+
+<details>
+<summary>Для чого DLQ і як її реалізувати в BullMQ?</summary>
+
+Щоб не губити остаточно невдалі задачі. Це або стан `failed` із `removeOnFail: false`, або окрема черга,
+куди обробник `failed` кладе копію після останньої спроби.
+
+</details>
+
+<details>
+<summary>Чому в тестах краще `expect.poll`, ніж `sleep`?</summary>
+
+`poll` чекає лише стільки, скільки треба, і падає з повідомленням, а `sleep` або надто короткий (флейк), або
+надто довгий (повільно).
+
+</details>
+
+<details>
+<summary>Для яких помилок не варто повторювати спроби?</summary>
+
+Для постійних: невалідні дані, помилки коду. Використовуй `UnrecoverableError` або валідацію на вході.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Навіщо в системі черга?** Відокремити повільну роботу від відповіді, згладити піки, мати повтори й масштабувати
+   воркери окремо.
+2. **Як би ти тестував фонову чергу?** Unit для обробника з підробками; інтеграційні тести з реальним Redis для
+   повторів, відмов і дублікатів; кілька наскрізних; перевірки без `sleep`, з унікальними чергами.
+3. **Що таке dead letter queue?** Місце для повідомлень, які не вдалося обробити після всіх спроб, щоб їх розібрати,
+   а не втратити.
+4. **Що таке ідемпотентність і як її досягти?** Повторне виконання не змінює результат; через унікальні ключі,
+   перевірку за id повідомлення, `ON CONFLICT DO NOTHING`.
+5. **Що робити, якщо черга росте й не розбирається?** Дивитись метрики: розмір, час очікування, кількість
+   воркерів, помилки; перевірити залежність, що гальмує; масштабувати воркерів або обмежити продюсера.
+6. **З пасткою: «Ми використовуємо Redis, тож повідомлення не можуть загубитись».** Ні. Залежить від
+   налаштувань персистентності Redis, політик видалення задач і від того, чи ідемпотентний обробник; плюс
+   Redis може бути недоступний у момент постановки.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Why use a queue?** To move slow work off the request path, absorb spikes, get retries, and scale workers independently.
+2. **How would you test a background queue?** Unit tests for the processor with fakes; integration tests with real
+   Redis for retries, failures and duplicates; a few end-to-end checks; no sleeps, isolated queues per test.
+3. **What is a dead letter queue?** A place for messages that could not be processed after all attempts, so they
+   can be inspected rather than lost.
+4. **What is idempotency and how do you achieve it?** Repeating an operation has the same effect as running it once;
+   use unique keys, check by message id, or `ON CONFLICT DO NOTHING`.
+5. **The queue keeps growing. What do you check?** Metrics: depth, wait time, worker count, error rate; the slow
+   dependency; then scale workers or throttle producers.
+6. **Trap: "We use Redis, so messages can't be lost."** Wrong. It depends on Redis persistence settings, job
+   retention policies and handler idempotency; also Redis may be unreachable at enqueue time.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Поставити задачу | `queue.add` | `queue.add('x', data, { attempts: 3 })` |
+| Паузи між спробами | `backoff` | `{ type: 'exponential', delay: 1000 }` |
+| Захист від дубля на вході | `jobId` | `jobId: eventId` |
+| Не повторювати | `UnrecoverableError` | `throw new UnrecoverableError('bad')` |
+| Стан черги | `getJobCounts` | `queue.getJobCounts('failed')` |
+| Чекати в тесті | `expect.poll` | `expect.poll(fn, { timeout: 5000 })` |
+| Прибрати | `obliterate`, `close` | `queue.obliterate({ force: true })` |
+
+Золоті правила:
+
+1. `201` не означає «виконано»: чекай на умову, не на час.
+2. Обробник ідемпотентний, невдалі задачі не зникають.
+3. Кожен тест має власну чергу й сам за собою прибирає.
+
+<LessonProgress module="t12-architecture" lesson="03-queues-bullmq" />

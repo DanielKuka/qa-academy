@@ -1,0 +1,438 @@
+---
+title: "Резюме й LinkedIn: результати замість обовʼязків"
+description: "Вмітимеш переписати резюме й профіль LinkedIn так, щоб вони показували виміряні результати й навички Senior SDET, а не перелік технологій і обовʼязків."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [README англійською](/track/t13-launch/02-readme-english/) · [Резюме, LinkedIn, портфоліо (курс)](/modules/14-interview/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Рекрутер переглядає резюме кілька десятків секунд. Порівняй два рядки:
+
+- `Responsible for writing automated tests using Playwright and TypeScript.`
+- `Built an API and UI test suite that runs on every pull request, reducing release regression checks from [X hours] to [Y minutes].`
+
+Перший каже, що ти **був поруч** із автоматизацією. Другий — що ти **змінив** процес і можеш це
+виміряти. Для Senior-ролі шукають саме вплив: швидший зворотний звʼязок, менше нестабільних тестів,
+менше дефектів на проді, швидший реліз.
+
+Ще одна проблема: резюме, що складається з переліку «Selenium, Playwright, Cypress, Docker, k6…»,
+проходить автоматичний фільтр, але програє людині. Технології — це контекст, а результат — це історія.
+У цьому уроці ти перебудуєш обидва: резюме та LinkedIn.
+
+<Aside type="danger" title="Жодних вигадок">
+Цифри в резюме мають бути **твоїми й правдивими**. Приклади нижче використовують заглушки на
+кшталт `[X]` і вигадані нейтральні назви «Company A» та «Project B»: підстав **свої** значення. Якщо
+не можеш виміряти — опиши масштаб чи якісний ефект, але не вигадуй числа: на співбесіді тебе
+попросять розповісти, як ти їх отримав.
+</Aside>
+
+## Концепція
+
+### Принцип: результат замість обовʼязку
+
+Обовʼязок відповідає на питання «що мені доручали». Результат — «що від цього змінилось».
+
+| Обовʼязок (слабко) | Результат (сильно) |
+|---|---|
+| Wrote automated tests | Automated [N] critical user flows, which caught [M] regressions before release |
+| Maintained CI pipeline | Cut the pipeline time from [X] to [Y] by parallelising and caching dependencies |
+| Worked with the team | Introduced a test-data builder pattern adopted by [N] engineers |
+| Tested the API | Added contract and negative-case checks that exposed [N] defects before release |
+
+Заглушки `[N]`, `[X]` — місце для твоїх реальних значень.
+
+### Формула рядка: Action + Scope + Method + Result
+
+```text
+[Дієслово дії] + [що саме / масштаб] + [як / технології] + [результат].
+```
+
+Приклад розбору:
+
+> **Reduced** (дія) **flaky test rate** (що) **by isolating test data and replacing fixed waits with
+> web-first assertions** (як) **from [X%] to [Y%]** (результат).
+
+Правила:
+
+1. Починай із **сильного дієслова в минулому часі**: built, designed, introduced, automated,
+   reduced, migrated, mentored, stabilised, led. Для поточної роботи теперішній час: build, reduce.
+2. Один рядок — один результат. 1–2 рядки на екрані, не більше.
+3. **Технологія йде в «як»**, а не в початок: це доказ, а не мета.
+4. Конкретика краще загальника: «checkout, search і voting flows» краще за «основні функції».
+
+### Де брати цифри (без вигадок)
+
+Метрики вже є, треба їх зібрати. Джерела:
+
+| Що виміряти | Звідки |
+|---|---|
+| Час повного прогону до/після | Історія запусків у CI |
+| Кількість автотестів, швидкість | Звіт тестів, дашборд |
+| Частка нестабільних тестів | Повтори (retries) і флейки в звітах |
+| Дефекти, знайдені автотестами | Трекер задач, мітки |
+| Охоплення сценаріїв | Тест-план, матриця вимог |
+| Час ручної регресії | Твоя оцінка «до» і фактична «після» |
+
+Коли точних даних нема, чесні альтернативи:
+
+- **Масштаб:** «for a service with [N] endpoints», «across [N] repositories».
+- **Частота:** «runs on every pull request», «nightly».
+- **Якісний ефект:** «enabled safe refactoring of the voting module».
+- **Оцінка зі словом «approximately»:** лише якщо ти справді вмієш обґрунтувати оцінку.
+
+Для проєктів із портфоліо метрики ти можеш **виміряти зараз**: кількість тестів, час прогону в CI до і
+після паралелізації, кількість шарів тощо.
+
+### Структура резюме Senior SDET
+
+Орієнтир — 1–2 сторінки, чистий формат, без графіки та колонок, що ламають автоматичне читання
+(ATS — applicant tracking system, система відбору резюме).
+
+1. **Header:** ім'я, посада-мета (Senior QA Automation Engineer / SDET), контакти й посилання на
+   GitHub і LinkedIn.
+2. **Summary (2–3 речення):** хто ти, головна експертиза, тип результатів.
+3. **Skills:** згруповано (Languages, Test automation, API and data, CI/CD and infra, Practices).
+4. **Experience:** за зворотною хронологією; кожна роль — 3–5 рядків результатів.
+5. **Projects:** портфоліо-фреймворк із посиланням.
+6. **Education / Courses / Languages.**
+
+<Aside type="caution" title="Контактні дані">
+Це твоє особисте резюме, а не частина навчального репозиторію. Не клади файл резюме з реальними
+іменем, телефоном і адресою в публічний портфоліо-репозиторій. Зберігай його окремо або в
+приватному репозиторії.
+</Aside>
+
+#### Шаблон-заглушка (вигадані нейтральні дані)
+
+```text
+[Your Name]                                   [email] | [GitHub URL] | [LinkedIn URL]
+Senior QA Automation Engineer / SDET
+
+SUMMARY
+QA automation engineer with [N] years of experience in testing web and API products.
+Strong in TypeScript, Playwright and CI. Focused on stable, fast feedback and maintainable
+test architecture.
+
+SKILLS
+Languages:       TypeScript, JavaScript, SQL
+Test automation: Playwright (UI and API), test architecture, fixtures, data builders
+API and data:    REST, OpenAPI, PostgreSQL
+CI/CD and infra: GitHub Actions, Docker
+Practices:       code review, test strategy, flaky test triage
+
+EXPERIENCE
+Senior QA Automation Engineer, Company A                          [MM.YYYY] - present
+Product: web platform (Project B)
+- Designed a layered test framework (API clients, page objects, builders) used by [N] engineers.
+- Cut the CI test stage from [X] to [Y] by parallelising runs and isolating test data.
+- Reduced flaky tests from [X] to [Y] by replacing fixed waits with web-first assertions.
+- Introduced API contract checks that caught [N] defects before release.
+
+QA Engineer, Company C                                            [MM.YYYY] - [MM.YYYY]
+- Automated [N] critical user flows; manual regression reduced from [X] to [Y].
+
+PROJECTS
+Movie Club Test Framework (open source) - [GitHub URL]
+Typed API clients, parallel Playwright runs, Docker, CI reports. README with architecture decisions.
+```
+
+### Приклади: «було → стало» для типових рядків
+
+| Було | Стало |
+|---|---|
+| `Responsible for test automation` | `Led test automation for the voting module: designed the framework and automated [N] flows` |
+| `Used Docker and CI` | `Containerised the test environment, so a new engineer runs the suite with one command` |
+| `Wrote API tests` | `Built typed API clients and data builders; API suite runs in [Y] on every pull request` |
+| `Participated in code reviews` | `Reviewed test code for [N] engineers and introduced a checklist that reduced review rework` |
+| `Fixed flaky tests` | `Triaged and stabilised flaky tests: from [X] failures a week to [Y]` |
+
+### Ключові слова й ATS
+
+Автоматична система порівнює резюме з вакансією. Тому:
+
+1. Бери **точні терміни з вакансії**, якщо вони справді про тебе: «test automation framework»,
+   «CI/CD», «API testing», «TypeScript». Не вигадуй досвід, якого нема.
+2. Пиши повні назви й абревіатури: `continuous integration (CI)`.
+3. Простий формат: стандартні заголовки (Experience, Skills), текст, а не зображення; PDF або DOCX —
+   відповідно до вимог вакансії.
+4. Адаптуй Summary і верхні пункти Skills **під кожну вакансію** — 10 хвилин, що окупаються.
+
+### Senior-сигнали, які варто показати
+
+Крім техніки, Senior перевіряють на: **вплив** (результати), **лідерство** (менторство, рішення,
+стандарти), **архітектуру** (не лише «писав тести», а «проєктував систему»), **комунікацію** (співпраця з
+розробниками, продактами), **стратегію** (що тестувати, що ні).
+
+```text
+- Defined the test strategy for [area]: what runs on every pull request, nightly and before release.
+- Mentored [N] teammates on writing stable UI tests; shared a short guide in the team wiki.
+- Worked with developers to add testability hooks (stable test ids, seed endpoints).
+```
+
+### LinkedIn
+
+LinkedIn — це не копія резюме: це публічна вітрина, яку знаходять рекрутери за пошуковими словами.
+
+| Блок | Що зробити |
+|---|---|
+| Headline | Не лише посада: `Senior QA Automation Engineer / SDET - TypeScript, Playwright, CI/CD` |
+| About | 3–5 коротких речень: чим займаєшся, як думаєш, що шукаєш; ключові слова природно |
+| Experience | Ті самі результат-рядки, що в резюме, але трохи розповідніше |
+| Featured | Посилання на портфоліо-репозиторій, README, демо |
+| Skills | Топ-5 навичок із вакансій, на які ти орієнтуєшся |
+| Open to work | Налаштуй приватність: видимість лише рекрутерам або всім — на твій вибір |
+| URL профілю | Короткий, без зайвих символів |
+
+Приклад About (заглушка):
+
+```text
+I build test automation that gives teams fast, reliable feedback. I work with TypeScript,
+Playwright and CI, and care about maintainable test architecture, stable data and clear reports.
+Currently looking for a Senior QA Automation / SDET role where quality is a shared engineering
+responsibility. My portfolio: [GitHub URL].
+```
+
+<Aside type="tip" title="Приватність">
+Публічний профіль бачать усі. Вирішуй сам, що показувати (фото, локація, контакти). Для навчального
+репозиторію й цього уроку важливо лише, щоб туди не потрапляли твої персональні дані.
+</Aside>
+
+### Супровідний лист і повідомлення рекрутеру
+
+Короткий формат працює краще за лист на сторінку. Три речення: **чому ця роль → чим я корисний
+(1 доказ) → наступний крок**.
+
+```text
+Hello [Name],
+I am interested in the Senior QA Automation role at [Company]. I build layered test frameworks
+in TypeScript with Playwright and CI (portfolio: [URL]), and I recently [one concrete result].
+I would be glad to discuss how this fits your team.
+```
+
+## Типові помилки
+
+1. **Перелік обовʼязків.** «Responsible for…» не показує впливу. Переписуй у «дія + результат».
+2. **Вигадані або нечесні цифри.** Це перевіряють питанням «як ви це виміряли?». Краще чесний масштаб,
+   ніж неправдиве число.
+3. **Стіна технологій без контексту.** Двадцять інструментів у рядок виглядають як «знаю все — не
+   знаю нічого». Групуй і підтверджуй проєктами.
+4. **Одне резюме для всіх вакансій.** Не збігаються ключові слова — резюме не проходить фільтр.
+   Адаптуй Summary й верхні пункти.
+5. **Занадто довге або занадто «гарне».** Складні шаблони з колонками й іконками ламають ATS. Простий
+   чистий макет, до 2 сторінок.
+6. **Невідповідність резюме й LinkedIn чи GitHub.** Різні дати, різні назви посад — підозра. Тримай
+   єдину версію правди.
+7. **Особисті дані в публічному репо.** Резюме з телефоном, адресою — не в портфоліо-репозиторії.
+
+## Документація та ресурси
+
+1. [roadmap.sh: QA](https://roadmap.sh/qa) — перелік тем і навичок; звір свій Skills із картою.
+2. [LinkedIn Help](https://www.linkedin.com/help/linkedin) — офіційні підказки з налаштування профілю
+   (знайди розділи про профіль і «Open to work»).
+3. [GitHub Docs: About your profile](https://docs.github.com/en/account-and-profile/setting-up-and-managing-your-github-profile) —
+   як оформити профіль GitHub, який рекрутери відкривають із резюме.
+4. [GitHub Docs: Pinning items to your profile](https://docs.github.com/en/account-and-profile/setting-up-and-managing-your-github-profile/customizing-your-profile/pinning-items-to-your-profile) — закріплення
+   репозиторіїв.
+5. [Курс: Резюме, LinkedIn, портфоліо](/modules/14-interview/) — додаткові матеріали курсу з підготовки.
+
+## Практика
+
+Роби все **у приватних файлах** (не в публічному репозиторії). У портфоліо-репозиторій потрапляють
+лише знеособлені артефакти.
+
+### 🟢 Розминка: «обовʼязок → результат»
+
+Візьми 5 рядків зі свого поточного резюме. Для кожного напиши «було» й «стало» за формулою
+Action + Scope + Method + Result.
+
+**Критерій готовності:** кожен новий рядок починається з дієслова дії й містить або виміряний
+результат, або чесний масштаб; жодних вигаданих чисел.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що змінилося завдяки твоїй роботі? Що було б інакше, якби ти її не робив?
+2. Подивись на таблицю «Де брати цифри» в розділі Концепція.
+3. Шаблон: `[Verb] [what] by [how], from [X] to [Y].`
+
+</details>
+
+### 🟡 Основне 1: збір метрик
+
+Заповни таблицю «метрика → джерело → значення до → значення після» для 5 своїх досягнень (у роботі
+або в портфоліо-проєкті).
+
+**Критерій готовності:** для кожної цифри ти можеш за 30 секунд пояснити, звідки вона; хоча б дві
+метрики взято з портфоліо-репозиторію (наприклад, час CI до й після паралелізації).
+
+<details>
+<summary>Підказки</summary>
+
+1. Де зберігається історія запусків CI чи звіти?
+2. Для портфоліо: запусти тести з одним і кількома воркерами й порівняй час.
+3. Зафіксуй команду, якою міряв, щоб відтворити (наприклад, `npx playwright test --workers=1`).
+
+</details>
+
+### 🟡 Основне 2: нове резюме
+
+Склади резюме за структурою Senior SDET на 1–2 сторінки: Summary, Skills (згруповано), Experience
+(3–5 результат-рядків на роль), Projects.
+
+**Критерій готовності:** зберігається як PDF; відкривається й копіюється як текст (виділи мишею —
+текст виділяється); Summary адаптовано під конкретну вакансію; нема спільних слів «responsible for».
+
+<details>
+<summary>Підказки</summary>
+
+1. Які 3 результати найсильніші? Постав їх у верх кожної ролі.
+2. Порівняй мову вакансії й свого Skills: чого не вистачає з того, що ти справді вмієш?
+3. Використовуй шаблон-заглушку з Концепції як каркас.
+
+</details>
+
+### 🟡 Основне 3: LinkedIn
+
+Онови Headline, About, Featured і Skills. Додай посилання на портфоліо.
+
+**Критерій готовності:** Headline містить роль і 2–3 ключові технології; в About не більше 5 речень;
+у Featured є посилання на репозиторій; дати й посади збігаються з резюме.
+
+<details>
+<summary>Підказки</summary>
+
+1. За якими словами рекрутер шукатиме людину на цю роль?
+2. Подивись у довідці LinkedIn, як додати Featured.
+3. Структура About: що роблю → як думаю → що шукаю → посилання.
+
+</details>
+
+### 🔴 Виклик: адаптація під вакансію й «перевірка чесності»
+
+Візьми реальну вакансію Senior QA Automation / SDET. Виділи 5 ключових вимог, адаптуй Summary і
+верхні пункти. Потім для кожного результат-рядка підготуй усну відповідь на «як ти це виміряв?».
+
+**Критерій готовності:** 5 вимог зіставлено з конкретними рядками резюме; для кожної цифри є
+30-секундна відповідь; рядки без підтвердження прибрано або переформульовано.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що вакансія називає must-have, а що nice-to-have?
+2. Прочитай рядок очима скептика: де в нього слабке місце?
+3. Якщо виміряти не вдалось, замін число на масштаб чи частоту: `runs on every pull request`.
+
+</details>
+
+### У портфоліо
+
+- Знеособлений шаблон резюме (вигадані «Company A» та заглушки) як приклад структури, **без**
+  реальних даних, за бажанням у `docs/`.
+- Розділ «Metrics» у README або в `docs/` із реальними вимірами з проєкту (час прогону, кількість
+  тестів) і командою, якою міряв.
+
+## Самоперевірка
+
+<details>
+<summary>Чим результат відрізняється від обовʼязку?</summary>
+
+Обовʼязок описує, що тобі доручали. Результат показує, що змінилося завдяки тобі, бажано з
+виміром.
+
+</details>
+
+<details>
+<summary>З яких частин складається сильний рядок резюме?</summary>
+
+Дієслово дії, що саме (масштаб), як (метод або технологія), результат.
+
+</details>
+
+<details>
+<summary>Що робити, якщо виміряти ефект не вийшло?</summary>
+
+Описати масштаб, частоту чи якісний ефект. Не вигадувати числа.
+
+</details>
+
+<details>
+<summary>Навіщо адаптувати резюме під вакансію?</summary>
+
+Щоб пройти автоматичний фільтр за ключовими словами й показати людині релевантність.
+
+</details>
+
+<details>
+<summary>Чому резюме не варто робити зі складним дизайном?</summary>
+
+Колонки, таблиці та зображення можуть неправильно прочитатися системами відбору. Простий текст
+надійніший.
+
+</details>
+
+<details>
+<summary>Чому резюме з реальними контактами не кладуть у публічний репозиторій?</summary>
+
+Бо це персональні дані, які стануть доступні всім і їх важко прибрати з історії.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Розкажи про себе.** Коротка розповідь: роль, основна експертиза, 1–2 результати, чому ця
+   позиція. 1–2 хвилини.
+2. **Яке твоє найбільше досягнення в автоматизації?** Контекст → дія → результат → що ти виніс.
+3. **Як ти виміряв цей результат?** Називаю джерело (CI, звіти, трекер) і спосіб порівняння.
+4. **Чому ти шукаєш нову роботу?** Про зростання й бажання впливу, без негативу про колишніх колег.
+5. **Що ти вмієш як Senior, окрім коду?** Стратегія тестування, ментор­ство, співпраця з
+   розробниками, рішення щодо архітектури.
+6. **З пасткою: «У резюме написано, що ти скоротив час прогону на 70%. Покажи».** Якщо число
+   вигадане, це провал. Тому в резюме лише те, що можеш підтвердити, і готуй пояснення.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Tell me about yourself.** A short story: my role, main strengths, one or two results and why
+   this position. About a minute or two.
+2. **What is your biggest achievement in test automation?** Context, what I did, the result and
+   what I learned.
+3. **How did you measure that result?** I name the source, for example CI history or reports, and
+   explain the before and after comparison.
+4. **Why are you looking for a new role?** I talk about growth and impact and stay positive about
+   former teams.
+5. **What do you bring as a senior beyond writing code?** Test strategy, mentoring, working with
+   developers and architecture decisions.
+6. **Trap: "Your résumé says you cut the test time by a large share. Show me."** If the number is
+   not real, I lose trust at once. I only list results I can explain and back up.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Рядок резюме | Action + Scope + Method + Result | `Cut CI time from [X] to [Y] by parallelising runs` |
+| Немає цифри | масштаб / частота | `runs on every pull request` |
+| Сильні дієслова | built, designed, reduced, introduced, led | `Introduced data builders` |
+| Адаптація | ключові слова вакансії у Summary | перенеси точні терміни, що про тебе |
+| Headline LinkedIn | роль + 2–3 технології | `Senior QA Automation Engineer / SDET - TypeScript, Playwright` |
+| Повідомлення рекрутеру | чому → доказ → крок | 3 речення + посилання на портфоліо |
+
+**Золоті правила**
+
+1. Результат, а не обовʼязок; тільки правдиві цифри.
+2. Резюме й LinkedIn розповідають одну й ту саму історію.
+3. Особисті дані — не в публічному репозиторії.
+
+<LessonProgress module="t13-launch" lesson="03-resume-linkedin" />

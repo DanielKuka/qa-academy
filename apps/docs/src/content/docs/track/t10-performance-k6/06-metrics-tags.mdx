@@ -1,0 +1,379 @@
+---
+title: "Метрики, теги й власні лічильники"
+description: "Після уроку ти розумієш вбудовані метрики k6, створюєш власні Counter/Gauge/Rate/Trend і розрізаєш результати тегами."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Складні API-сценарії](/track/t10-performance-k6/05-api-flows-data/) · [Checks і thresholds](/track/t10-performance-k6/04-checks-thresholds/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+**Приклад 1.** Загальний p95 — 250 мс, усе чудово. Але це середнє по лікарні: список подій відповідає за 40 мс,
+а голосування — за 900 мс. Без розрізання **за ендпоінтом** проблема голосування розчинена в швидких GET.
+
+**Приклад 2.** Бізнесу цікаво не лише «скільки запитів», а й «скільки голосів прийнято» та «скільки відхилено
+через ліміт». Вбудованих метрик для такого немає, тож потрібен **власний лічильник**.
+
+**Приклад 3.** Тобі треба довести, що повільність у `POST /votes` спричиняє сама транзакція, а не мережа. Для цього
+потрібно розкласти час запиту на складові (`waiting` проти `connecting`) і зберегти результат у звіті.
+
+## Концепція
+
+### Чотири типи метрик у k6
+
+Усі метрики в k6 мають один із чотирьох типів. Від типу залежать доступні агрегати в thresholds (урок 4).
+
+| Тип | Що зберігає | Приклад |
+|---|---|---|
+| **Counter** | накопичувана сума (лише додається) | `http_reqs`, `iterations`, кількість голосів |
+| **Gauge** | останнє значення (+ min/max) | `vus` |
+| **Rate** | частка ненульових значень | `http_req_failed`, `checks` |
+| **Trend** | розподіл значень (avg, med, p(N), min, max) | `http_req_duration` |
+
+### Вбудовані метрики, які треба знати напам'ять
+
+| Метрика | Тип | Що означає |
+|---|---|---|
+| `http_reqs` | Counter | Кількість HTTP-запитів |
+| `http_req_failed` | Rate | Частка невдалих запитів |
+| `http_req_duration` | Trend | Повний час запиту: sending + waiting + receiving |
+| `http_req_waiting` | Trend | **TTFB** (time to first byte): час очікування відповіді сервера |
+| `http_req_connecting` | Trend | Час встановлення TCP-з'єднання |
+| `http_req_tls_handshaking` | Trend | Час TLS-рукостискання |
+| `http_req_blocked` | Trend | Час очікування вільного з'єднання/DNS до початку запиту |
+| `http_req_sending` / `http_req_receiving` | Trend | Відправка запиту / отримання відповіді |
+| `iterations` | Counter | Кількість завершених ітерацій |
+| `iteration_duration` | Trend | Тривалість ітерації (разом із `sleep`) |
+| `dropped_iterations` | Counter | Ітерації, що не стартували (arrival-rate) |
+| `vus`, `vus_max` | Gauge | Активні й виділені VU |
+| `data_sent`, `data_received` | Counter | Обсяг трафіку |
+| `checks` | Rate | Частка пройдених перевірок |
+
+Точний перелік і семантику звіряй з [Metrics reference](https://grafana.com/docs/k6/latest/using-k6/metrics/reference/).
+
+Практичне читання `http_req_duration`:
+
+- Великий **`http_req_waiting`** → сервер довго обробляє (бізнес-логіка, БД). Це зазвичай те, що ти й шукаєш.
+- Великий **`http_req_blocked`/`connecting`** → проблеми з мережею, DNS, з'єднаннями або перевантаженим генератором.
+- Великий **`http_req_receiving`** → великі відповіді (потрібна пагінація/стиснення).
+
+Це чудова підказка для вузького місця, до якої ми повернемось в уроці [Аналіз вузьких місць](/track/t10-performance-k6/08-bottleneck-analysis/).
+
+### Власні метрики
+
+Імпортуй класи з `k6/metrics`, створи метрику **в init-стадії**, а значення додавай у VU-коді:
+
+```js
+import http from 'k6/http';
+import { check } from 'k6';
+import { Counter, Rate, Trend } from 'k6/metrics';
+
+const votesAccepted = new Counter('votes_accepted');
+const votesRejected = new Counter('votes_rejected');
+const voteSuccessRate = new Rate('vote_success_rate');
+const voteDuration = new Trend('vote_duration', true); // true => значення в мілісекундах
+
+export const options = {
+  thresholds: {
+    vote_success_rate: ['rate>0.98'],
+    vote_duration: ['p(95)<600'],
+  },
+};
+
+export default function () {
+  const res = http.post(
+    `${__ENV.BASE_URL}/events/1/votes`,
+    JSON.stringify({ movieId: 3 }),
+    { headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${__ENV.API_TOKEN}` } },
+  );
+
+  const accepted = res.status === 201;
+  (accepted ? votesAccepted : votesRejected).add(1);
+  voteSuccessRate.add(accepted);
+  voteDuration.add(res.timings.duration);
+
+  check(res, { 'vote status ok': () => accepted });
+}
+```
+
+Що відбувається:
+
+- `new Counter('votes_accepted')`: рядок — назва метрики у звіті й у thresholds.
+- `.add(1)` для Counter, `.add(true/false)` для Rate (рахує частку `true`), `.add(число)` для Trend.
+- Другий аргумент `true` у `Trend` означає, що значення — час (звіт показує в мс); подробиці про цей параметр перевір у документації.
+- Власні метрики можна ставити в thresholds так само, як і вбудовані.
+
+### Gauge: останнє значення
+
+```js
+import { Gauge } from 'k6/metrics';
+const queueLength = new Gauge('queue_length');
+// у VU-коді:
+queueLength.add(Number(res.headers['X-Queue-Length'] || 0));
+```
+
+Gauge зберігає **останнє** значення (а також min/max). Підходить для величин, що не накопичуються: розмір черги,
+кількість активних сесій, що повертає сам API.
+
+### Теги: розрізати метрики
+
+**Тег** — пара ключ-значення на метриці. k6 вже вішає деякі теги автоматично (`method`, `status`, `url`, `name`, `scenario`, `group`
+та інші; перелік дивись у документації). Свої теги додаєш у запиті, у `options.tags` або в `.add()`:
+
+```js
+// тег на конкретний запит
+http.get(`${BASE_URL}/events`, { tags: { name: 'ListEvents', feature: 'browse' } });
+
+// теги на всіх метриках тесту
+export const options = {
+  tags: { env: 'local', build: __ENV.GIT_SHA || 'dev' },
+};
+
+// тег на власну метрику
+voteDuration.add(res.timings.duration, { outcome: accepted ? 'ok' : 'rejected' });
+```
+
+Тег `name` особливий: за замовчуванням дорівнює URL, а ти його перевизначаєш, щоб згрупувати динамічні адреси
+(урок 5). Теги `scenario` та `status` корисні в порогах: `'http_req_duration{scenario:voting}': ['p(95)<800']`.
+
+<Aside type="caution" title="Кардинальність тегів">
+Не клади в теги значення з **великою кількістю варіантів** (id користувача, id події, timestamp, uuid). Кожна унікальна
+комбінація створює окрему серію метрик: це збільшує пам'ять k6 й обсяг даних у сховищі метрик. Теги — для
+**обмеженої** множини значень: ендпоінт, сценарій, результат, середовище.
+</Aside>
+
+### Пороги на підмножини за тегами
+
+Те, що ми робили в уроці 4, тепер має повний сенс:
+
+```js
+export const options = {
+  thresholds: {
+    'http_req_duration{name:ListEvents}': ['p(95)<300'],
+    'http_req_duration{name:CastVote}': ['p(95)<700'],
+    'vote_duration{outcome:ok}': ['p(95)<600'],
+  },
+};
+```
+
+Різні ендпоінти — різні вимоги: не змушуй важкий `POST` відповідати за вимогами легкого `GET`.
+
+### Підсумок за власним форматом: `handleSummary`
+
+За замовчуванням k6 друкує зведення в консоль. Функція `handleSummary` дозволяє перехопити фінальні дані
+й записати їх у файл (наприклад, JSON або власний HTML/Markdown):
+
+```js
+export function handleSummary(data) {
+  return {
+    'perf/results/summary.json': JSON.stringify(data, null, 2),
+    stdout: `p95: ${data.metrics.http_req_duration.values['p(95)']} мс\n`,
+  };
+}
+```
+
+`data` містить усі метрики й результати порогів. Структуру `data` дивись у документації «End-of-test summary»: вона
+змінювалася між версіями, тому звіряйся зі своєю. Якщо повертаєш `stdout`, вбудований текстовий звіт зникає (його
+можна повернути, імпортувавши `textSummary` з jslib, що описано в документації).
+
+### Вивід результатів у файл
+
+Окрім `handleSummary`, k6 вміє виводити **сирі точки метрик** у різні системи через прапорець `--out`
+(наприклад, `--out json=perf/results/raw.json`). Це зручно для подальшого аналізу скриптами, але файли швидко
+розростаються. Для візуалізації в Grafana — урок [k6 у CI і дашборди](/track/t10-performance-k6/09-k6-ci-dashboards/).
+
+## Типові помилки
+
+1. **Створювати метрику в default-функції.**
+   Чому: метрики оголошують у init-стадії; створення в VU-коді не працює так, як ти очікуєш. Як правильно: `const m = new Counter('x')` на верхньому рівні.
+2. **Нова метрика на кожне значення (id в назві чи тезі).**
+   Чому: вибух кардинальності. Як правильно: обмежена множина тегів, id пиши в логи, не в метрики.
+3. **Плутати Counter і Gauge.**
+   Чому: Counter лише росте, Gauge — останнє значення. Як правильно: що накопичується, то Counter; що «зараз», то Gauge.
+4. **Ставити threshold на власну метрику без створення значень.**
+   Чому: порожня метрика може «пройти» поріг, нічого не вимірявши. Як правильно: переконайся, що метрика з'являється у звіті з ненульовою кількістю.
+5. **Дивитись лише на `http_req_duration`.**
+   Чому: не видно, де проводиться час. Як правильно: розкладай на `waiting`, `connecting`, `blocked`, `receiving`.
+6. **Не міряти помилки по ендпоінтах.**
+   Чому: загальна `http_req_failed` ховає, що ламається лише голосування. Як правильно: пороги по тегах.
+
+## Документація та ресурси
+
+1. [k6: Metrics](https://grafana.com/docs/k6/latest/using-k6/metrics/) — розділ про вбудовані й власні метрики; прочитай «Create custom metrics».
+2. [k6: Metrics reference](https://grafana.com/docs/k6/latest/using-k6/metrics/reference/) — повний список із описом.
+3. [k6: Tags and groups](https://grafana.com/docs/k6/latest/using-k6/tags-and-groups/) — системні теги й користувацькі.
+4. [k6/metrics API](https://grafana.com/docs/k6/latest/javascript-api/k6-metrics/) — `Counter`, `Gauge`, `Rate`, `Trend`.
+5. [k6: End-of-test summary](https://grafana.com/docs/k6/latest/results-output/end-of-test/) — `handleSummary` та кастомні звіти (якщо шлях змінився, знайди за назвою).
+
+## Практика
+
+### 🟢 Розминка: прочитати метрики
+
+Запусти свій `perf/user-journey.js` і випиши в `docs/perf-notes.md` значення `http_req_waiting`, `http_req_connecting`,
+`http_req_receiving` для одного ендпоінта. Яка складова найбільша?
+
+**Критерій готовності:** у нотатках 3 числа й одне речення, що з них випливає (де проходить час).
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи входить `http_req_waiting` у `http_req_duration`?
+2. Metrics reference.
+3. За замовчуванням у звіті видно не всі метрики: подивись, як вивести їх, або використай `--out json=...` і прочитай файл.
+
+</details>
+
+### 🟡 Основне: власні метрики голосування
+
+Додай `Counter` для прийнятих і відхилених голосів, `Rate` для успішності й `Trend` для часу голосування (з тегом `outcome`).
+Постав threshold на `vote_success_rate`.
+
+**Критерій готовності:** у звіті є нові метрики із ненульовими значеннями; збільшивши навантаження до відмов (наприклад, увімкнувши
+rate limit), бачиш падіння `vote_success_rate` й провал порога.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який тип метрики відповідає питанню «яка частка успішних»?
+2. API `k6/metrics`.
+3. `rate.add(accepted)` приймає булеве значення.
+
+</details>
+
+### 🟡 Розрізання за тегами
+
+Додай `name`-теги й `scenario`-теги, розділи пороги по ендпоінтах і по scenarios (browse проти vote). Виведи
+з `handleSummary` короткий JSON із p95 за кожним `name`.
+
+**Критерій готовності:** файл `perf/results/summary.json` створюється; у ньому знайдеш p95 щонайменше трьох `name`.
+Файл `results/` додано до `.gitignore`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи з'явиться під-метрика в `data.metrics`, якщо на неї немає threshold?
+2. Розділ «End-of-test summary».
+3. Структуру `data` легко вивчити, один раз записавши її в JSON і прочитавши очима.
+
+</details>
+
+### 🔴 Виклик: де проходить час
+
+Для найповільнішого ендпоінта зроби таблицю: частка `waiting`, `connecting`, `receiving`, `blocked` у `http_req_duration` при
+низькому й високому навантаженні. Сформулюй висновок: чи змінюється розподіл при зростанні навантаження.
+
+**Критерій готовності:** таблиця з двома рівнями навантаження і висновок, що перевіряється даними, а не припущенням.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які метрики разом складають `http_req_duration`?
+2. Подивись, які значення `http_req_blocked` у високому навантаженні: чи не «задихається» генератор?
+3. Порівнюй середні й p95, а не лише середні.
+
+</details>
+
+### У портфоліо
+
+- Оновлений `perf/user-journey.js` з власними метриками та порогами за тегами.
+- Розділ «Де проходить час запиту» у `docs/perf-notes.md`.
+
+## Самоперевірка
+
+<details>
+<summary>Назви чотири типи метрик k6.</summary>
+
+Counter, Gauge, Rate, Trend.
+
+</details>
+
+<details>
+<summary>Що показує http_req_waiting?</summary>
+
+Час очікування першого байта відповіді (TTFB), тобто здебільшого час обробки на сервері.
+
+</details>
+
+<details>
+<summary>Чим Rate відрізняється від Counter?</summary>
+
+Rate рахує частку ненульових (true) значень, Counter накопичує суму.
+
+</details>
+
+<details>
+<summary>Чому не варто класти user id в тег?</summary>
+
+Вибух кардинальності: кожне унікальне значення створює окрему серію метрик.
+
+</details>
+
+<details>
+<summary>Де створюють власні метрики?</summary>
+
+В init-стадії (верхній рівень файла), а значення додають у VU-коді.
+
+</details>
+
+<details>
+<summary>Для чого handleSummary?</summary>
+
+Щоб перехопити підсумкові дані й записати їх у власному форматі (файл, звіт).
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Які типи метрик є в k6?** Counter, Gauge, Rate, Trend; від типу залежать доступні агрегати.
+2. **Як за метриками відрізнити повільний сервер від повільної мережі?** Великий `http_req_waiting` — сервер; `connecting`/`blocked` — мережа чи перевантажений генератор.
+3. **Навіщо власні метрики?** Для бізнес-показників (прийняті голоси), яких немає серед вбудованих, і для порогів на них.
+4. **Що таке кардинальність тегів і чому це проблема?** Кількість унікальних комбінацій; вона збільшує пам'ять і обсяг даних.
+5. **Як поставити поріг на підмножину запитів?** Тег плюс sub-metric у thresholds: `метрика{тег:значення}`.
+6. **Як отримати результати у файл?** `handleSummary` для підсумку, `--out` для сирих точок.
+7. **Пастка:** «p95 по всьому тесту хороший, значить кожен ендпоінт хороший.» Ні, швидкі запити ховають повільні; потрібні пороги по тегах.
+8. **Пастка:** «Я додав метрику з id події в назві, щоб бачити все.» Це вибух кількості метрик; використовуй обмежені теги.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Which metric types does k6 have?** Counter, Gauge, Rate and Trend; the type determines which aggregations are available.
+2. **How do you tell a slow server from a slow network?** High `http_req_waiting` points to the server; high `connecting` or `blocked` points to the network or an overloaded generator.
+3. **Why create custom metrics?** For business signals such as accepted votes that built-ins do not cover, and to put thresholds on them.
+4. **What is tag cardinality and why does it matter?** The number of unique tag combinations; it drives memory use and storage volume.
+5. **How do you threshold a subset of requests?** Tag the requests and use a sub-metric: `metric{tag:value}`.
+6. **How do you export results?** `handleSummary` for the summary, `--out` for raw data points.
+7. **Trap: "Overall p95 is fine, so every endpoint is fine."** No, fast requests hide slow ones; threshold per tag.
+8. **Trap: "I put the event id in the metric name to see everything."** That explodes the metric count; use bounded tags.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Лічильник | `Counter` | `new Counter('votes').add(1)` |
+| Частка | `Rate` | `new Rate('ok').add(true)` |
+| Розподіл часу | `Trend` | `new Trend('d', true).add(ms)` |
+| Останнє значення | `Gauge` | `new Gauge('q').add(n)` |
+| Тег запиту | `tags` | `{ tags: { name: 'ListEvents' } }` |
+| Глобальні теги | `options.tags` | `{ env: 'local' }` |
+| Поріг за тегом | ключ із `{}` | `'http_req_duration{name:X}'` |
+| Звіт у файл | `handleSummary` | повертає об'єкт «шлях → вміст» |
+| Сирі дані | `--out` | `--out json=raw.json` |
+
+Золоті правила:
+
+1. Метрики створюються в init, значення додаються у VU-коді.
+2. Теги — лише з обмеженої множини значень.
+3. Розкладай `http_req_duration` на складові, перш ніж звинувачувати «сервер».
+
+<LessonProgress module="t10-performance-k6" lesson="06-metrics-tags" />

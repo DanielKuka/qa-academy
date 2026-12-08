@@ -1,0 +1,484 @@
+---
+title: "Dockerfile для Node-застосунку: multi-stage, кеш, розмір"
+description: "Ти напишеш Dockerfile для NestJS-API з multi-stage збіркою, розумієш кеш шарів і вмієш зменшувати образ."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Контейнери: образи, шари, чим відрізняються від VM](/track/t08-docker/01-containers-concepts/) · [Конфіг і документація: @nestjs/config](/track/t05-nestjs/10-config-swagger/) · [Prisma: схема, міграції, клієнт](/track/t05-nestjs/06-prisma-setup/).
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Щоб запускати тести проти API в контейнері, його спершу треба **зібрати в образ**. Якщо Dockerfile написаний
+«як вийшло», ти зіткнешся з трьома болями:
+
+- Кожна зміна одного рядка коду перевстановлює всі залежності, і збірка в CI триває 6 хвилин замість 40 секунд.
+- Образ важить 1.5 ГБ, бо в ньому лишилися TypeScript, dev-залежності й весь вихідний код.
+- Образ працює від root і містить `.env` з локальними налаштуваннями, бо його «заодно скопіювали».
+
+SDET, що вміє написати нормальний Dockerfile, швидко піднімає тестові стенди й не залежить від того, чи
+хтось із розробників зробить це за нього.
+
+## Концепція
+
+### Що таке Dockerfile
+
+**Dockerfile** — текстовий файл з рецептом збірки образу. Кожна інструкція створює шар. Збирають командою
+`docker build`:
+
+```sh
+docker build -t movie-club-api:dev apps/api
+```
+
+`-t` дає образу ім'я й тег, останній аргумент — **контекст збірки** (build context): каталог, файли якого
+Docker може копіювати в образ. У прикладах далі контекст — каталог `apps/api` зі своїм `package.json`.
+
+<Aside type="note" title="Якщо в портфоліо npm workspaces">
+Якщо залежності в тебе встановлюються з кореня монорепозиторію (workspaces), контекстом має бути корінь, а
+шляхи в `COPY` — відповідно іншими. Принципи уроку ті самі.
+</Aside>
+
+### Інструкції, які потрібні щодня
+
+| Інструкція | Навіщо |
+|---|---|
+| `FROM` | Базовий образ, з якого починаємо |
+| `WORKDIR` | Робочий каталог (створюється сам); далі шляхи відносні до нього |
+| `COPY` | Скопіювати файли з контексту збірки в образ |
+| `RUN` | Виконати команду під час **збірки** (встановити залежності, зібрати код) |
+| `ENV` | Змінна середовища, що лишається в образі й контейнері |
+| `ARG` | Параметр часу збірки (`--build-arg`), у контейнері не існує |
+| `EXPOSE` | Документація: «застосунок слухає порт N». Порт сам **не** публікує |
+| `USER` | Від чийого імені виконувати наступні команди й запуск |
+| `CMD` | Команда запуску контейнера за замовчуванням |
+| `ENTRYPOINT` | «Незмінна» частина команди запуску; `CMD` стає її аргументами |
+
+Різниця `RUN` проти `CMD`: `RUN` виконується один раз, коли будується образ; `CMD` — щоразу, коли
+стартує контейнер.
+
+### Наївний Dockerfile (як не треба)
+
+```dockerfile
+FROM node:24
+WORKDIR /app
+COPY . .
+RUN npm install
+RUN npm run build
+CMD npm run start:prod
+```
+
+Працює, але має проблеми:
+
+1. `COPY . .` йде **перед** встановленням залежностей: змінив будь-який файл — шар зі змінами інвалідується,
+   і `npm install` виконується знову.
+2. У образі лишаються dev-залежності, TypeScript, вихідники й, можливо, `node_modules` та `.env` з хоста.
+3. Базовий образ `node:24` великий (повний Debian з компіляторами).
+4. Працює від root.
+5. `npm run start:prod` запускає npm, який запускає node: сигнал зупинки (SIGTERM) може не дійти до застосунку.
+
+Виправимо по одному.
+
+### Кеш шарів: порядок має значення
+
+Правило кешу: Docker бере шар із кешу, якщо **інструкція й усі вхідні файли не змінилися**. Щойно один шар
+змінився, **усі наступні** збираються заново.
+
+Тому порядок: від найрідше змінюваного до найчастіше змінюваного.
+
+```dockerfile
+FROM node:24-slim
+WORKDIR /app
+
+# 1. Лише маніфести залежностей — змінюються рідко
+COPY package.json package-lock.json ./
+RUN npm ci
+
+# 2. Код — змінюється постійно
+COPY . .
+RUN npm run build
+```
+
+Змінив `src/main.ts` — шари 1 (маніфести й `npm ci`) беруться з кешу, перезбирається лише `COPY . .` і далі.
+Змінив залежність — перезбирається все від `npm ci`. Це і є прискорення.
+
+`npm ci` (а не `npm install`) — детермінована установка точно за `package-lock.json`; для образів і CI це правильний вибір.
+
+### `.dockerignore`
+
+Файл `.dockerignore` поруч з Dockerfile каже, що **не** потрапляє в контекст збірки (синтаксис як у `.gitignore`).
+
+```text
+node_modules
+dist
+.git
+.env
+.env.*
+!.env.example
+*.log
+coverage
+playwright-report
+test-results
+```
+
+Навіщо:
+
+- `node_modules` з хоста може бути зібраний під іншу ОС (macOS/Windows) і зламати образ на Linux.
+- `.env` не повинен опинитись в образі — це витік секретів.
+- Менший контекст — швидший старт збірки.
+
+### Multi-stage збірка
+
+Для запуску NestJS потрібні: Node, `dist/` і **production**-залежності. Для збірки потрібні ще TypeScript,
+Nest CLI, `prisma` і всі dev-залежності. **Multi-stage** дозволяє збирати в одному «етапі», а в фінальний
+образ класти лише потрібне.
+
+```dockerfile
+# ---------- Етап 1: збірка ----------
+FROM node:24-slim AS build
+WORKDIR /app
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssl \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY . .
+RUN npx prisma generate && npm run build
+RUN npm prune --omit=dev
+
+# ---------- Етап 2: запуск ----------
+FROM node:24-slim AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssl \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/package.json ./package.json
+COPY --from=build --chown=node:node /app/prisma ./prisma
+
+USER node
+EXPOSE 3000
+CMD ["node", "dist/main.js"]
+```
+
+Що відбувається:
+
+1. Етап `build` (`AS build`) ставить усі залежності, генерує Prisma-клієнт, збирає TypeScript у `dist/`, а потім
+   `npm prune --omit=dev` прибирає dev-залежності з `node_modules`.
+2. Етап `runtime` починається з чистого образу й **копіює лише результат** (`COPY --from=build`). Усе, що було
+   на етапі `build` і не скопійоване, у фінальний образ не потрапляє.
+3. `USER node` — запуск без прав root (користувач `node` вже є в офіційному образі).
+4. `CMD` у **exec-формі** (масив) — процес `node` стає головним процесом контейнера й сам отримує SIGTERM.
+
+<Aside type="caution" title="Prisma і версії">
+Те, як Prisma генерує клієнт і де його зберігає, змінювалось між версіями. Якщо після `npx prisma generate`
+твій застосунок у контейнері не знаходить клієнт — перевір актуальний синтаксис і шлях генерації для своєї
+версії Prisma в документації. Рядок з `openssl` потрібен, бо в `slim`-образі його немає, а рушій Prisma
+його очікує; якщо у твоїй версії це не потрібно, видали.
+</Aside>
+
+### Чому `slim`, а не `alpine`
+
+| Варіант | Розмір | Нюанси |
+|---|---|---|
+| `node:24` | найбільший | Повний Debian, багато зайвого |
+| `node:24-slim` | середній | Debian без зайвих пакетів; найменше сюрпризів з нативними модулями |
+| `node:24-alpine` | найменший | Інша libc (musl): деякі нативні бібліотеки й бінарники (зокрема Prisma) бувають капризними |
+
+Для навчального проєкту `slim` — розумний компроміс. Alpine бери, коли розумієш наслідки musl.
+
+### Запуск і перевірка
+
+```sh
+docker build -t movie-club-api:dev apps/api
+docker images movie-club-api
+docker run --rm -p 3000:3000 \
+  -e DATABASE_URL=postgresql://user:pass@host.docker.internal:5432/club \
+  movie-club-api:dev
+```
+
+`host.docker.internal` — спеціальне ім'я, за яким контейнер у Docker Desktop (macOS/Windows) бачить хост. На
+Linux його немає без додаткового налаштування: у модулі далі ми все одно перейдемо на Compose, де сервіси
+бачать один одного за іменами (урок 03).
+
+Подивитися, як устроєно образ:
+
+```sh
+docker history movie-club-api:dev     # шари й розміри
+docker run --rm movie-club-api:dev ls /app     # що всередині
+docker run --rm movie-club-api:dev id          # від якого користувача запускається
+```
+
+### Збірка лише до певного етапу
+
+```sh
+docker build --target build -t movie-club-api:build apps/api
+```
+
+`--target` зупиняє збірку на названому етапі. Це стане в пригоді, коли для тестів чи міграцій потрібен образ **з
+dev-інструментами** (наприклад, з `prisma` CLI) — візьмемо етап `build`, а не `runtime`.
+
+### Прискорення: cache mount
+
+BuildKit (сучасний рушій збірки Docker) вміє тримати кеш npm між збірками:
+
+```dockerfile
+RUN --mount=type=cache,target=/root/.npm npm ci
+```
+
+Тепер навіть при зміні залежностей npm бере пакети з локального кешу, а не з мережі. Кеш лишається **поза
+образом**, тож розміру не збільшує. Це оптимізація «на потім» — спершу опануй порядок шарів.
+
+### Секрети і конфіг
+
+- **Не** клади паролі й токени в `ENV`/`ARG`/`COPY` — вони залишаються в шарах і видні через `docker history`.
+- Конфігурацію (URL БД, порт, секрет JWT) передавай **під час запуску** через змінні середовища — застосунок
+  уже читає їх через `@nestjs/config`. Образ при цьому однаковий для dev, CI і staging; різниться лише оточення.
+- Значення за замовчуванням, безпечні й нетаємні (`NODE_ENV=production`, `PORT=3000`), можна задати через `ENV`.
+
+### Коректне завершення
+
+Коли Docker зупиняє контейнер, він шле процесу SIGTERM і чекає (за замовчуванням 10 секунд), потім убиває.
+Щоб Nest закривав з'єднання з БД і завершував запити, увімкни хуки:
+
+```ts
+// main.ts
+const app = await NestFactory.create(AppModule);
+app.enableShutdownHooks();
+await app.listen(Number(process.env.PORT ?? 3000), '0.0.0.0');
+```
+
+Дві речі: `enableShutdownHooks()` реагує на сигнали; прослуховування `0.0.0.0` (всі інтерфейси) — обов'язкове,
+інакше застосунок слухає лише `127.0.0.1` усередині контейнера, і ззовні (з іншого контейнера чи через
+`-p`) до нього не достукатись. Перевір актуальну сигнатуру `listen` у документації NestJS для своєї версії.
+
+## Типові помилки
+
+1. **`COPY . .` перед `npm ci`.** Кеш залежностей інвалідується від кожної правки коду. Спершу копіюй лише `package*.json`.
+2. **Немає `.dockerignore`.** Хостовий `node_modules` (інша ОС) затирає той, що встановив `npm ci` в образі, а `.env` потрапляє в образ.
+   Завжди створюй `.dockerignore`.
+3. **`CMD npm run start:prod` (shell-форма).** Сигнали зупинки не доходять до Node, контейнер «вбивається» через
+   10 секунд, з'єднання з БД обриваються брутально. Використовуй `CMD ["node", "dist/main.js"]`.
+4. **Застосунок слухає `localhost`.** Всередині контейнера `127.0.0.1` — це лише сам контейнер. Слухай `0.0.0.0`.
+5. **Секрет у `ENV`/`ARG` або «видалив у наступному шарі».** Шари незмінні: значення лишається в історії образу.
+   Секрети передавай у момент запуску.
+6. **Тег `latest` або `node` без версії в `FROM`.** Збірка завтра може дати інший результат. Фіксуй:
+   `node:24-slim`.
+7. **Один Dockerfile, у якому все «зібрано» й залишено dev-залежності.** Образ роздутий і має зайву поверхню атаки;
+   використовуй multi-stage.
+
+## Документація та ресурси
+
+1. [Dockerfile reference](https://docs.docker.com/reference/dockerfile/) — довідник інструкцій; прочитай `FROM`, `COPY`, `RUN`, `CMD` vs `ENTRYPOINT`, `USER`.
+2. [Best practices for building images](https://docs.docker.com/build/building/best-practices/) — кеш, multi-stage, `.dockerignore`.
+3. [Multi-stage builds](https://docs.docker.com/build/building/multi-stage/) — `AS`, `COPY --from`, `--target`.
+4. [Образ node на Docker Hub](https://hub.docker.com/_/node) — які бувають варіанти тегів (`slim`, `alpine`) і чим вони різняться.
+5. [Full Stack Open, частина 12](https://fullstackopen.com/en/part12) — Dockerfile для Node-застосунку на практиці.
+
+## Практика
+
+🟢 **Розминка: перший образ.**
+Напиши наївний Dockerfile (як у розділі «Наївний Dockerfile») для `apps/api`, збери `movie-club-api:naive`.
+Запиши розмір образу.
+*Критерій готовності:* `docker images movie-club-api` показує образ; у нотатках є його розмір.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який каталог ти передаєш як контекст збірки?
+2. Розділ `docker build` у довіднику CLI.
+3. Фрагмент: `docker build -t movie-club-api:naive apps/api`.
+
+</details>
+
+🟡 **Основне: кеш.**
+Двічі збери наївний образ, між збірками змінивши один коментар у `src/main.ts`. Подивися вивід: які кроки
+виконувались знову? Переробіть Dockerfile (залежності окремим шаром), повтори експеримент і порівняй час.
+*Критерій готовності:* після змін у коді крок `npm ci` у виводі позначений як `CACHED`; у нотатках є час «до» і «після».
+
+<details>
+<summary>Підказки</summary>
+
+1. Який файл змінюється рідше: `package-lock.json` чи `src/main.ts`?
+2. Розділ про layer cache у best practices.
+3. Фрагмент: `COPY package.json package-lock.json ./` → `RUN npm ci` → лише потім `COPY . .`.
+
+</details>
+
+🟡 **Основне: multi-stage і `.dockerignore`.**
+Створи `.dockerignore` та multi-stage Dockerfile з двома етапами. Збери `movie-club-api:dev`.
+*Критерій готовності:* образ менший за наївний (запиши, у скільки разів); `docker run --rm movie-club-api:dev id`
+показує, що процес працює не від root; `docker run --rm movie-club-api:dev ls /app` не містить `src/`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме потрібне фінальному образу, щоб просто виконати `node dist/main.js`?
+2. Розділ про `COPY --from` у документації multi-stage.
+3. Фрагмент: `FROM node:24-slim AS runtime` ... `COPY --from=build /app/dist ./dist`.
+
+</details>
+
+🟡 **Основне: застосунок реально відповідає.**
+Запусти контейнер з `-p 3000:3000`, передавши `DATABASE_URL` на контейнер PostgreSQL з уроку 01 (за потреби
+`host.docker.internal`). Відкрий у браузері Swagger або `/health` (якщо ендпоінта ще немає — додай простий
+`GET /health`, що повертає `ok`).
+*Критерій готовності:* `curl -i http://localhost:3000/health` повертає 200.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи слухає застосунок усі інтерфейси, чи лише localhost?
+2. Документація NestJS: метод `listen` і хуки завершення.
+3. Фрагмент: `await app.listen(3000, '0.0.0.0');`.
+
+</details>
+
+🔴 **Виклик: коректне завершення і розмір.**
+(а) Запусти контейнер у фоні, виконай `docker stop` і заміряй час (`time docker stop ...`). Якщо ≈10 секунд —
+знайди причину й виправ (форма `CMD`, `enableShutdownHooks`). (б) Спробуй `cache mount` для npm і порівняй час
+збірки після зміни залежності. (в) Прибери з образу все зайве, що зможеш, і запиши фінальний розмір.
+*Критерій готовності:* `docker stop` займає ≪ 10 секунд; у нотатках — таблиця «етап → розмір/час».
+
+<details>
+<summary>Підказки</summary>
+
+1. Який процес отримує SIGTERM: `node` чи `npm`/`sh`?
+2. Розділ про сигнали й exit codes у Dockerfile reference (`CMD`, `STOPSIGNAL`).
+3. Фрагмент: `RUN --mount=type=cache,target=/root/.npm npm ci`.
+
+</details>
+
+### У портфоліо
+
+- `apps/api/Dockerfile` (multi-stage, non-root, exec-form `CMD`) і `apps/api/.dockerignore`.
+- У `docs/docker-notes.md` — розділ «Dockerfile»: порядок шарів і таблиця розмірів «наївний vs multi-stage».
+
+## Самоперевірка
+
+<details>
+<summary>Чому `package.json` копіюють окремо до `COPY . .`?</summary>
+
+Щоб шар з `npm ci` залежав лише від маніфестів і лишався в кеші, поки залежності не змінились. Інакше кожна
+зміна коду перевстановлює залежності.
+
+</details>
+
+<details>
+<summary>Що дає multi-stage збірка?</summary>
+
+Збираємо в «важкому» етапі з усіма інструментами, а в фінальний образ копіюємо лише результат. Образ менший,
+швидший у завантаженні й має меншу поверхню атаки.
+
+</details>
+
+<details>
+<summary>У чому різниця між `RUN` і `CMD`?</summary>
+
+`RUN` виконується під час збірки й створює шар; `CMD` — команда за замовчуванням при запуску контейнера.
+
+</details>
+
+<details>
+<summary>Навіщо `.dockerignore`?</summary>
+
+Щоб у контекст і образ не потрапляли `node_modules` з хоста, `.git`, `.env` і сміття; контекст менший, збірка
+швидша, секрети не витікають.
+
+</details>
+
+<details>
+<summary>Чому `CMD ["node", "dist/main.js"]`, а не `CMD npm run start:prod`?</summary>
+
+Exec-форма робить `node` головним процесом (PID 1), тож він отримує SIGTERM і може завершитись коректно. Shell-форма
+запускає проміжний shell/npm, який сигнал не пересилає.
+
+</details>
+
+<details>
+<summary>Чому застосунок у контейнері має слухати `0.0.0.0`?</summary>
+
+`127.0.0.1` усередині контейнера — це лише він сам. Щоб до нього дістатися з хоста чи іншого контейнера, потрібно
+слухати всі інтерфейси.
+
+</details>
+
+<details>
+<summary>Чи безпечно передати пароль через `ARG` під час збірки?</summary>
+
+Ні: значення лишаються в метаданих і шарах образу. Секрети передають у момент запуску (змінні середовища,
+secrets-механізми).
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як працює кеш шарів у Docker і як порядок інструкцій на нього впливає?** Кеш діє, доки не змінились
+   інструкція та вхідні файли; зміна шару інвалідує всі наступні, тож рідко змінюване кладуть вище.
+2. **Що таке multi-stage збірка і яку проблему вона розв'язує?** Розділяє збірку й запуск; фінальний образ
+   містить лише артефакти.
+3. **`CMD` vs `ENTRYPOINT`?** `ENTRYPOINT` — фіксована виконувана частина, `CMD` — аргументи/команда за замовчуванням, що легко перевизначається.
+4. **Як зменшити розмір Node-образу?** `slim`/`alpine`, multi-stage, `npm ci --omit=dev`/`prune`, `.dockerignore`, чистка кешу apt.
+5. **Як передавати конфіг і секрети в контейнер?** Змінні середовища/файли/secrets на етапі запуску, не в образі.
+6. **Чому не варто запускати контейнер від root?** Менше шкоди при компрометації; бажана практика — `USER node`.
+7. **Питання з пасткою:** «Я видалив `.env` наступною інструкцією `RUN rm .env`, образ безпечний?» Ні: файл лишився в
+   попередньому шарі й його можна витягти.
+8. **Питання з пасткою:** «Чому образ збирається годину, хоч я змінив один рядок?» Ймовірно, `COPY . .` стоїть
+   перед установкою залежностей або немає `.dockerignore`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How does Docker's layer cache work, and how should you order instructions?** A layer is reused if the
+   instruction and its inputs are unchanged; once one layer is invalidated, all later ones rebuild. Put rarely
+   changing steps (dependency install) before frequently changing ones (source copy).
+2. **What is a multi-stage build?** Several `FROM` stages in one Dockerfile; build tools live in early stages and
+   only the needed artifacts are copied into a slim final image.
+3. **`CMD` versus `ENTRYPOINT`?** `ENTRYPOINT` defines the executable; `CMD` provides default arguments or the
+   default command and is easy to override at run time.
+4. **How do you shrink a Node image?** Slim base, multi-stage, production-only dependencies, `.dockerignore`,
+   cleaning package manager caches.
+5. **How do you pass configuration and secrets?** At runtime via environment variables or secret mechanisms, never
+   baked into layers.
+6. **Why use exec form for `CMD`?** So the app is PID 1 and receives signals such as SIGTERM for a graceful shutdown.
+7. **Trap: "I deleted the secret in a later `RUN`; is the image clean?"** No. Layers are immutable and the
+   secret remains in the earlier layer and in history.
+8. **Trap: "The app runs in the container but `localhost:3000` on my machine refuses connections."** The port may
+   not be published (`-p`), or the app listens on `127.0.0.1` inside the container instead of `0.0.0.0`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Зібрати образ | `docker build -t імя:тег контекст` | `docker build -t movie-club-api:dev apps/api` |
+| Збірка до етапу | `--target` | `docker build --target build -t api:build apps/api` |
+| Без кешу | `--no-cache` | `docker build --no-cache -t api:dev apps/api` |
+| Кеш залежностей | маніфести окремим `COPY` | `COPY package*.json ./` → `RUN npm ci` |
+| Лише потрібне у фінал | `COPY --from=етап` | `COPY --from=build /app/dist ./dist` |
+| Не від root | `USER node` | перед `CMD` |
+| Правильний запуск | exec-форма | `CMD ["node", "dist/main.js"]` |
+| Подивитись шари | `docker history` | `docker history movie-club-api:dev` |
+| Не копіювати зайве | `.dockerignore` | `node_modules`, `.env`, `.git` |
+
+**Золоті правила:**
+1. Рідко змінюване — вище, часто змінюване — нижче (залежності перед кодом).
+2. У фінальний образ — лише те, що потрібно для запуску (multi-stage, non-root, без секретів).
+3. `CMD` — масивом, застосунок слухає `0.0.0.0`.
+
+<LessonProgress module="t08-docker" lesson="02-dockerfile" />

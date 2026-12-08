@@ -1,0 +1,298 @@
+---
+title: "Trace Viewer, відео й звіти для налагодження"
+description: "Ти налаштовуєш артефакти (trace, відео, скріншоти), читаєш trace упалого тесту й додаєш кроки та вкладення у звіт."
+sidebar:
+  order: 10
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Ретраї й флейки](/track/t06-playwright-architecture/08-retries-flakiness/) · [Паралельність і конфіг](/track/t06-playwright-architecture/07-parallel-config/).
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+Тест упав на CI о третій ночі. Локально він зелений. Без артефактів ти маєш лише рядок
+`Timeout 30000ms exceeded` і здогадки. З trace ти за дві хвилини бачиш: на кроці «клік Проголосувати» запит
+`POST /votes` повернув 500, а кнопка залишилась неактивною. Це різниця між «перезапусти й помоліться» і
+«ось причина».
+
+Артефакти це **спосіб налагоджувати те, чого ти не бачив**. Вміння швидко читати trace окупається
+щодня й напряму лікує флейки з попереднього уроку.
+
+## Концепція
+
+### Які артефакти бувають
+
+| Артефакт | Що це | Вартість |
+|---|---|---|
+| **Trace** | запис кожної дії, DOM-знімки до/після, мережа, консоль, вихідний код кроку | середня; найкорисніший |
+| **Скріншот** | картинка на момент падіння | мала |
+| **Відео** | запис сторінки | велика на диску й часі |
+| **Звіт (report)** | зведення прогону: HTML, list, JUnit, blob | мала |
+
+### Конфігурація артефактів
+
+```ts
+use: {
+  trace: 'on-first-retry',       // trace лише при першому ретраї
+  screenshot: 'only-on-failure',
+  video: 'retain-on-failure',    // записує, але залишає лише для упалих
+},
+```
+
+Режими trace (`trace`): `'off'`, `'on'`, `'retain-on-failure'`, `'on-first-retry'`. Зручне правило:
+
+- локально, коли розслідуєш: `npx playwright test --trace on`;
+- на CI: `on-first-retry` (дешево) або `retain-on-failure` (повніше, але важчі артефакти). Узгодь із
+  [політикою ретраїв](/track/t06-playwright-architecture/08-retries-flakiness/): якщо `retries: 0`, режим `on-first-retry` нічого не запише.
+
+Це типова пастка: «trace налаштований, а файлів немає», бо ретраїв немає.
+
+### Звіти
+
+```ts
+reporter: [
+  ['list'],
+  ['html', { open: 'never' }],
+],
+```
+
+Після прогону: `npx playwright show-report` відкриває HTML-звіт. У ньому кожен тест має кроки, помилку,
+вкладення (trace, скріншот, відео) і статус flaky. Інші репортери: `junit` для CI-систем, `blob` для
+шардингу ([урок 7](/track/t06-playwright-architecture/07-parallel-config/)); Allure підключимо в [Т07](/track/t07-own-framework/). Актуальний список перевір у документації Reporters.
+
+### Trace Viewer: як читати
+
+Відкрити файл: `npx playwright show-trace test-results/<тест>/trace.zip`, або перетягнути zip на
+trace.playwright.dev (файл не залишає браузер: аналіз відбувається локально; перечитай документацію про це,
+якщо trace містить чутливе). Що в інтерфейсі:
+
+| Панель | Що шукати |
+|---|---|
+| **Actions** (ліворуч) | список дій; червона = упала; клікни, щоб побачити стан сторінки в цей момент |
+| **DOM-знімок** (по центру) | «до» і «після» дії; можна інспектувати, як у DevTools |
+| **Locator / Source** | який локатор і рядок коду використано |
+| **Network** | усі запити, статуси, час; шукай 4xx/5xx і запити, що ще «висять» |
+| **Console** | помилки JS на сторінці |
+| **Errors** | повідомлення й call log, що саме Playwright чекав |
+
+Алгоритм читання за 2 хвилини:
+
+1. Вкладка **Errors**: що чекав Playwright (call log) і чому не дочекався.
+2. Клікни на упалу дію в **Actions**: що було на сторінці? Елемент відсутній, перекритий, неактивний?
+3. **Network** на цей момент: чи є запит, який ще не завершився або повернув помилку?
+4. **Console**: чи не було помилки JS?
+5. Порівняй із trace успішної спроби (якщо є ретрай): де розходяться.
+
+### Інші інструменти налагодження
+
+| Інструмент | Команда | Коли |
+|---|---|---|
+| **UI Mode** | `npx playwright test --ui` | інтерактивна розробка з time travel |
+| **Debug** | `npx playwright test --debug` | покроково з Inspector |
+| **Headed** | `npx playwright test --headed` | подивитись на очі |
+| **Codegen** | `npx playwright codegen http://localhost:3000` | підказка локаторів (не копіюй наосліп!) |
+| **Last failed** | `npx playwright test --last-failed` | перезапустити лише попередні падіння |
+
+### Кроки й вкладення: звіт, що розповідає історію
+
+`test.step` групує дії в звіті в осмислені блоки:
+
+```ts
+test('member votes', async ({ eventsPage, event }) => {
+  await test.step('Відкрити подію', async () => {
+    await eventsPage.goto();
+  });
+  await test.step('Проголосувати', async () => {
+    await eventsPage.card(event.title).vote();
+  });
+  await test.step('Перевірити лічильник', async () => {
+    await expect(eventsPage.card(event.title).votes).toHaveText('1');
+  });
+});
+```
+
+Тепер у звіті й trace видно три змістовні кроки замість двадцяти низькорівневих дій.
+
+Вкладення додають інформацію, якої самі по собі артефакти не мають:
+
+```ts
+test.afterEach(async ({ page }, testInfo) => {
+  if (testInfo.status !== testInfo.expectedStatus) {
+    await testInfo.attach('events-api-snapshot', {
+      body: JSON.stringify(await (await page.request.get('/events')).json(), null, 2),
+      contentType: 'application/json',
+    });
+  }
+});
+```
+
+Так упалий тест прикладає **стан бекенду** на момент падіння: те, чого немає ні у відео, ні в DOM.
+
+<Aside type="caution" title="Артефакти й секрети">
+Trace, HAR і відео можуть містити токени, пошти, пароль, введений у форму. Не публікуй їх публічно (наприклад,
+як відкритий артефакт у публічному репозиторії) без перегляду; використовуй тестові дані без реальних
+персональних відомостей. Папки `test-results/` і `playwright-report/` — у `.gitignore`.
+</Aside>
+
+## Типові помилки
+
+1. **`trace: 'on-first-retry'` при `retries: 0`.** Файлів не буде. Узгодь режим із ретраями.
+2. **`video: 'on'` всюди на CI.** Забиває диск і сповільнює. `retain-on-failure`.
+3. **Лише дивляться скріншот, не trace.** Скріншот показує «що», а не «чому»: у trace є мережа й консоль.
+4. **Звіт не зберігається як артефакт CI.** Ніхто не побачить. Завантаж `playwright-report` ([Т09](/track/t09-github-actions/)).
+5. **Копіюють локатори з codegen без правки.** Вони часто крихкі; прогони через правила уроку 1.
+6. **Артефакти з секретами публічно.** Перевір, що там немає токенів.
+
+## Документація та ресурси
+
+1. [Playwright: Trace Viewer](https://playwright.dev/docs/trace-viewer): як записати й читати trace.
+2. [Playwright: Reporters](https://playwright.dev/docs/test-reporters): list, html, junit, blob.
+3. [Playwright: Debugging Tests](https://playwright.dev/docs/debug): Inspector, UI Mode, `--debug`.
+4. [Playwright: Test Use Options](https://playwright.dev/docs/test-use-options): `trace`, `screenshot`, `video` і їхні значення.
+5. [Playwright: TestInfo](https://playwright.dev/docs/api/class-testinfo): `attach`, `status`, `retry`.
+
+## Практика
+
+### 🟢 1. Налаштуй артефакти й подивись звіт
+Додай у конфіг `trace`, `screenshot`, `video`, репортер `html`. Навмисно зламай тест і відкрий звіт.
+**Готово, коли:** `npx playwright show-report` показує упалий тест зі скріншотом, відео й trace.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи записується trace, якщо `retries: 0` і режим `on-first-retry`?
+2. Test Use Options у документації.
+3. Для швидкої перевірки: `npx playwright test --trace on`.
+
+</details>
+
+### 🟡 2. Прочитай trace
+Візьми хиткий тест з уроку 8 (з випадковою затримкою) і знайди падіння в trace. Опиши в `docs/trace-notes.md`:
+Errors, Actions, Network, Console: що показала кожна вкладка й до якого висновку ти дійшов.
+**Готово, коли:** запис містить конкретний запит чи DOM-стан як доказ причини.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який запит ще не завершився, коли пішла дія?
+2. Порівняй Actions успішної й упалої спроб.
+3. Call log у Errors каже, чого Playwright чекав і скільки.
+
+</details>
+
+### 🟡 3. Кроки й вкладення
+Обгорни свій тест голосування в `test.step` і додай вкладення зі станом `GET /events` при падінні.
+**Готово, коли:** у звіті видно три іменовані кроки, а в упалого тесту є вкладення JSON.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як дізнатись у `afterEach`, що тест упав?
+2. `testInfo.status` і `testInfo.expectedStatus`.
+3. `testInfo.attach(name, { body, contentType })`
+
+</details>
+
+### 🔴 4. Політика артефактів
+Склади `docs/artifacts-policy.md`: які режими trace/відео/скріншотів локально й на CI, чому, скільки зберігати,
+що не публікувати. Реалізуй різні налаштування через `process.env.CI` у конфігу.
+**Готово, коли:** `CI=1 npx playwright test` і звичайний запуск дають різний набір артефактів, а документ це пояснює.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що важче: диск чи час прогону?
+2. Умови в `defineConfig` через тернарний оператор.
+3. `trace: process.env.CI ? 'on-first-retry' : 'retain-on-failure'`
+
+</details>
+
+### У портфоліо
+
+- Оновлений `playwright.config.ts` з артефактами й репортерами.
+- `docs/trace-notes.md` з одним повним розбором падіння.
+- `docs/artifacts-policy.md` і `.gitignore` для `test-results/` та `playwright-report/`.
+
+## Самоперевірка
+
+<details>
+<summary>Чому trace корисніший за скріншот?</summary>
+
+Містить послідовність дій, DOM «до/після», мережу й консоль: пояснює причину, а не лише результат.
+
+</details>
+
+<details>
+<summary>Чому `on-first-retry` нічого не дає при `retries: 0`?</summary>
+
+Режим записує trace лише при першому ретраї, а ретраїв немає, тож і запису немає.
+
+</details>
+
+<details>
+<summary>Які вкладки trace перевіриш першими?</summary>
+
+Errors (call log), потім упала дія в Actions, далі Network і Console на цей момент.
+
+</details>
+
+<details>
+<summary>Навіщо `test.step`?</summary>
+
+Групує низькорівневі дії в читабельні кроки у звіті й trace.
+
+</details>
+
+<details>
+<summary>Чого не можна комітити й публікувати з артефактів?</summary>
+
+Trace, HAR, відео з токенами та персональними даними; теки `test-results` і `playwright-report` лишаються поза git.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Які артефакти налагодження дає Playwright і коли кожен?
+2. Як ти аналізуєш упалий тест за trace?
+3. Які режими trace існують і що обираєш на CI?
+4. Як зробити звіт змістовнішим?
+5. Чим UI Mode відрізняється від Inspector і trace?
+6. Як налагодити тест, що падає лише на CI?
+7. **З пасткою:** «Нехай CI завжди пише відео й trace всіх тестів, вистачить місця». Які проблеми? (Підказка: час, диск, секрети в артефактах.)
+
+</TabItem>
+<TabItem label="English">
+
+1. Which debugging artifacts does Playwright produce and when do you use each?
+2. How do you analyse a failed test using a trace?
+3. Which trace modes exist and what do you pick for CI?
+4. How do you make a report more informative?
+5. How do UI Mode, the Inspector and the trace differ?
+6. How do you debug a test that only fails on CI?
+7. **Trap:** "Let CI always record video and trace for every test; we have disk." What are the downsides?
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Trace в конфігу | `use.trace` | `'on-first-retry'` / `'retain-on-failure'` |
+| Trace разово | CLI | `--trace on` |
+| Відкрити trace | CLI | `npx playwright show-trace trace.zip` |
+| Звіт | CLI | `npx playwright show-report` |
+| Інтерактивно | CLI | `--ui` · `--debug` · `--headed` |
+| Крок у звіті | `test.step` | `await test.step('Назва', async () => {...})` |
+| Вкладення | `testInfo.attach` | `attach('name', { body, contentType })` |
+
+**Золоті правила:** (1) діагноз за trace, не за здогадками; (2) режим trace узгоджений з ретраями; (3) артефакти
+можуть містити секрети: не публікуй їх без перегляду.
+
+<LessonProgress module="t06-playwright-architecture" lesson="10-traces-reports" />

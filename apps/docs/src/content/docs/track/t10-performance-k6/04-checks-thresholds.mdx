@@ -1,0 +1,392 @@
+---
+title: "Checks і thresholds: критерії успіху"
+description: "Після уроку ти перетворюєш k6-прогін із «подивитись на цифри» на автоматичний pass/fail із чіткими порогами."
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Scenarios і executors](/track/t10-performance-k6/03-scenarios-executors/) · [Статус-коди](/track/t03-http-rest/03-status-codes/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+**Приклад 1.** Нічний k6-прогін «завершився успішно», а вранці з'ясовується, що 40 % відповідей були `500`.
+Скрипт нічого не перевіряв і не мав порогів, тож процес вийшов з кодом 0, а CI показав зелене. Performance-тест без
+критеріїв — це просто генератор цифр.
+
+**Приклад 2.** Хтось у PR додав зайвий запит до БД, і p95 списку подій виріс із 120 до 450 мс. Без threshold
+ніхто б не помітив. З `p(95)<300` пайплайн упав би в тому ж PR.
+
+**Приклад 3.** Ти тестуєш голосування: відповідь `200`, але в тілі `"accepted": false`. Перевірка лише статусу
+пропустить баг. Потрібні перевірки **змісту**.
+
+## Концепція
+
+### Два різні механізми
+
+| | `check` | `threshold` |
+|---|---|---|
+| Що перевіряє | окрему відповідь або значення | агреговану метрику за **весь** прогін |
+| Приклад | «статус 200», «є поле id» | «p95 менше 300 мс», «помилок менше 1 %» |
+| Впливає на pass/fail | **ні** (лише рахує) | **так** (провал = ненульовий код виходу) |
+| Аналог | `expect` у soft-режимі | quality gate |
+
+Зв'язка така: `check` дає метрику `checks` (частка пройдених перевірок), а `threshold` може вимагати,
+щоб ця частка була, наприклад, більшою за 99 %. Так перевірки «набувають сили».
+
+### `check()`: перевірки відповіді
+
+```js
+import http from 'k6/http';
+import { check } from 'k6';
+
+export default function () {
+  const res = http.get(`${__ENV.BASE_URL}/events`);
+
+  const ok = check(res, {
+    'status is 200': (r) => r.status === 200,
+    'is JSON': (r) => (r.headers['Content-Type'] || '').includes('application/json'),
+    'has events': (r) => Array.isArray(r.json()) && r.json().length > 0,
+    'fast enough': (r) => r.timings.duration < 500,
+  });
+
+  if (!ok) {
+    console.warn(`Помилка перевірки: статус ${res.status}`);
+  }
+}
+```
+
+Що відбувається:
+
+- Другий аргумент — об'єкт «назва → функція-предикат». Назви стають рядками у звіті.
+- `check` повертає `true`, якщо **всі** предикати пройшли.
+- Тест не зупиняється; провалені перевірки лише знижують відсоток `checks`.
+- `res.timings.duration` — час запиту; те саме, що зберігається в `http_req_duration`.
+
+Пам'ятай про обережність із `r.json()`: якщо тіло не JSON, виклик кине помилку. Захищайся: перевіряй
+статус першим і не вішай довгий ланцюг на `r.json()` без потреби.
+
+### Що перевіряти
+
+- **Статус** — обов'язково (`200`, `201`).
+- **Контракт** — наявність ключових полів, тип (`typeof r.json('id') === 'number'`).
+- **Бізнес-результат** — для голосування: `accepted === true`, лічильник зріс.
+- **Латентність окремої відповіді** — як діагностика, але для вимог користуйся thresholds.
+
+Не перевіряй усе підряд: кожен предикат — це CPU на стороні k6. Перевіряй те, що **може зламатися під навантаженням**
+(статус, зміст відповіді, цілісність), а не те, що перевіряють функціональні тести.
+
+### Threshold: поріг успіху для метрики
+
+Thresholds описуються в `options.thresholds`: ключ — метрика, значення — масив умов.
+
+```js
+export const options = {
+  thresholds: {
+    http_req_failed: ['rate<0.01'],              // помилок менше 1 %
+    http_req_duration: ['p(95)<300', 'p(99)<800'], // латентність
+    checks: ['rate>0.99'],                       // 99 % перевірок мають пройти
+  },
+};
+```
+
+Умова — це рядок із **агрегатним методом**, оператором і числом. Які агрегати доступні, залежить від **типу метрики**:
+
+| Тип метрики | Приклади агрегатів | Приклад метрики |
+|---|---|---|
+| Counter | `count`, `rate` | `http_reqs`, `iterations` |
+| Rate | `rate` | `http_req_failed`, `checks` |
+| Trend | `avg`, `min`, `max`, `med`, `p(N)` | `http_req_duration` |
+| Gauge | `value` | `vus` |
+
+Операції порівняння: `<`, `<=`, `>`, `>=`, `==`, `!=` (деталі синтаксису — в документації Thresholds).
+
+Коли хоча б один threshold провалений, k6 в кінці прогону позначає його червоним (`✗`) і завершується
+з **ненульовим кодом виходу**. Саме це «ламає» CI.
+
+### Приклад «одразу в бій»
+
+```js
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+
+const BASE_URL = __ENV.BASE_URL || 'http://localhost:3000';
+
+export const options = {
+  scenarios: {
+    steady: {
+      executor: 'constant-arrival-rate',
+      rate: 30,
+      timeUnit: '1s',
+      duration: '1m',
+      preAllocatedVUs: 10,
+      maxVUs: 50,
+    },
+  },
+  thresholds: {
+    http_req_failed: ['rate<0.01'],
+    http_req_duration: ['p(95)<300'],
+    checks: ['rate>0.99'],
+    dropped_iterations: ['count==0'],
+  },
+};
+
+export default function () {
+  const res = http.get(`${BASE_URL}/events`);
+  check(res, { 'status is 200': (r) => r.status === 200 });
+}
+```
+
+Бонус: `dropped_iterations: ['count==0']` — це threshold, що провалює прогін, якщо k6 не зміг дати
+заявлене навантаження (ти розбирав це в минулому уроці).
+
+### Threshold на підмножину: теги
+
+Можна ставити поріг не на всі запити, а на ті, що мають певний тег. Синтаксис: `метрика{тег:значення}`.
+
+```js
+export const options = {
+  thresholds: {
+    'http_req_duration{name:ListEvents}': ['p(95)<300'],
+    'http_req_duration{name:Login}': ['p(95)<800'],
+  },
+};
+```
+
+Це корисно, бо різні ендпоінти мають різні вимоги (логін може бути повільнішим через хешування паролів). Теги
+з'являються з `http.get(url, { tags: { name: 'ListEvents' } })`; докладніше — в уроці [Метрики й теги](/track/t10-performance-k6/06-metrics-tags/).
+Зараз важливо: sub-metric за тегом має бути оголошений у `thresholds`, тоді k6 його створює й показує окремо.
+
+### Зупинка тесту під час прогону: `abortOnFail`
+
+Якщо система явно зламана, немає сенсу триматися до кінця 30-хвилинного прогону.
+
+```js
+thresholds: {
+  http_req_failed: [
+    { threshold: 'rate<0.05', abortOnFail: true, delayAbortEval: '20s' },
+  ],
+},
+```
+
+`abortOnFail: true` зупиняє тест, щойно threshold провалено. `delayAbortEval` дає «прогрів»: не оцінювати
+перші 20 секунд, поки метрика ще нестабільна. Перевір точний синтаксис для своєї версії в документації Thresholds.
+
+### Що вважається «помилкою» запиту
+
+За замовчуванням `http_req_failed` вважає невдалими запити з не-2xx/3xx статусом і мережеві збої. Але що,
+якщо `404` для тебе — **очікувана** відповідь (негативний сценарій)? Можна змінити, що вважається успіхом:
+
+```js
+import http from 'k6/http';
+http.setResponseCallback(http.expectedStatuses({ min: 200, max: 299 }, 404));
+```
+
+Це викликають в init-стадії. Для окремих запитів є параметр `responseCallback`. Деталі — в документації
+k6/http; пам'ятай, що вона з'являлась у новіших версіях, тож перевір свою.
+
+### Як вибирати числа для порогів
+
+Порогова цифра — не «з стелі». Підходи:
+
+1. **З вимог** (див. урок 1): якщо бізнес обіцяє p95 ≤ 300 мс — ставимо 300.
+2. **З базової лінії (baseline):** прогнав на стабільній збірці, отримав p95 = 180 мс, ставиш поріг із запасом,
+   наприклад 250 мс. Поріг тоді ловить **регресії**.
+3. **Не занадто суворо:** занадто тісний поріг дасть флейкові падіння від звичайного шуму. Закладай запас і
+   повторюй прогони, щоб побачити розкид.
+
+Окремо: thresholds для **smoke** у PR (мало навантаження, головна мета — «не зламали») і для **load** уночі
+(реальні пороги). Детально — в уроці [Патерни](/track/t10-performance-k6/07-load-patterns/).
+
+## Типові помилки
+
+1. **Лише `check`, без `threshold`.**
+   Чому: провал перевірки не змінює код виходу, CI зелений. Як правильно: `checks: ['rate>0.99']` у thresholds.
+2. **Поріг лише на середнє: `avg<200`.**
+   Чому: хвіст залишається невидимим (урок 1). Як правильно: `p(95)`, `p(99)`.
+3. **Threshold на метрику, якої немає або з помилкою в назві.**
+   Чому: поріг не діє, і ти цього не помічаєш (перевір, що в звіті він з'явився з ✓/✗). Як правильно: після змін
+   запускай прогін і дивись, що поріг видно у виводі.
+4. **Поріг «з стелі» без baseline.**
+   Чому: або завжди червоний, або ніколи не спрацює. Як правильно: baseline + запас + повтор.
+5. **`r.json()` без перевірки статусу.**
+   Чому: при `500` тіло може бути не JSON, виклик кине виняток, і ітерація перерветься. Як правильно: спочатку статус,
+   і лише потім розбір тіла.
+6. **Забути про негативні сценарії: `404`/`409` вважаються «помилкою».**
+   Чому: `http_req_failed` росте штучно. Як правильно: `expectedStatuses` або окремі теги й пороги.
+
+## Документація та ресурси
+
+1. [k6: Thresholds](https://grafana.com/docs/k6/latest/using-k6/thresholds/) — синтаксис, агрегати за типом метрики, `abortOnFail`, пороги з тегами.
+2. [k6: Checks](https://grafana.com/docs/k6/latest/using-k6/checks/) — як працює `check` і чим він відрізняється від threshold.
+3. [k6: Metrics reference](https://grafana.com/docs/k6/latest/using-k6/metrics/reference/) — типи вбудованих метрик, що можна порівнювати.
+4. [k6/http API](https://grafana.com/docs/k6/latest/javascript-api/k6-http/) — відповідь (`Response`), `expectedStatuses`, параметри запиту.
+
+## Практика
+
+### 🟢 Розминка: перша червона збірка
+
+У `perf/smoke.js` додай threshold `http_req_duration: ['p(95)<1']` (свідомо нереальний). Запусти.
+
+**Критерій готовності:** у виводі threshold позначений ✗; `echo $?` (Windows PowerShell: `$LASTEXITCODE`) показує
+ненульовий код. Потім виправ поріг на реалістичний, код виходу має бути 0.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де в `options` описують пороги?
+2. Подивись у документації, що k6 робить із виходом при провалі.
+3. `thresholds: { http_req_duration: ['p(95)<1'] }`.
+
+</details>
+
+### 🟡 Основне: checks на зміст
+
+Для `GET /events` додай 3 перевірки: статус, формат (JSON), непорожній масив з полями `id` і `title` (підлаштуй під свій API).
+Додай threshold на `checks` і `http_req_failed`.
+
+**Критерій готовності:** навмисно зламай перевірку (наприклад, очікуй поле `foo`): `checks` падає нижче порогу і прогін
+завершується з ненульовим кодом. Поверни, як було.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи має значення порядок перевірок, якщо тіло може бути не JSON?
+2. Метод `json()` відповіді.
+3. `check(res, { 'has id': (r) => r.json('0.id') !== undefined })` (перевір у документації, як `json()` приймає селектор).
+
+</details>
+
+### 🟡 Пороги за baseline
+
+Зроби 3 прогони однакового load-сценарію. Запиши p95/p99/error rate у таблицю. Встанови пороги: baseline + 25 % запасу.
+
+**Критерій готовності:** у `docs/perf-notes.md` таблиця прогонів, розрахунок порогів і обґрунтування запасу.
+Ще 3 прогони підряд проходять пороги.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який розкид між прогонами? Що він каже про шум на твоїй машині?
+2. Прочитай про `p(99)` і `max` у Metrics reference.
+3. Якщо розкид великий, збільш тривалість прогону або запас.
+
+</details>
+
+### 🔴 Виклик: пороги по ендпоінтах і abortOnFail
+
+Додай у скрипт два запити (список і логін) із різними `name` тегами. Постав окремі пороги на кожен, а також threshold
+з `abortOnFail` на error rate. Докажи, що він зупиняє тест (наприклад, тимчасово зупини БД).
+
+**Критерій готовності:** у звіті видно окремі sub-metrics для двох ендпоінтів; при аварії прогін завершується раніше за задану
+тривалість із повідомленням про abort.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який тег k6 використовує для групування URL за замовчуванням?
+2. Розділ Thresholds: «Thresholds on tags» і «Abort a test».
+3. `'http_req_duration{name:Login}': ['p(95)<800']`.
+
+</details>
+
+### У портфоліо
+
+- `perf/smoke.js` і `perf/load.js` з порогами й перевірками змісту.
+- Таблиця baseline і обґрунтування порогів у `docs/perf-notes.md`.
+
+## Самоперевірка
+
+<details>
+<summary>Чому check не провалює тест?</summary>
+
+Він лише записує результат у метрику `checks`. Провалює прогін threshold, прив'язаний до метрики.
+
+</details>
+
+<details>
+<summary>Що станеться, якщо threshold провалено?</summary>
+
+k6 позначить його як провалений і завершиться з ненульовим кодом виходу.
+
+</details>
+
+<details>
+<summary>Яка різниця між threshold на avg і на p(95)?</summary>
+
+Avg ховає хвіст, p(95) показує, що відчуває 5 % найповільніших запитів.
+
+</details>
+
+<details>
+<summary>Як поставити поріг лише для одного ендпоінта?</summary>
+
+Через тег: `'http_req_duration{name:ListEvents}': ['p(95)<300']` і відповідний `tags` у запиті.
+
+</details>
+
+<details>
+<summary>Навіщо delayAbortEval?</summary>
+
+Щоб не оцінювати поріг на нестабільних перших секундах прогону й не зупиняти тест передчасно.
+
+</details>
+
+<details>
+<summary>Як обрати значення порога?</summary>
+
+З вимог або з baseline зі запасом, перевіряючи розкид кількох прогонів.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чим check відрізняється від threshold?** Check оцінює окрему відповідь і не зупиняє тест; threshold — агрегат метрики за прогін, що визначає pass/fail.
+2. **Які пороги ти ставиш за замовчуванням для API?** Error rate (`http_req_failed`), p95/p99 `http_req_duration`, частка `checks`; за потреби — `dropped_iterations`.
+3. **Як інтегрувати k6 у CI як quality gate?** Thresholds дають ненульовий код виходу, CI-крок падає.
+4. **Як ти вибираєш числа порогів?** Із вимог або з baseline плюс запас на шум.
+5. **Як поставити різні пороги для різних ендпоінтів?** Теги (`name`) і sub-metrics у thresholds.
+6. **Що таке abortOnFail?** Зупинка тесту, щойно threshold провалений; корисно для довгих тестів.
+7. **Пастка:** «У мене всі checks зелені, отже тест пройдено.» Не обов'язково: без threshold на `checks` код виходу 0 навіть при провалах.
+8. **Пастка:** «Поставлю `p(95)<100` для надійності.» Занадто тісний поріг дасть флейки; його базують на вимогах і baseline.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How does a check differ from a threshold?** A check evaluates one response and never stops the test; a threshold evaluates an aggregated metric over the run and decides pass or fail.
+2. **Which thresholds do you set by default for an API?** Error rate (`http_req_failed`), p95/p99 of `http_req_duration`, the `checks` rate, and `dropped_iterations` when using arrival-rate executors.
+3. **How do you use k6 as a CI quality gate?** Failed thresholds give a non-zero exit code, which fails the CI step.
+4. **How do you pick threshold values?** From requirements or from a baseline plus headroom for noise.
+5. **How do you set different limits per endpoint?** Tag requests (for example `name`) and threshold the tagged sub-metrics.
+6. **What does abortOnFail do?** It stops the run as soon as a threshold fails; useful for long tests.
+7. **Trap: "All my checks are green, so the test passed."** Not necessarily: without a threshold on `checks`, the exit code stays 0 even when checks fail.
+8. **Trap: "I will set a p95 limit of 100 ms to be safe."** An over-tight limit produces flaky failures; base limits on requirements and a baseline.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Перевірити відповідь | `check(res, { ... })` | `check(res, { 'ok': (r) => r.status === 200 })` |
+| Поріг латентності | Trend + percentile | `http_req_duration: ['p(95)<300']` |
+| Поріг помилок | Rate | `http_req_failed: ['rate<0.01']` |
+| Поріг на перевірки | Rate | `checks: ['rate>0.99']` |
+| Поріг на ендпоінт | тег у ключі | `'http_req_duration{name:Login}': ['p(95)<800']` |
+| Зупинити при провалі | об'єкт умови | `{ threshold: '...', abortOnFail: true }` |
+| Вважати 404 успіхом | callback | `http.setResponseCallback(http.expectedStatuses(...))` |
+
+Золоті правила:
+
+1. Check без threshold нічого не провалює: пов'язуй їх.
+2. Пороги — на percentile, а не на середнє; числа — з вимог або baseline.
+3. Після кожної зміни порогів запускай прогін і переконуйся, що поріг видно у звіті.
+
+<LessonProgress module="t10-performance-k6" lesson="04-checks-thresholds" />

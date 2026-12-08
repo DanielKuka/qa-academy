@@ -1,0 +1,377 @@
+---
+title: "Volumes і мережі: дані, порти, DNS між контейнерами"
+description: "Ти збережеш дані БД між перезапусками, змонтуєш файли з хоста й з'єднаєш контейнери між собою за іменами."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Dockerfile для Node-застосунку](/track/t08-docker/02-dockerfile/) · [Контейнери: образи, шари](/track/t08-docker/01-containers-concepts/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Два реальних болі:
+
+- «Я перезапустив контейнер з БД, і всі тестові дані зникли». Або навпаки: «тести падають, бо в БД лишилися
+  дані з минулого прогону». Щоб керувати цим свідомо, треба розуміти, де контейнер зберігає дані й як це
+  змінити.
+- «API у контейнері не може з'єднатися з БД: `connect ECONNREFUSED 127.0.0.1:5432`». Класична помилка:
+  в `DATABASE_URL` стоїть `localhost`, а всередині контейнера `localhost` — це сам контейнер, а не сусід.
+
+Після цього уроку ти точно знаєш, як контейнери бачать один одного і де живуть їхні дані.
+
+## Концепція
+
+### Файлова система контейнера тимчасова
+
+З уроку 01: усе, що контейнер записав, лежить у шарі запису й зникає разом із контейнером. Для
+стейтлес-API це нормально. Для PostgreSQL — ні: ти хочеш, щоб БД пережила перезапуск (або, навпаки, щоб
+кожен прогін починався з нуля — це теж вибір, і для тестів він часто кращий).
+
+Docker має два основні способи винести дані за межі контейнера.
+
+### Named volume
+
+**Volume** — каталог, яким керує Docker, що живе незалежно від контейнерів. Це правильний спосіб зберігати
+дані БД.
+
+```sh
+docker volume create pgdata
+
+docker run -d --name pg \
+  -e POSTGRES_PASSWORD=dev_password \
+  -v pgdata:/var/lib/postgresql/data \
+  postgres:17
+```
+
+`-v pgdata:/var/lib/postgresql/data` означає: «підключи volume `pgdata` до шляху
+`/var/lib/postgresql/data` усередині контейнера». Це каталог, де PostgreSQL тримає файли даних.
+
+Тепер:
+
+```sh
+docker rm -f pg           # контейнер видалено
+docker run -d --name pg -e POSTGRES_PASSWORD=dev_password \
+  -v pgdata:/var/lib/postgresql/data postgres:17
+```
+
+Нова БД підхопить старі дані з `pgdata`. Керування:
+
+```sh
+docker volume ls
+docker volume inspect pgdata
+docker volume rm pgdata        # видалити (дані зникнуть назавжди)
+```
+
+<Aside type="note" title="Версії PostgreSQL і шлях даних">
+Точний шлях каталогу даних і поведінка образу `postgres` можуть залежати від версії образу. Перевір
+розділ про зберігання даних на сторінці образу в Docker Hub для твого тегу.
+</Aside>
+
+### Bind mount
+
+**Bind mount** — підключення конкретної папки/файлу з **твого хоста** в контейнер.
+
+```sh
+docker run --rm -v "$(pwd)/playwright-report:/app/playwright-report" my-tests
+```
+
+Тут папка `playwright-report` на хості «видна» в контейнері як `/app/playwright-report`. Усе, що тест там
+запише, лишиться в тебе на диску після завершення контейнера.
+
+Коли що брати:
+
+| | Named volume | Bind mount |
+|---|---|---|
+| Хто керує | Docker | Ти (шлях на хості) |
+| Типове використання | Дані БД, кеші | Звіти тестів, код у dev-режимі, конфіги |
+| Переносимість | Не залежить від структури диска | Залежить від шляху на хості |
+| Швидкість на macOS/Windows | Швидше | Повільніше (файли ходять через віртуалізацію) |
+
+Прапорець `:ro` робить монтування лише для читання: `-v "$(pwd)/config:/app/config:ro"`.
+
+<Aside type="caution" title="Шляхи на Windows">
+У PowerShell замість `$(pwd)` використовуй `${PWD}` або повний шлях; у Git Bash шляхи можуть
+«перетворюватись» автоматично. Самий простий варіант — описати монтування в `docker-compose.yml` відносним шляхом
+`./playwright-report` (наступний урок): Compose сам обробить відмінності.
+</Aside>
+
+### Права доступу на Linux
+
+Файли, створені контейнером у bind mount, належать користувачу контейнера (часто root або `node` з UID 1000).
+На Linux це може означати, що ти не можеш видалити звіт без `sudo`. На macOS/Windows Docker Desktop це
+згладжує. Розв'язання на Linux: запускати контейнер від свого UID (`--user "$(id -u):$(id -g)"`).
+
+### Порти: `EXPOSE` проти `-p`
+
+| | Що робить |
+|---|---|
+| `EXPOSE 3000` у Dockerfile | Лише документація: «тут слухає застосунок». Нічого не відкриває |
+| `-p 3000:3000` при запуску | Реально публікує порт контейнера на порту **хоста** |
+
+Публікація потрібна лише для доступу **з хоста** (браузер, `curl`, тести, що біжать у тебе локально).
+Контейнери між собою спілкуються без публікації.
+
+Формат `-p ХОСТ:КОНТЕЙНЕР`. Якщо порт хоста зайнятий, змінюй лівий: `-p 3001:3000`. Контейнер усередині
+по-старому слухає 3000.
+
+### Мережі
+
+За замовчуванням Docker створює мережу `bridge`, куди потрапляють контейнери. Її головний недолік: контейнери
+не можуть звертатися один до одного **за іменем**. Рішення — **користувацька (user-defined) мережа**:
+
+```sh
+docker network create club-net
+
+docker run -d --name db --network club-net \
+  -e POSTGRES_PASSWORD=dev_password postgres:17
+
+docker run -d --name api --network club-net -p 3000:3000 \
+  -e DATABASE_URL=postgresql://postgres:dev_password@db:5432/postgres \
+  movie-club-api:dev
+```
+
+Ключове: у `DATABASE_URL` хост — **`db`**, тобто ім'я контейнера. У користувацькій мережі Docker має вбудований
+DNS: ім'я контейнера (або сервісу в Compose) резолвиться в його IP.
+
+Порт тут — **внутрішній** порт БД (`5432`), а не опублікований. Публікація `-p 5433:5432` потрібна тільки
+якщо до БД ходиш ти з хоста.
+
+### Дві «адреси» одного й того самого сервісу
+
+Це місце, де плутаються найчастіше:
+
+| Звідки йду | Куди | Адреса |
+|---|---|---|
+| З хоста (мій термінал, браузер, локальні тести) | БД у контейнері | `localhost:5433` (опублікований порт) |
+| З контейнера `api` | БД у контейнері | `db:5432` (ім'я + внутрішній порт) |
+| З контейнера `api` | Сервіс на хості | `host.docker.internal` (Docker Desktop) |
+| З контейнера `tests` | `api` | `http://api:3000` |
+
+Правило: **«localhost» завжди означає «той, хто питає»**. У контейнері — сам контейнер.
+
+### Інспекція мережі
+
+```sh
+docker network ls
+docker network inspect club-net      # список контейнерів і їхні IP
+docker exec -it api sh               # а далі, якщо в образі є утиліти:
+# getent hosts db                    # DNS-резолв імені db
+```
+
+У `slim`-образі немає `ping`/`curl`; для перевірки доступності зручно запустити одноразовий контейнер у тій
+самій мережі:
+
+```sh
+docker run --rm --network club-net postgres:17 pg_isready -h db -p 5432
+```
+
+Це використовує `pg_isready` з образу postgres як «щуп» — і заодно показує, що нічого не треба встановлювати.
+
+### Ізоляція мереж
+
+Контейнери з **різних** мереж не бачать один одного. Це можна використовувати свідомо: наприклад, тестова мережа
+окремо від мережі іншого проєкту, щоб імена `db` не конфліктували. Compose (наступний урок) створює
+окрему мережу на кожен проєкт автоматично.
+
+### Тимчасові файлові системи
+
+Для тестів корисний `tmpfs`: дані живуть у пам'яті й зникають при зупинці, а БД працює швидше:
+
+```sh
+docker run -d --name pg-fast -e POSTGRES_PASSWORD=dev_password \
+  --tmpfs /var/lib/postgresql/data postgres:17
+```
+
+Для прогону інтеграційних тестів, де збереження даних не потрібне, це розумний вибір: швидко й завжди чисто.
+
+## Типові помилки
+
+1. **`localhost` в `DATABASE_URL` усередині контейнера.** `ECONNREFUSED`, бо `localhost` — сам контейнер.
+   Використовуй ім'я сервісу/контейнера в спільній мережі (`db`).
+2. **Публікація порту БД, коли вона потрібна лише API.** Зайвий відкритий порт і конфлікти з локальним
+   PostgreSQL. Публікуй лише те, до чого ходиш з хоста.
+3. **Дані БД «живуть» у шарі контейнера.** Без volume перестворення контейнера стирає дані. Для постійних даних —
+   named volume; для одноразових тестових — свідомо без нього.
+4. **Плутанина внутрішнього й зовнішнього порту.** `-p 5433:5432`: з хоста — 5433, з сусіднього контейнера — 5432.
+5. **Контейнери в різних мережах і спроба достукатись за іменем.** Імена резолвляться лише всередині спільної
+   користувацької мережі.
+6. **Bind mount `node_modules` або `dist` з хоста в контейнер.** Бінарники під чужу ОС ламають запуск. Монтуй лише те,
+   що потрібно (звіти, конфіги).
+7. **Забули про права на Linux.** Файли звітів належать root; запускай контейнер з `--user` або виправ права.
+
+## Документація та ресурси
+
+1. [Docker: Volumes](https://docs.docker.com/engine/storage/volumes/) — що таке volume, коли він кращий за bind mount.
+2. [Docker: Bind mounts](https://docs.docker.com/engine/storage/bind-mounts/) — синтаксис і застереження щодо прав.
+3. [Docker: Networking overview](https://docs.docker.com/engine/network/) — типи мереж і DNS за іменами контейнерів.
+
+## Практика
+
+🟢 **Розминка: volume переживає контейнер.**
+Запусти `postgres:17` з named volume `pgdata`, створи таблицю `members` з одним рядком. Видали контейнер
+(`rm -f`) і створи новий із тим самим volume.
+*Критерій готовності:* таблиця `members` і рядок на місці в новому контейнері.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який каталог усередині контейнера має бути підключений до volume?
+2. Docker Hub, образ postgres, розділ про `PGDATA`/зберігання даних.
+3. Фрагмент: `-v pgdata:/var/lib/postgresql/data`.
+
+</details>
+
+🟡 **Основне: API і БД у спільній мережі.**
+Створи мережу `club-net`, запусти в ній БД і свій образ `movie-club-api:dev` (з уроку 02). Налаштуй
+`DATABASE_URL` так, щоб API підключився до БД за іменем. Опублікуй лише порт API.
+*Критерій готовності:* `curl -i http://localhost:3000/health` повертає 200, а `docker ps` показує опублікований порт тільки в `api`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яке ім'я хоста бачить `api` для контейнера з БД?
+2. Розділ про user-defined bridge networks у Networking overview.
+3. Фрагмент: `--network club-net` на обох командах `docker run`.
+
+</details>
+
+🟡 **Основне: звіт тестів на хості.**
+Запусти одноразовий контейнер `node:24-slim`, що створює файл `report.txt` у змонтованій папці `./out`, і переконайся,
+що файл лишився на хості після завершення контейнера.
+*Критерій готовності:* `cat out/report.txt` на хості показує текст, а `docker ps -a` не містить контейнера (`--rm`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Який тип монтування прив'язує папку хоста?
+2. Розділ Bind mounts, синтаксис `-v` або `--mount`.
+3. Фрагмент: `docker run --rm -v "$(pwd)/out:/out" node:24-slim sh -c "echo ok > /out/report.txt"`.
+
+</details>
+
+🔴 **Виклик: діагностика мережі.**
+Навмисно зламай стенд трьома способами й опиши симптом кожного: (1) `localhost` замість `db` в `DATABASE_URL`;
+(2) БД і API у різних мережах; (3) неправильний внутрішній порт. Для кожного зламу покажи команду, що
+доводить причину (`docker network inspect`, `pg_isready` із сусіднього контейнера, логи API).
+*Критерій готовності:* таблиця «злам → симптом у логах → команда діагностики → виправлення» у нотатках.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що виводить API в логах, коли не може підключитися до БД?
+2. `docker network inspect` показує, які контейнери в мережі.
+3. Фрагмент: `docker run --rm --network club-net postgres:17 pg_isready -h db`.
+
+</details>
+
+### У портфоліо
+
+- У `docs/docker-notes.md` розділ «Дані й мережі»: таблиця «звідки → куди → яка адреса» (як у цьому уроці, але для твого стенду).
+- Запиши, які саме дані твого стенду мають бути в volume, а які навмисно одноразові.
+
+## Самоперевірка
+
+<details>
+<summary>Чим named volume відрізняється від bind mount?</summary>
+
+Named volume керує Docker, він не залежить від структури диска й підходить для даних БД. Bind mount підключає
+конкретну папку хоста — зручний для звітів і конфігів, але залежить від шляхів та прав.
+
+</details>
+
+<details>
+<summary>Чому `localhost` у контейнері не веде до БД-сусіда?</summary>
+
+Бо `localhost` у кожному контейнері — це його власний мережевий простір. Сусіда треба шукати за іменем у спільній мережі.
+
+</details>
+
+<details>
+<summary>Чи треба публікувати порт БД, щоб API в іншому контейнері до неї підключився?</summary>
+
+Ні. У спільній мережі контейнери звертаються по внутрішньому порту. Публікація потрібна лише для доступу з хоста.
+
+</details>
+
+<details>
+<summary>Що робить `EXPOSE` у Dockerfile?</summary>
+
+Лише документує порт. Щоб порт був доступний із хоста, потрібен `-p` (або `ports` у Compose).
+
+</details>
+
+<details>
+<summary>Чому в user-defined мережі працює DNS за іменем, а в default bridge — ні?</summary>
+
+Користувацькі мережі мають вбудований DNS, що резолвить імена контейнерів. Default bridge такого не робить.
+
+</details>
+
+<details>
+<summary>Коли для БД у тестах краще `tmpfs`, а не volume?</summary>
+
+Коли дані не потрібні між прогонами: БД швидша (в пам'яті) і кожен запуск починається з чистого стану.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Де контейнер зберігає дані і як їх зберегти після видалення?** Шар запису зникає; використовують volumes або bind mounts.
+2. **Volume чи bind mount — що і коли?** Volume — дані БД; bind mount — звіти, конфіги, dev-код.
+3. **Як контейнери знаходять один одного?** У користувацькій мережі через вбудований DNS за іменем контейнера/сервісу.
+4. **Різниця між `EXPOSE` і `-p`?** Документація проти реальної публікації на хості.
+5. **Як зробити, щоб кожен прогін інтеграційних тестів починався з чистої БД?** Нова БД на прогін (контейнер без
+   volume, `tmpfs`, або `down -v`), чи міграції + очищення таблиць у тестах.
+6. **Питання з пасткою:** «API в контейнері не підключається до БД на `localhost:5432`, хоч з хоста `psql` працює».
+   `localhost` у контейнері — сам контейнер; потрібне ім'я сервісу БД.
+7. **Питання з пасткою:** «Я змонтував `./` у `/app`, і застосунок перестав запускатися». Хостовий каталог затер
+   вміст `/app` образу (включно з `node_modules` і `dist`).
+
+</TabItem>
+<TabItem label="English">
+
+1. **Where does a container store data, and how do you persist it?** In a writable layer that disappears with the
+   container; use volumes or bind mounts.
+2. **Volume versus bind mount?** Volumes are managed by Docker and suit database data; bind mounts map host paths
+   and suit reports, configs and live code in development.
+3. **How do containers discover each other?** Through a user-defined network with built-in DNS, by container or
+   service name.
+4. **What is the difference between `EXPOSE` and publishing a port?** `EXPOSE` documents; `-p` actually maps a
+   container port to a host port.
+5. **How do you guarantee a clean database for each test run?** A fresh container without a persistent volume, a
+   `tmpfs` mount, or recreating volumes with `docker compose down -v`; plus migrations and seeding.
+6. **Trap: "My API container gets ECONNREFUSED on localhost:5432 although psql works on my laptop."** Inside the
+   container `localhost` is the container itself; use the database service name on the shared network.
+7. **Trap: "I mounted my project folder over /app and now the container cannot find dist."** A bind mount hides
+   whatever the image had at that path.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Створити volume | `docker volume create` | `docker volume create pgdata` |
+| Підключити volume | `-v імя:шлях` | `-v pgdata:/var/lib/postgresql/data` |
+| Змонтувати папку хоста | `-v шлях_хоста:шлях` | `-v "$(pwd)/out:/out"` |
+| Лише читання | `:ro` | `-v "$(pwd)/cfg:/cfg:ro"` |
+| БД у пам'яті | `--tmpfs` | `--tmpfs /var/lib/postgresql/data` |
+| Опублікувати порт | `-p ХОСТ:КОНТ` | `-p 3001:3000` |
+| Створити мережу | `docker network create` | `docker network create club-net` |
+| Підключити до мережі | `--network` | `docker run --network club-net ...` |
+| Список/інспекція | `volume ls` · `network inspect` | `docker network inspect club-net` |
+
+**Золоті правила:**
+1. `localhost` — це завжди «я сам»; між контейнерами — ім'я сервісу й внутрішній порт.
+2. Дані, що мають жити, — у volume; дані тестів, що мають зникати, — без volume або в `tmpfs`.
+3. Публікуй порти лише для того, до чого ходиш з хоста.
+
+<LessonProgress module="t08-docker" lesson="03-volumes-networks" />

@@ -1,0 +1,493 @@
+---
+title: "Шар БД: доступ до даних, seed, очищення"
+description: "Ти збудуєш шар db: безпечний доступ до PostgreSQL, репозиторії, seed довідкових даних і гарантоване очищення після тестів."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Шар UI](/track/t07-own-framework/04-ui-layer/) · [БД у тестах: node-postgres](/track/t04-sql-postgres/09-db-in-tests/) · [Транзакції](/track/t04-sql-postgres/08-transactions/) · [Fixtures](/track/t06-playwright-architecture/03-fixtures/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+- API відповів `201 Created`, а голос у базі не з'явився (запис пішов у чергу й загубився). UI-тест цього не побачить, API-тест — теж, якщо перевіряє лише відповідь. Тільки погляд у БД скаже правду.
+- Тести лишають після себе сміття. Через тиждень у таблиці `events` 40 000 рядків «Test event», запити повільнішають, а тест «список подій містить рівно 3» падає через чужі дані.
+- Два тести паралельно створюють учасника `member@example.test`. Один отримує помилку унікальності й падає «випадково».
+
+Шар БД відповідає за три речі: **безпечно дістатися до даних, підготувати їх і гарантовано прибрати**.
+
+## Концепція
+
+### Що шар db НЕ робить
+
+БД у тестах — **допоміжний** інструмент, не основний:
+
+| Для чого використовуємо | Приклад |
+|---|---|
+| Підготовка стану, який складно створити API | «подія, що вже закрита минулого року» |
+| Перевірка побічних ефектів | «після голосування рядок у `votes` один» |
+| Очищення | видалити те, що створив тест |
+
+Не перевіряй через БД те, що можна перевірити через API: це зв'язує тести зі схемою. І **ніколи** не пиши в БД «в обхід» бізнес-логіки, коли тестуєш саме цю логіку.
+
+### Структура шару
+
+```text
+src/db/
+├─ database.ts            # пул з'єднань, query, перевірка безпеки
+├─ cleanup.ts             # реєстр прибирання
+├─ seed.ts                # довідкові дані
+├─ repositories/
+│  ├─ member.repository.ts
+│  └─ event.repository.ts
+└─ index.ts
+```
+
+### Крок 1. З'єднання з запобіжником
+
+```ts
+// src/db/database.ts
+import { Pool, type QueryResultRow } from 'pg';
+import type { FrameworkConfig } from '../config';
+
+export function assertTestDatabase(connectionString: string): void {
+  const name = new URL(connectionString).pathname.replace(/^\//, '');
+  if (!name.endsWith('_test')) {
+    throw new Error(`Refusing to use database "${name}": its name must end with "_test"`);
+  }
+}
+
+export class Database {
+  private readonly pool: Pool;
+
+  constructor(config: FrameworkConfig) {
+    if (!config.allowDestructiveDb) {
+      throw new Error(`DB access is disabled for environment "${config.envName}"`);
+    }
+    assertTestDatabase(config.databaseUrl);
+    this.pool = new Pool({ connectionString: config.databaseUrl, max: 4 });
+  }
+
+  async query<T extends QueryResultRow>(text: string, params: unknown[] = []): Promise<T[]> {
+    const result = await this.pool.query<T>(text, params);
+    return result.rows;
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+}
+```
+
+Що важливо:
+
+- **Два запобіжники**: прапорець із конфіга ([урок 2](/track/t07-own-framework/02-config-environments/)) і суфікс `_test` у назві бази. Помилитись адресою стає значно складніше.
+- **Пул** (`Pool`), а не окреме з'єднання: тести паралельні, а пул керує кількома з'єднаннями. `max: 4` — щоб не вичерпати ліміт з'єднань сервера, коли кілька worker-ів Playwright відкривають свої пули.
+- Параметри запиту йдуть окремо (`$1`, `$2`) — **ніколи не склеюй SQL із рядків** (SQL-ін'єкція і поламані лапки). Докладніше — в [уроці про БД у тестах](/track/t04-sql-postgres/09-db-in-tests/).
+- Типи `pg` і `@types/pg` встановлюються окремо: `npm i pg` та `npm i -D @types/pg`.
+
+### Крок 2. Репозиторій: типізований доступ
+
+Репозиторій ховає SQL і перетворює рядки таблиці на об'єкти, зручні для тестів:
+
+```ts
+// src/db/repositories/member.repository.ts
+import type { Database } from '../database';
+
+interface MemberRow {
+  id: string;
+  email: string;
+  display_name: string;
+}
+
+export interface Member {
+  id: string;
+  email: string;
+  displayName: string;
+}
+
+export interface NewMember {
+  email: string;
+  displayName: string;
+}
+
+const toMember = (row: MemberRow): Member => ({
+  id: row.id,
+  email: row.email,
+  displayName: row.display_name,
+});
+
+export class MemberRepository {
+  constructor(private readonly db: Database) {}
+
+  async findByEmail(email: string): Promise<Member | null> {
+    const rows = await this.db.query<MemberRow>(
+      'SELECT id, email, display_name FROM members WHERE email = $1',
+      [email],
+    );
+    const row = rows[0];
+    return row ? toMember(row) : null;
+  }
+
+  async insert(input: NewMember): Promise<Member> {
+    const rows = await this.db.query<MemberRow>(
+      'INSERT INTO members (email, display_name) VALUES ($1, $2) RETURNING id, email, display_name',
+      [input.email, input.displayName],
+    );
+    return toMember(rows[0]!);
+  }
+
+  async deleteByIds(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    await this.db.query('DELETE FROM members WHERE id = ANY($1::uuid[])', [ids]);
+  }
+}
+```
+
+Назви таблиць і колонок (`members`, `display_name`) — приклад зі схеми, яку ти проєктував у [модулі SQL](/track/t04-sql-postgres/); підстав свої. Зверни увагу на межу: SQL і `snake_case` лишаються **всередині** репозиторію, назовні — типи в `camelCase`.
+
+`noUncheckedIndexedAccess` змушує перевіряти `rows[0]`; `rows[0]!` у `insert` припустимий, бо `RETURNING` гарантує рядок — але якщо запит не поверне його, ми отримаємо незрозумілу помилку. Для критичних місць краще явна перевірка й `throw`.
+
+### Крок 3. Очищення: реєстр прибирання
+
+Є кілька стратегій чистоти:
+
+| Стратегія | Як | Плюси | Мінуси |
+|---|---|---|---|
+| **Видаляти створене** | тест реєструє, що створив; після тесту — видалення | швидко, паралельно безпечно | потрібна дисципліна й порядок за FK |
+| **TRUNCATE між прогонами** | чистимо все перед набором | просто | не підходить паралельним тестам і спільним БД |
+| **Транзакція з rollback** | кожен тест у транзакції, що відкочується | ідеальна ізоляція | не працює, коли запис робить **інший процес** (наш API!) |
+
+Оскільки дані створює API (окремий процес зі своїм з'єднанням), rollback нам не підходить. Беремо **видалення створеного** з реєстром:
+
+```ts
+// src/db/cleanup.ts
+export class CleanupRegistry {
+  private readonly tasks: Array<{ label: string; run: () => Promise<void> }> = [];
+
+  add(label: string, run: () => Promise<void>): void {
+    this.tasks.push({ label, run });
+  }
+
+  /** Виконує завдання у зворотному порядку: спершу залежні (голоси), потім головні (події). */
+  async runAll(): Promise<void> {
+    const errors: unknown[] = [];
+    for (const task of [...this.tasks].reverse()) {
+      try {
+        await task.run();
+      } catch (error) {
+        errors.push(new Error(`Cleanup "${task.label}" failed`, { cause: error }));
+      }
+    }
+    this.tasks.length = 0;
+    if (errors.length > 0) {
+      throw new AggregateError(errors, 'Test data cleanup failed');
+    }
+  }
+}
+```
+
+Два принципи:
+
+- **Зворотний порядок** (LIFO): якщо подію створили першою, а голос другим, видаляти треба спершу голос — інакше FK не пустить.
+- **Не зупинятись на першій помилці**: прибираємо все, що можемо, і лише потім повідомляємо про проблеми.
+
+### Крок 4. Seed: довідкові дані
+
+Не все створюється в тесті. **Довідкові дані** (каталог фільмів, ролі) спільні й незмінні — їх завантажують один раз:
+
+```sql
+-- db/seed.sql (ідемпотентний: можна запускати повторно)
+INSERT INTO movies (id, title)
+VALUES
+  ('00000000-0000-4000-8000-000000000001', 'Arrival'),
+  ('00000000-0000-4000-8000-000000000002', 'Dune')
+ON CONFLICT (id) DO NOTHING;
+```
+
+```ts
+// src/db/seed.ts
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { Database } from './database';
+
+export async function seedReferenceData(db: Database, file = 'db/seed.sql'): Promise<void> {
+  const sql = await readFile(path.resolve(process.cwd(), file), 'utf8');
+  await db.query(sql);
+}
+```
+
+Ключове слово — **ідемпотентність**: `ON CONFLICT DO NOTHING` дозволяє запускати seed скільки завгодно. Шлях рахується від `process.cwd()` (тека, звідки запущено Playwright), тож підлаштуй `file` під розташування свого репозиторію. Запускати seed зручно один раз на прогін — в окремому setup-проєкті або global setup (див. [паралельність і конфіг у T06](/track/t06-playwright-architecture/07-parallel-config/)).
+
+Зрозумій різницю: **seed** — спільне й стабільне, його не видаляють; **тестові дані** — створює кожен тест, і кожен їх прибирає.
+
+### Крок 5. Fixtures: `db` і `cleanup`
+
+З'єднання створюємо **раз на worker**, реєстр — **на тест**:
+
+```ts
+// src/fixtures/index.ts (фрагмент)
+import { Database, CleanupRegistry, MemberRepository } from '../db';
+
+type WorkerFixtures = { config: FrameworkConfig; db: Database };
+type TestFixtures = { cleanup: CleanupRegistry; members: MemberRepository };
+
+export const test = base.extend<TestFixtures, WorkerFixtures>({
+  config: [async ({}, use) => use(loadConfig()), { scope: 'worker' }],
+
+  db: [
+    async ({ config }, use) => {
+      const db = new Database(config);
+      await use(db);
+      await db.close();
+    },
+    { scope: 'worker' },
+  ],
+
+  cleanup: async ({}, use) => {
+    const registry = new CleanupRegistry();
+    await use(registry);
+    await registry.runAll(); // виконується і коли тест впав
+  },
+
+  members: async ({ db }, use) => use(new MemberRepository(db)),
+});
+```
+
+Правило Playwright: fixture з `scope: 'worker'` **не може залежати** від fixture рівня тесту. Тому `config` теж став worker-scope (у попередніх уроках він був тестовим — перенеси його). Fixture-и тесту вільно залежать від worker-них.
+
+Код після `await use(...)` виконується **навіть коли тест впав**, тож прибирання гарантоване.
+
+### Комбінований сценарій: API + DB + UI
+
+```ts
+test('vote is persisted @e2e', async ({ api, db, cleanup, voting, eventPage }) => {
+  const event = await api.events.create({ title: 'Friday movie night', startsAt: '2030-01-01T19:00:00.000Z' });
+  cleanup.add(`event ${event.id}`, async () => {
+    await db.query('DELETE FROM events WHERE id = $1', [event.id]);
+  });
+
+  await voting.voteForMovie(event.id, 'Arrival');
+  await expect(eventPage.movieCard('Arrival').voteCount).toHaveText('1');
+
+  const rows = await db.query<{ count: string }>(
+    'SELECT count(*)::text AS count FROM votes WHERE event_id = $1',
+    [event.id],
+  );
+  expect(rows[0]?.count).toBe('1');
+});
+```
+
+Бачиш, чому оркестрація — тільки зверху ([урок 1](/track/t07-own-framework/01-architecture-layers/)): тест складає три шари, а самі шари про це не знають. Прямий `db.query` у тесті — допустимий компроміс для одноразового запиту; повторюваний — виносимо в метод репозиторію (`votes.countForEvent(eventId)`).
+
+Зауваж: `count(*)` у `pg` повертається **рядком** (bigint), тому ми явно приводимо до тексту й порівнюємо з `'1'`.
+
+## Типові помилки
+
+1. **Склеювання SQL.** `` `... WHERE email = '${email}'` `` — ін'єкція й проблеми з лапками. Рішення: параметри `$1`.
+2. **Прибирання в кінці тесту.** Тест упав — прибирання не відбулось. Рішення: teardown у fixture (після `use`).
+3. **Неправильний порядок видалення.** Подія видаляється раніше за голоси: помилка зовнішнього ключа. Рішення: реєстр у зворотному порядку або `ON DELETE CASCADE` у схемі (знай наслідки).
+4. **`TRUNCATE` у спільній БД.** Паралельні тести видаляють дані одне одного. Рішення: видаляти тільки створене; truncate — лише в ізольованій БД.
+5. **Один Pool на тест.** Сотні з'єднань, «too many clients». Рішення: пул на worker.
+6. **Тест працює проти «справжньої» бази.** Рішення: запобіжники — прапорець у конфігу й суфікс `_test`.
+7. **Очікування, що `count(*)` — число.** `pg` повертає bigint як рядок. Рішення: привести в SQL або в коді.
+
+## Документація та ресурси
+
+- [node-postgres: документація](https://node-postgres.com/) — `Pool`, параметризовані запити, типи; розділ про pooling.
+- [PostgreSQL: INSERT … ON CONFLICT](https://www.postgresql.org/docs/current/sql-insert.html) — ідемпотентний seed.
+- [Playwright: Fixtures (worker scope)](https://playwright.dev/docs/test-fixtures) — розділ про `scope: 'worker'` та порядок teardown.
+- [Playwright: Global setup and teardown](https://playwright.dev/docs/test-global-setup-teardown) — де запускати seed один раз.
+- [MDN: AggregateError](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/AggregateError) — як зібрати кілька помилок прибирання в одну.
+
+## Практика
+
+Потрібна локальна PostgreSQL із тестовою базою (`club_test`) зі схемою з [модуля SQL](/track/t04-sql-postgres/01-relational-setup/). Без Docker — звичайна локальна установка; у модулі про Docker це автоматизується.
+
+### 🟢 Розминка: запобіжник
+
+**Що зробити.** Реалізуй `assertTestDatabase` і підключи до `Database`. Додай unit-тест: URL з базою `club` відхиляється, `club_test` проходить.
+
+**Критерій готовності.** Тест `tests/unit/database-guard.spec.ts` зелений; спроба створити `Database` з іншою назвою кидає зрозумілу помилку.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме у рядку підключення є назвою бази?
+2. MDN: клас `URL`, властивість `pathname`.
+3. `new URL(cs).pathname.replace(/^\//, '')` дає назву бази.
+
+</details>
+
+### 🟡 Основне: `Database` і репозиторій
+
+**Що зробити.** Реалізуй `Database` (пул, `query`, `close`) та репозиторій для однієї-двох таблиць (`members`, `events`) з методами `insert`, `findBy…`, `deleteByIds`. Підключи fixtures `db` (worker-scope).
+
+**Критерій готовності.** Тест вставляє запис через репозиторій, читає його назад і видаляє; після прогону `SELECT count(*)` по таблиці повертає те саме, що й до нього. Тест компілюється без `any`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому використовується пул, а не одне з'єднання?
+2. node-postgres: `pool.query(text, values)`; тип результату має поле `rows`.
+3. `this.db.query<MemberRow>('SELECT ... WHERE id = $1', [id])`.
+
+</details>
+
+### 🟡 Основне: реєстр прибирання
+
+**Що зробити.** Реалізуй `CleanupRegistry` і fixture `cleanup`. Напиши тест, що створює 2 пов'язані записи (подія + голос) і реєструє видалення обох.
+
+**Критерій готовності.** Тест залишає БД чистою навіть коли в ньому навмисно падає `expect` (перевір: помилку видно, а рядків у таблицях немає). Видалення відбувається у зворотному порядку.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що відбувається з кодом після `await use(...)`, якщо тест упав?
+2. Чому порядок видалення важливий для зовнішніх ключів?
+3. `for (const task of [...this.tasks].reverse()) { ... }`
+
+</details>
+
+### 🟡 Основне: idempotent seed
+
+**Що зробити.** Створи `db/seed.sql` з довідковими даними (кілька фільмів) і `seedReferenceData`. Запускай його один раз на прогін у setup-проєкті.
+
+**Критерій готовності.** Подвійний запуск `npm test` не створює дублікатів і не падає; `SELECT count(*) FROM movies` стабільний.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що має знати `INSERT`, щоб не дублювати рядки при повторному запуску?
+2. Playwright: «Global setup» або `projects` з `dependencies` (див. урок про авторизацію в T06).
+3. `INSERT ... ON CONFLICT (id) DO NOTHING;` з фіксованими `id`.
+
+</details>
+
+### 🔴 Виклик: перевірка побічного ефекту
+
+**Що зробити.** Напиши комбінований сценарій: дія через API або UI, потім перевірка запису в БД через метод репозиторію (`votes.countForEvent`). Додай негативний варіант: повторне голосування того ж учасника не створює другого запису.
+
+**Критерій готовності.** Обидва тести проходять; у тесті немає сирого SQL (він схований у репозиторії); після прогону таблиці чисті.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який шар має містити SQL, а який — лише викликати метод?
+2. Яка властивість схеми гарантує унікальність голосу (див. модуль SQL, «обмеження цілісності»)?
+3. `async countForEvent(eventId: string): Promise<number> { ... Number(rows[0]?.count ?? 0) }`
+
+</details>
+
+### 🔴 Виклик: паралельна безпека
+
+**Що зробити.** Запусти набір із `--workers=4` кілька разів поспіль. Знайди й усунь будь-яку залежність між тестами (спільні email, однакові назви подій). Підказка до методу: додай унікальний суфікс до даних (повноцінні builders — наступний урок).
+
+**Критерій готовності.** П'ять запусків поспіль із `--workers=4` без жодного падіння через дані.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що спільного в двох тестів, які створюють учасника з однаковим email?
+2. Node: `crypto.randomUUID()`.
+3. `` `member-${crypto.randomUUID().slice(0, 8)}@example.test` ``
+
+</details>
+
+### У портфоліо
+
+- `src/db/` із `Database`, репозиторіями, `CleanupRegistry`, `seed.ts` та `db/seed.sql`.
+- Fixtures `db`, `cleanup` (worker і test scope).
+- Мінімум один комбінований тест API/UI + DB і запис в `docs/architecture-notes.md`: «Як ми прибираємо дані».
+
+## Самоперевірка
+
+<details>
+<summary>Чому для наших тестів не підходить rollback транзакції?</summary>
+
+Запис виконує API — окремий процес зі своїм з'єднанням, тож він не бере участі в транзакції тесту, і її відкат нічого не прибере.
+
+</details>
+
+<details>
+<summary>Навіщо прибирання виконується у зворотному порядку?</summary>
+
+Зовнішні ключі: залежні записи (голоси) треба видалити раніше за ті, на які вони посилаються (події).
+
+</details>
+
+<details>
+<summary>Чим seed відрізняється від тестових даних?</summary>
+
+Seed — спільні довідкові дані, що завантажуються один раз і не видаляються. Тестові дані створює кожен тест і прибирає за собою.
+
+</details>
+
+<details>
+<summary>Чому пул створюється на worker, а не на тест?</summary>
+
+З'єднання дорогі, а сервер має ліміт. Worker живе довго й виконує багато тестів, тож один пул обслуговує їх усіх.
+
+</details>
+
+<details>
+<summary>Що таке ідемпотентний seed і як його зробити?</summary>
+
+Seed, який можна запустити багато разів з тим самим результатом. Фіксовані id й `ON CONFLICT DO NOTHING`.
+
+</details>
+
+<details>
+<summary>Які запобіжники захищають від роботи з чужою базою?</summary>
+
+Прапорець дозволу руйнівних операцій у конфігу середовища та перевірка суфікса `_test` у назві бази.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Навіщо тестам доступ до БД?** Підготовка складного стану, перевірка побічних ефектів, прибирання; але не заміна перевірок через API.
+2. **Як ти ізолюєш дані між паралельними тестами?** Кожен тест створює свої унікальні дані й видаляє їх; без спільних записів, що змінюються.
+3. **Які є стратегії очищення і коли яку обрати?** Видалення створеного, truncate, rollback транзакції; вибір залежить від того, хто пише дані і чи паралельні тести.
+4. **Що таке репозиторій у тестовому фреймворку?** Клас, що ховає SQL і віддає типізовані об'єкти; межа між SQL і тестами.
+5. **Як гарантувати, що прибирання виконається, коли тест упав?** Teardown у fixture після `use`, а не в кінці тіла тесту.
+6. **Пастка: «Чи можна просто робити `TRUNCATE ... CASCADE` перед кожним тестом?»** У паралельному прогоні це руйнує дані сусідів, на спільних середовищах — небезпечно, а на великих таблицях повільно.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Why would tests access the database?** To prepare hard-to-create state, verify side effects and clean up; not to replace API-level checks.
+2. **How do you isolate data between parallel tests?** Each test creates its own unique data and removes it; there are no shared mutable rows.
+3. **What cleanup strategies exist and how do you choose?** Delete what you created, truncate, or roll back a transaction; the choice depends on who writes the data and whether tests run in parallel.
+4. **What is a repository in a test framework?** A class that hides SQL and returns typed objects; it is the boundary between SQL and tests.
+5. **How do you guarantee cleanup when a test fails?** Put teardown in a fixture after `use`, not at the end of the test body.
+6. **Trap: "Can we just run `TRUNCATE ... CASCADE` before each test?"** In a parallel run it wipes the neighbours' data, on shared environments it is dangerous, and on large tables it is slow.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Параметризований запит | `$1`, масив значень | `db.query('... WHERE id = $1', [id])` |
+| Повернути вставлений рядок | `RETURNING` | `INSERT ... RETURNING id` |
+| Видалити за списком | `ANY` | `WHERE id = ANY($1::uuid[])` |
+| Ідемпотентний seed | `ON CONFLICT` | `ON CONFLICT (id) DO NOTHING` |
+| З'єднання на worker | `scope: 'worker'` | `[async ({config}, use) => ..., { scope: 'worker' }]` |
+| Прибирання після падіння | код після `use` | `await use(r); await r.runAll();` |
+| `count(*)` як текст | приведення | `count(*)::text` |
+
+**Золоті правила**
+
+1. SQL живе лише в репозиторіях; тест бачить типізовані методи.
+2. Кожен тест прибирає тільки те, що створив, у зворотному порядку.
+3. БД, до якої можна писати, захищена запобіжниками.
+
+<LessonProgress module="t07-own-framework" lesson="05-db-layer" />

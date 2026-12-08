@@ -1,0 +1,341 @@
+---
+title: "Авторизація: storageState, setup-проєкти, ролі"
+description: "Ти логінишся один раз, зберігаєш сесію у storageState, підключаєш setup-проєкт і запускаєш тести від імені різних ролей."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Мокування мережі](/track/t06-playwright-architecture/05-network-mocking/) · [Фікстури](/track/t06-playwright-architecture/03-fixtures/) · [Автентифікація JWT у NestJS](/track/t05-nestjs/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+200 UI-тестів, і кожен починається з логіну через форму: 3 секунди × 200 = 10 хвилин чистого «введення пароля».
+До того ж, якщо форма логіну зламалась, падають **усі 200** тестів, хоча зламана одна річ. Ще гірше, коли
+сервіс логіну має rate-limit і починає віддавати 429 на CI.
+
+Рішення: **логінимось один раз**, зберігаємо сесію у файл і підкладаємо її тестам. Логін тестується окремо, у
+своїх кількох тестах.
+
+## Концепція
+
+### storageState: що це
+
+`storageState` це JSON-файл зі станом браузера: cookie й `localStorage`. Наш стенд зберігає JWT у
+`localStorage` (ключі `token` і `email`), тож цього досить, щоб «бути залогіненим». Формат:
+
+```json
+{
+  "cookies": [],
+  "origins": [
+    { "origin": "http://localhost:3000",
+      "localStorage": [ { "name": "token", "value": "..." }, { "name": "email", "value": "..." } ] }
+  ]
+}
+```
+
+Якби сесія жила в `sessionStorage`, цей підхід її не зберіг би: перевір, де саме твій застосунок тримає
+токен, перш ніж обирати спосіб.
+
+### Спосіб 1: залогінитись у браузері й зберегти стан
+
+```ts
+import { test as setup, expect } from '@playwright/test';
+
+setup('login as admin', async ({ page }) => {
+  await page.goto('/');
+  await page.getByLabel('Email').fill(process.env.E2E_ADMIN_EMAIL ?? '');
+  await page.getByLabel('Пароль').fill(process.env.E2E_ADMIN_PASSWORD ?? '');
+  await page.getByRole('button', { name: 'Увійти' }).click();
+  await expect(page.getByTestId('current-user')).toBeVisible();
+  await page.context().storageState({ path: 'playwright/.auth/admin.json' });
+});
+```
+
+### Спосіб 2: залогінитись через API й скласти файл
+
+Швидше й не залежить від UI форми. Спільний код виносимо в функцію, а кожна роль це один рядок:
+
+```ts
+import { test as setup, type APIRequestContext } from '@playwright/test';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const BASE = process.env.BASE_URL ?? 'http://localhost:3000';
+
+async function writeState(request: APIRequestContext, role: string, email: string, password: string) {
+  const res = await request.post('/auth/login', { data: { email, password } });
+  if (!res.ok()) throw new Error(`login ${role} failed: ${res.status()}`);
+  const { accessToken } = (await res.json()) as { accessToken: string };
+  const file = path.join('playwright', '.auth', `${role}.json`);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(
+    file,
+    JSON.stringify({
+      cookies: [],
+      origins: [{ origin: BASE, localStorage: [
+        { name: 'token', value: accessToken },
+        { name: 'email', value: email },
+      ] }],
+    }),
+  );
+}
+
+setup('auth: admin', async ({ request }) => {
+  await writeState(request, 'admin', process.env.E2E_ADMIN_EMAIL ?? '', process.env.E2E_ADMIN_PASSWORD ?? '');
+});
+setup('auth: member', async ({ request }) => {
+  await writeState(request, 'member', process.env.E2E_MEMBER_EMAIL ?? '', process.env.E2E_MEMBER_PASSWORD ?? '');
+});
+```
+
+`path.join` дає коректні шляхи і на Windows, і на macOS.
+
+### Setup-проєкт: як підключити
+
+Setup-тест запускається **перед** усіма іншими, бо інші проєкти залежать від нього:
+
+```ts
+// playwright.config.ts (фрагмент)
+projects: [
+  { name: 'setup', testMatch: /auth\.setup\.ts/ },
+  {
+    name: 'chromium-admin',
+    testMatch: /.*\.admin\.spec\.ts/,
+    use: { ...devices['Desktop Chrome'], storageState: 'playwright/.auth/admin.json' },
+    dependencies: ['setup'],
+  },
+  {
+    name: 'chromium-member',
+    testMatch: /.*\.member\.spec\.ts/,
+    use: { ...devices['Desktop Chrome'], storageState: 'playwright/.auth/member.json' },
+    dependencies: ['setup'],
+  },
+],
+```
+
+Додай теку з файлами сесій у `.gitignore`: **токени в git не комітимо**:
+
+```text
+playwright/.auth/
+```
+
+Тепер тест у `*.admin.spec.ts` стартує вже залогіненим:
+
+```ts
+test('admin creates an event', async ({ page, eventsPage }) => {
+  await eventsPage.createEvent(`UI ${Date.now()}`);
+  await expect(page.getByTestId('action-error')).toBeHidden();
+});
+```
+
+### Ролі в одному файлі: `test.use`
+
+Не обов'язково мати проєкт на роль. Для окремого блоку підміни стан:
+
+```ts
+test.describe('as member', () => {
+  test.use({ storageState: 'playwright/.auth/member.json' });
+
+  test('member cannot create event', async ({ eventsPage, page }) => {
+    await eventsPage.goto();
+    await eventsPage.createEvent('Не мав би створитись');
+    await expect(page.getByTestId('action-error')).toHaveText('Помилка 403');
+  });
+});
+```
+
+Гість (без сесії): `test.use({ storageState: { cookies: [], origins: [] } })`.
+
+### Дві ролі в одному тесті
+
+Сценарій «admin створює, member голосує» потребує двох контекстів браузера:
+
+```ts
+test('admin creates, member votes', async ({ browser }) => {
+  const adminCtx = await browser.newContext({ storageState: 'playwright/.auth/admin.json' });
+  const memberCtx = await browser.newContext({ storageState: 'playwright/.auth/member.json' });
+  const admin = new EventsPage(await adminCtx.newPage());
+  const member = new EventsPage(await memberCtx.newPage());
+  // ...сценарій
+  await adminCtx.close();
+  await memberCtx.close();
+});
+```
+
+Це повторюване, тож гарна ціль для фікстур `adminPage` і `memberPage`, що створюють контекст і закривають його
+після `use`. `baseURL` при ручному `newContext` береться з опцій проєкту не автоматично в усіх випадках;
+передай `baseURL` явно, якщо відносні шляхи в `goto` не працюють.
+
+### Скільки живе токен
+
+JWT має термін дії. Якщо токен у файлі протух, тести падатимуть з 401, хоча «нічого не змінилось».
+Лікується тим, що setup виконується **на кожному запуску**, а файл не кешується між днями. Для довгих сесій
+можна перевіряти `exp`, але почни з простого: свіжий логін на старті прогону.
+
+### Тести самого логіну
+
+Логін як функціональність тестуємо **окремо, без storageState**: правильні дані, неправильний пароль, порожні
+поля. Решта тестів його не торкається, і зламаний логін дає 3–4 червоні тести, а не 200.
+
+## Типові помилки
+
+1. **Файл сесії закомічено в git.** Це токен. `.gitignore` і `git rm --cached`, а токен варто вважати скомпрометованим.
+2. **Логін у `beforeEach` кожного тесту.** Повільно й крихко. Логінься один раз у setup.
+3. **Один спільний користувач для паралельних тестів, що змінюють його стан.** Тести заважають одне одному.
+   Для змін створюй дані окремо ([урок про дані](/track/t06-playwright-architecture/09-test-data/)).
+4. **Забули `dependencies: ['setup']`.** Тести стартують без файлу, і падає «файл не знайдено».
+5. **Протухлий токен.** Не кешуй файли між запусками на CI; логінься щоразу.
+6. **Очікують, що `storageState` збереже `sessionStorage`.** Ні, там лише cookie та localStorage.
+
+## Документація та ресурси
+
+1. [Playwright: Authentication](https://playwright.dev/docs/auth): основна сторінка; розділи про setup-проєкт, кілька ролей, API-логін.
+2. [Playwright: Projects](https://playwright.dev/docs/test-projects): `dependencies` і порядок запуску проєктів.
+3. [BrowserContext: storageState](https://playwright.dev/docs/api/class-browsercontext#browser-context-storage-state): що саме зберігається.
+4. [OWASP: Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html): чому токени варто берегти.
+
+## Практика
+
+### 🟢 1. Setup через UI
+Напиши `auth.setup.ts` для admin (спосіб 1), підключи `setup`-проєкт і `.gitignore`.
+**Готово, коли:** тест у `*.admin.spec.ts` відкриває `/` і одразу бачить `current-user` без введення пароля.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який проєкт запускається першим і чому?
+2. Розділ Basic: shared account in all tests.
+3. `dependencies: ['setup']` у проєкті з тестами.
+
+</details>
+
+### 🟡 2. Дві ролі, API-логін
+Додай `member`. Зроби загальну функцію `writeState`, що логіниться через API й пише файл. Перевір, що
+member отримує «Помилка 403» при створенні події, а admin не отримує.
+**Готово, коли:** обидва тести зелені, у git немає файлів `playwright/.auth`: `git status` чистий щодо них.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що спільного в двох setup-тестів, а що відрізняється?
+2. `request` у setup-тесті береться з фікстур, як в API-тестах.
+3. `{ cookies: [], origins: [{ origin, localStorage: [...] }] }`
+
+</details>
+
+### 🟡 3. Логін-тести без сесії
+Напиши 3 тести логіну в проєкті без `storageState`: успіх, неправильний пароль (`login-error`), порожній email.
+**Готово, коли:** вони запускаються окремо (`--project=...`) і не залежать від setup.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому «неправильний пароль» не може користуватись збереженою сесією?
+2. `testMatch` окремого проєкту.
+3. `test.use({ storageState: { cookies: [], origins: [] } })`
+
+</details>
+
+### 🔴 4. Фікстури `adminPage` та `memberPage`
+Зроби фікстури, що створюють окремий контекст із потрібним `storageState` і закривають його. Напиши тест, де
+admin створює подію, а member бачить її й голосує, в одному тесті.
+**Готово, коли:** тест проходить 5 разів поспіль, контексти закриваються, подія видаляється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Скільки контекстів потрібно й хто відповідає за їх закриття?
+2. Фікстури з `browser.newContext` + `use` + `close`.
+3. Після створення адміном перезавантаж сторінку member, перш ніж шукати картку.
+
+</details>
+
+### У портфоліо
+
+- `tests/e2e/auth.setup.ts`, оновлений `playwright.config.ts` з проєктами й `dependencies`.
+- `.gitignore` із `playwright/.auth/`.
+- Тест двох ролей у одному сценарії та тести логіну без сесії.
+
+## Самоперевірка
+
+<details>
+<summary>Що зберігає `storageState`?</summary>
+
+Cookie й `localStorage` (по origin). `sessionStorage` не зберігається.
+
+</details>
+
+<details>
+<summary>Навіщо `dependencies: ['setup']`?</summary>
+
+Гарантує, що setup-тест виконається першим і створить файл сесії до запуску залежних проєктів.
+
+</details>
+
+<details>
+<summary>Чому файли в `playwright/.auth` не комітять?</summary>
+
+Там токени сесії: це секрет. Вони мають бути у `.gitignore`.
+
+</details>
+
+<details>
+<summary>Як запустити тест гостем, якщо проєкт має `storageState`?</summary>
+
+`test.use({ storageState: { cookies: [], origins: [] } })` у файлі або `describe`.
+
+</details>
+
+<details>
+<summary>Чому логін через API швидший і стабільніший за логін у формі?</summary>
+
+Немає рендерингу форми й залежності від її верстки; одна HTTP-операція. Форма логіну тестується окремо.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Як уникнути логіну у кожному тесті?
+2. Що таке setup-проєкт і чим він відрізняється від `globalSetup`?
+3. Як у Playwright тестувати кілька ролей?
+4. Як у одному тесті діють два користувачі одночасно?
+5. Де зберігати файли сесії й чому не в git?
+6. Що робити, коли токен протухає посеред прогону?
+7. **З пасткою:** «Усі паралельні тести використовують одного admin і створюють події з однаковою назвою». У чому проблема? (Підказка: колізії даних, а не авторизації.)
+
+</TabItem>
+<TabItem label="English">
+
+1. How do you avoid logging in in every test?
+2. What is a setup project and how does it differ from `globalSetup`?
+3. How do you test multiple roles in Playwright?
+4. How do two users act in the same test?
+5. Where do you store session files and why not in git?
+6. What if the token expires mid-run?
+7. **Trap:** "All parallel tests share one admin and create events with the same title." What is the problem? (Hint: data collisions, not auth.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Зберегти сесію | `storageState({ path })` | `await page.context().storageState({ path: file })` |
+| Підключити | `use.storageState` | у проєкті в конфігу |
+| Порядок | `dependencies` | `dependencies: ['setup']` |
+| Роль у блоці | `test.use` | `test.use({ storageState: member })` |
+| Гість | порожній стан | `{ cookies: [], origins: [] }` |
+| Два користувачі | два контексти | `browser.newContext({ storageState })` |
+
+**Золоті правила:** (1) логін один раз, не в кожному тесті; (2) файли сесій у `.gitignore`; (3) логін як
+функціональність тестується окремо.
+
+<LessonProgress module="t06-playwright-architecture" lesson="06-auth-storage-state" />

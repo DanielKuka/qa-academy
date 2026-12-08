@@ -1,0 +1,458 @@
+---
+title: "Стек «API + PostgreSQL + тести» в Compose"
+description: "Ти збираєш у Compose повний тестовий стенд: БД, міграції, API і Playwright-тести, а результат дістаєш одним npm-скриптом."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [docker-compose: сервіси, залежності, env](/track/t08-docker/04-compose/) · [Тести бекенду: unit, e2e з supertest](/track/t05-nestjs/11-nest-testing/) · [Конфіги під середовища](/track/t07-own-framework/02-config-environments/).
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Це центральний урок модуля. Тут з'єднується все: ти будуєш **тестовий стенд, який піднімається з нуля одним
+викликом** і повертає чесний результат: пройшло чи ні.
+
+Чому це так цінно:
+
+- «Тести проти спільного staging» флейкові: хтось інший змінив дані або задеплоїв нову версію. Власний ізольований
+  стенд — повний контроль.
+- Нове PR у CI: потрібна БД, міграції, API, прогін тестів, звіти. Якщо це один `docker compose`, пайплайн у модулі про GitHub Actions
+  зводиться до кількох рядків.
+- Відтворення чужого падіння: «візьми цей коміт і виконай `npm run test:docker`» — вся розмова.
+
+## Концепція
+
+### Архітектура стенду
+
+```text
+┌────────────┐  міграції   ┌────────────┐
+│   migrate  │────────────▶│     db     │  PostgreSQL
+│ (одноразово)│             │            │
+└────────────┘             └─────▲──────┘
+                                 │ SQL
+┌────────────┐  HTTP       ┌─────┴──────┐
+│   tests    │────────────▶│    api     │  NestJS
+│ Playwright │  api:3000   │            │
+└────────────┘             └────────────┘
+```
+
+Чотири сервіси:
+
+| Сервіс | Роль | Живе |
+|---|---|---|
+| `db` | PostgreSQL | Весь прогін |
+| `migrate` | Застосувати міграції Prisma й завершитись | Одноразово |
+| `api` | NestJS-застосунок — об'єкт тестування | Весь прогін |
+| `tests` | Playwright-тести проти `http://api:3000` | Доки йдуть тести |
+
+`migrate` — окремий сервіс, а не частина `api`, бо міграції — це **одноразова задача**, а не довгий процес. Для
+запуску `prisma migrate deploy` потрібен Prisma CLI (dev-залежність), якого немає у `runtime`-етапі з уроку 02. Тому
+`migrate` будується з етапу `build` (`target: build`).
+
+<Aside type="caution" title="Prisma і версії">
+Команда `prisma migrate deploy` і структура каталогу `prisma/` залежать від версії Prisma. Перевір
+актуальний синтаксис і конфігурацію для своєї версії в документації Prisma.
+</Aside>
+
+### Що ще треба в тестах: адреса API з оточення
+
+Тести не повинні мати зашитого `localhost:3000`: у стенді API — це `http://api:3000`. Адресу беремо зі змінної
+середовища (ти вже робив конфіги під середовища в модулі про власний фреймворк):
+
+```ts
+// playwright.config.ts (фрагмент)
+import { defineConfig } from '@playwright/test';
+
+export default defineConfig({
+  reporter: [['list'], ['html', { open: 'never' }]],
+  use: {
+    baseURL: process.env.BASE_URL ?? 'http://localhost:3000',
+  },
+  projects: [{ name: 'api', testMatch: /.*\.api\.spec\.ts/ }],
+});
+```
+
+Локально без Docker працює значення за замовчуванням, у стенді `BASE_URL=http://api:3000` перевизначає його.
+Для API-тестів браузер не потрібен: фікстура `request` Playwright робить HTTP-запити сама. Тому на цьому етапі
+образ тестів може бути простим `node`-образом; повноцінні браузерні тести в Docker — в уроці 07.
+
+Якщо твої тести звертаються й до БД напряму (шар БД з модуля про фреймворк), передай і її адресу:
+
+```text
+DATABASE_URL=postgresql://club:club_dev_password@db:5432/club
+```
+
+### Dockerfile для тестів
+
+```dockerfile
+# Dockerfile.tests — у корені портфоліо
+FROM node:24-slim
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY . .
+
+CMD ["npx", "playwright", "test", "--project=api"]
+```
+
+Це той самий принцип, що й в уроці 02: залежності окремим шаром (кеш), код нижче. Створи й кореневий `.dockerignore`
+(`node_modules`, `.git`, `.env`, `playwright-report`, `test-results`, `dist`), інакше контекст збірки буде роздутий.
+
+Файл Dockerfile.tests лежить у корені, бо тестам потрібен весь воркспейс (`packages/framework`, конфіги). Якщо в тебе
+структура інша — підлаштуй `context` і шляхи.
+
+### Compose-файл стенду
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${DB_USER:-club}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      POSTGRES_DB: ${DB_NAME:-club}
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-club} -d ${DB_NAME:-club}"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build:
+      context: ./apps/api
+      target: build
+    command: ["npx", "prisma", "migrate", "deploy"]
+    environment:
+      DATABASE_URL: postgresql://${DB_USER:-club}:${DB_PASSWORD}@db:5432/${DB_NAME:-club}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build: ./apps/api
+    environment:
+      NODE_ENV: test
+      PORT: "3000"
+      DATABASE_URL: postgresql://${DB_USER:-club}:${DB_PASSWORD}@db:5432/${DB_NAME:-club}
+      JWT_SECRET: ${JWT_SECRET:-test_only_jwt_secret}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.tests
+    environment:
+      BASE_URL: http://api:3000
+      CI: "true"
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./playwright-report:/app/playwright-report
+      - ./test-results:/app/test-results
+```
+
+Розберемо нове:
+
+- **`tmpfs` для БД**: дані в пам'яті, тож кожен прогін — на чистій БД і швидше. Для тестового стенду це якраз те, що треба.
+- **`healthcheck`** — команда, яка періодично перевіряє, чи сервіс справді готовий. Для БД — `pg_isready`, для API —
+  запит до `/health`. У `slim`-образі немає `curl`, тому перевірка робиться самим Node (`fetch` є в Node 18+). Усі
+  тонкощі (`start_period`, інтервали) — в уроці 06.
+- **`depends_on` з `condition`**: `service_healthy` — чекати, доки сервіс стане healthy; `service_completed_successfully` —
+  чекати, доки одноразовий сервіс **завершиться з кодом 0**. Так утворюється ланцюжок: `db` → `migrate` → `api` → `tests`.
+- **`JWT_SECRET` із значенням за замовчуванням** — це **очевидна заглушка лише для тестового стенду**, не справжній секрет.
+- **Bind mounts для звітів**: `playwright-report` і `test-results` з'являються на хості після прогону.
+- Порти **не опубліковані**: тести ходять до `api` усередині мережі. Захочеш відкрити Swagger у браузері — додай `ports`
+  (або зробиш це в override-файлі, урок 06).
+
+### Запуск і код виходу
+
+Мета — щоб команда повертала **ненульовий код, якщо тести впали** (потрібно для CI):
+
+```sh
+docker compose up --build --abort-on-container-exit --exit-code-from tests
+```
+
+| Прапорець | Значення |
+|---|---|
+| `--build` | Перезібрати образи перед стартом |
+| `--abort-on-container-exit` | Щойно завершився будь-який контейнер — зупинити решту |
+| `--exit-code-from tests` | Код виходу `docker compose` = код виходу сервісу `tests` (вмикає попередній прапорець) |
+
+Тест пройшов → `tests` завершується з 0 → усе зупиняється → код 0. Тест упав → 1 → стенд зупиняється → код 1.
+
+Після прогону варто **прибрати** ресурси: `docker compose down -v`. Якщо написати це в npm-скрипті як `A && B`, то при падінні
+тестів прибирання не виконається. А `;` не працює у cmd на Windows. Тому надійніше — крихітний Node-скрипт, що працює однаково
+на всіх ОС:
+
+```ts
+// scripts/test-docker.ts
+import { spawnSync } from 'node:child_process';
+
+function compose(...args: string[]): number {
+  const result = spawnSync('docker', ['compose', ...args], { stdio: 'inherit' });
+  return result.status ?? 1;
+}
+
+const code = compose('up', '--build', '--abort-on-container-exit', '--exit-code-from', 'tests');
+compose('down', '-v', '--remove-orphans'); // прибираємо завжди, навіть якщо тести впали
+process.exit(code);
+```
+
+```json
+{
+  "scripts": {
+    "test:docker": "node scripts/test-docker.ts"
+  }
+}
+```
+
+Node 24 вміє запускати `.ts`-файли з простими типами без компіляції (type stripping). Якщо в проєкті використовується `tsx` — запускай
+через нього (`tsx scripts/test-docker.ts`). `spawnSync` викликає `docker` без shell, тож скрипт однаково працює на Windows і macOS/Linux.
+
+### Як читати результат
+
+Логи всіх сервісів змішані в одному потоці з префіксами (`tests-1 | ...`). Якщо тести червоні:
+
+1. Дивись **логи `tests`**: яка перевірка впала.
+2. Якщо падіння виглядає як «API не відповідає» — дивись **логи `api`** (`docker compose logs api`): чи не впав застосунок.
+3. Якщо `api` не стартує — подивись `migrate` і `db`.
+4. Відкрий HTML-звіт: `npx playwright show-report playwright-report` (він з'явився на хості завдяки bind mount).
+
+Щоб залишити стенд і пошукати причину руками, запусти не скриптом, а поетапно:
+
+```sh
+docker compose up -d --build api      # підніметься db → migrate → api
+docker compose run --rm tests         # тести на вимогу
+docker compose logs api
+docker compose down -v
+```
+
+`run --rm tests` — разовий контейнер; ти можеш повторювати прогін, не перезапускаючи БД та API. Це значно швидше для відлагодження.
+
+### Дані між прогонами
+
+З `tmpfs` БД щоразу чиста. Але **тести все одно не мають залежати від вмісту БД**: кожен тест створює потрібні дані (через API
+або builders з модуля про фреймворк) і не покладається на дані інших тестів. Тоді стенд можна безпечно запускати й без перезапуску БД.
+
+## Типові помилки
+
+1. **Тести стартують раніше, ніж API готовий.** `ECONNREFUSED api:3000` на перших запитах. Потрібен healthcheck API й
+   `condition: service_healthy` для `tests`.
+2. **Міграції не застосовані.** API стартує, а таблиць немає: `relation "Member" does not exist`. Додай одноразовий
+   сервіс `migrate` і залежність `service_completed_successfully`.
+3. **Код виходу втрачено.** `docker compose up` без `--exit-code-from` завершується з 0, навіть якщо тести червоні, і CI «зелений».
+4. **`BASE_URL` у тестах — `localhost`.** У контейнері тестів `localhost` — це він сам; потрібен `http://api:3000`.
+5. **Не прибрали після прогону.** Старі контейнери й volumes псують наступний запуск (зайняті порти, застарілі дані).
+   Завжди `down -v` (бажано гарантовано — через скрипт).
+6. **Пароль зашитий у файли в git.** Використовуй `.env` та `.env.example`; у compose — `${DB_PASSWORD:?...}`.
+7. **Звіти зникають.** Без bind mount HTML-звіт лишається всередині видаленого контейнера. Монтуй `playwright-report` і `test-results`.
+
+## Документація та ресурси
+
+1. [Compose: `depends_on`](https://docs.docker.com/reference/compose-file/services/#depends_on) — значення `condition` (`service_started`, `service_healthy`, `service_completed_successfully`).
+2. [Compose: healthcheck](https://docs.docker.com/reference/compose-file/services/#healthcheck) — поля `test`, `interval`, `timeout`, `retries`.
+3. [docker compose up (CLI)](https://docs.docker.com/reference/cli/docker/compose/up/) — прапорці `--abort-on-container-exit` і `--exit-code-from`.
+4. [Playwright: APIRequestContext](https://playwright.dev/docs/api-testing) — як писати API-тести без браузера.
+5. [Prisma: документація](https://www.prisma.io/docs) — розділ про `migrate deploy` для production/CI (перевір актуальний синтаксис для своєї версії).
+
+## Практика
+
+🟢 **Розминка: `migrate` як одноразовий сервіс.**
+Додай до compose-файлу сервіс `migrate` (`target: build`, команда застосування міграцій). Запусти
+`docker compose up --build migrate`.
+*Критерій готовності:* сервіс завершується з кодом 0; `docker compose ps -a` показує `migrate` у стані exited (0); у БД
+з'явились таблиці (перевір `\dt` через `docker compose exec db psql ...`, піднявши `db` у фоні).
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому міграції не можна запускати з `runtime`-образу з уроку 02?
+2. Compose file reference: `build.target`, `command`.
+3. Фрагмент: `command: ["npx", "prisma", "migrate", "deploy"]`.
+
+</details>
+
+🟡 **Основне: ланцюжок залежностей.**
+Збери ланцюжок `db → migrate → api` із healthcheck-ами й `depends_on` з `condition`. Запусти `docker compose up -d --build api`.
+*Критерій готовності:* `docker compose ps` показує `db` і `api` як `healthy`, а `migrate` — завершений; повторний
+`docker compose down -v && docker compose up -d --build api` теж проходить без ручних кроків.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка умова відповідає «одноразовий сервіс завершився успішно»?
+2. Compose: `depends_on` → `condition`.
+3. Фрагмент: `depends_on: { migrate: { condition: service_completed_successfully } }` — або те саме в блочному YAML.
+
+</details>
+
+🟡 **Основне: сервіс `tests` і код виходу.**
+Додай `Dockerfile.tests`, сервіс `tests` та `BASE_URL`. Підготуй хоча б 2–3 API-тести (наприклад, `GET /health` і створення
+учасника клубу). Запусти прогін із `--exit-code-from`.
+*Критерій готовності:* `echo $?` (або `echo %errorlevel%`) після прогону — 0; після навмисно зламаної перевірки — не 0.
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки тест бере адресу API й чому вона не `localhost`?
+2. Playwright: `baseURL` у `use`; фікстура `request`.
+3. Фрагмент: `docker compose up --build --abort-on-container-exit --exit-code-from tests`.
+
+</details>
+
+🟡 **Основне: `npm run test:docker`.**
+Напиши `scripts/test-docker.ts` і npm-скрипт `test:docker`, що завжди робить `down -v` і повертає код тестів.
+*Критерій готовності:* `npm run test:docker` на зеленому коді завершується з 0, на навмисно червоному — з ненульовим;
+`docker ps -a` і `docker volume ls` після обох запусків не містять залишків стенду.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому `A && B` у npm-скрипті не підходить для прибирання після падіння?
+2. Node: `child_process.spawnSync`, поле `status`.
+3. Фрагмент: `const code = compose(...); compose('down', '-v'); process.exit(code);`.
+
+</details>
+
+🔴 **Виклик: діагностика й звіти.**
+(а) Підлаштуй стенд так, щоб звіт Playwright з'являвся в `playwright-report/` на хості після прогону (у т.ч. при падінні).
+(б) Навмисно зламай три речі по черзі: пароль у `DATABASE_URL`, `BASE_URL` на `localhost`, відсутній `migrate`.
+Для кожної запиши, **у якому сервісі** і **яким рядком логів** це видно.
+*Критерій готовності:* HTML-звіт відкривається через `npx playwright show-report`; у нотатках — таблиця «поломка → сервіс → ознака в логах → виправлення».
+
+<details>
+<summary>Підказки</summary>
+
+1. Який механізм виносить файли з контейнера на хост?
+2. `docker compose logs <сервіс>` і `docker compose ps -a`.
+3. Фрагмент: `volumes: ["./playwright-report:/app/playwright-report"]`.
+
+</details>
+
+### У портфоліо
+
+- `docker-compose.yml` із сервісами `db`, `migrate`, `api`, `tests`; `Dockerfile.tests`; кореневий `.dockerignore`; оновлений `.env.example`.
+- `scripts/test-docker.ts` і `npm run test:docker` у кореневому `package.json`.
+- У `docs/docker-notes.md` — розділ «Діагностика стенду» з таблицею з 🔴 завдання.
+
+## Самоперевірка
+
+<details>
+<summary>Навіщо окремий сервіс `migrate`?</summary>
+
+Міграції — одноразова задача, що має завершитись до старту API. Окремий сервіс з `service_completed_successfully` гарантує
+порядок і не змішує одноразову роботу з довгим процесом. Окрім того, йому потрібен Prisma CLI, якого нема в `runtime`-образі.
+
+</details>
+
+<details>
+<summary>Чому `tests` звертаються до `http://api:3000`, а не до `localhost:3000`?</summary>
+
+Усередині контейнера `localhost` — це він сам. `api` — ім'я сервісу, яке резолвиться в мережі проєкту.
+
+</details>
+
+<details>
+<summary>За що відповідає `--exit-code-from tests`?</summary>
+
+Робить код виходу `docker compose up` рівним коду виходу сервісу `tests`; без цього CI не дізнається, що тести впали.
+
+</details>
+
+<details>
+<summary>Чому порт БД і порт API не публікуємо?</summary>
+
+Усі учасники стенду в одній мережі й бачать один одного. Публікація потрібна лише для доступу з хоста й зайве відкриває порти.
+
+</details>
+
+<details>
+<summary>Чому БД на `tmpfs` підходить тестовому стенду?</summary>
+
+Вона швидша й щоразу чиста. Дані тестам між прогонами не потрібні; усе, що треба, тест створює сам.
+
+</details>
+
+<details>
+<summary>Чому краще `run --rm tests` під час відлагодження?</summary>
+
+Можна повторювати прогін тестів, не перезапускаючи БД та API, і дивитись логи `api` у проміжках.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як би ти підняв тестовий стенд «API + БД + тести» однією командою?** Compose: db з healthcheck, одноразова
+   міграція, api з healthcheck, tests; `up --abort-on-container-exit --exit-code-from tests`.
+2. **Як зробити, щоб CI падав, коли падають тести в контейнері?** `--exit-code-from`, перевірка коду виходу в скрипті.
+3. **Як застосувати міграції в такому стенді?** Окремий одноразовий сервіс і залежність `service_completed_successfully`.
+4. **Як дістати звіти тестів з контейнера?** Bind mount каталогів звітів на хост (або артефакти CI).
+5. **Як забезпечити ізоляцію даних між прогонами?** БД без persistent volume/`tmpfs`, `down -v`, тести, що самі готують дані.
+6. **Як відлагоджувати падіння в такому стенді?** Логи `tests`, `api`, `migrate`, `db`; `run --rm tests` для повторів; `exec`.
+7. **Питання з пасткою:** «`docker compose up` завершився з кодом 0, отже тести пройшли?» Не обов'язково: без
+   `--exit-code-from` код не відображає результат тестів.
+8. **Питання з пасткою:** «Тести стартували, на перших запитах `ECONNREFUSED`, потім усе добре — що не так?» Немає
+   healthcheck/`service_healthy` для API: тести стартували до готовності.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How would you bring up an "API + DB + tests" environment with one command?** A Compose file with a database
+   healthcheck, a one-shot migration service, an API with a healthcheck and a tests service; run with
+   `up --abort-on-container-exit --exit-code-from tests`.
+2. **How do you make CI fail when the tests in the container fail?** Use `--exit-code-from` and propagate the exit code.
+3. **How do you apply database migrations in such a stack?** A separate one-shot service, with dependants waiting
+   on `service_completed_successfully`.
+4. **How do you get test reports out of a container?** Bind-mount the report directories, or upload them as CI artifacts.
+5. **How do you keep data isolated between runs?** No persistent volume (or `tmpfs`), `down -v` after each run, and
+   tests that create their own data.
+6. **How do you debug a failing run?** Read logs of `tests`, `api`, `migrate` and `db`; rerun tests with
+   `docker compose run --rm tests`; inspect with `exec`.
+7. **Trap: "`docker compose up` returned 0, so the tests passed."** Not necessarily. Without `--exit-code-from`, the
+   exit code does not reflect the tests service.
+8. **Trap: "The first requests fail with connection refused, then everything works."** The tests started before the
+   API was ready; add a healthcheck and `condition: service_healthy`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Повний прогін з кодом виходу | `up` + прапорці | `docker compose up --build --abort-on-container-exit --exit-code-from tests` |
+| Прибрати все | `down -v` | `docker compose down -v --remove-orphans` |
+| Одноразова міграція | окремий сервіс | `command: ["npx","prisma","migrate","deploy"]` |
+| Чекати готовності | `depends_on.condition` | `service_healthy` |
+| Чекати завершення задачі | `depends_on.condition` | `service_completed_successfully` |
+| Адреса API в тестах | `BASE_URL` | `http://api:3000` |
+| Звіти на хост | bind mount | `./playwright-report:/app/playwright-report` |
+| Тести на вимогу | `run --rm` | `docker compose run --rm tests` |
+| Звіт | `show-report` | `npx playwright show-report playwright-report` |
+| Одна команда | npm-скрипт | `npm run test:docker` |
+
+**Золоті правила:**
+1. Ланцюжок стартує з перевіркою готовності: `db` (healthy) → `migrate` (completed) → `api` (healthy) → `tests`.
+2. Код виходу тестів — код виходу стенду; прибирання виконується завжди.
+3. Тестовий стенд ізольований і одноразовий: порти не публікуються без потреби, дані не зберігаються між прогонами.
+
+<LessonProgress module="t08-docker" lesson="05-app-db-tests-compose" />

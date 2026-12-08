@@ -1,0 +1,64 @@
+---
+title: Портфоліо-проєкт
+description: "Один репозиторій, що росте разом з навчанням: власний бекенд, фреймворк, Docker, CI, k6 і AI-агент."
+sidebar:
+  order: 2
+  label: Портфоліо-проєкт
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Усе, що ти вивчаєш у треку, має осідати в **одному публічному репозиторії**. Це і практика, і доказ
+навичок для роботодавця. Домен — «клуб переглядів фільмів»: учасники, події, голосування. Він
+достатньо простий, щоб побудувати його самому, і достатньо багатий для тестування.
+
+## Що в репозиторії наприкінці
+
+- `apps/api` — власний бекенд: NestJS + PostgreSQL + Prisma, JWT, Swagger, власні e2e-тести.
+- `packages/framework` — тестовий фреймворк на Playwright TS: шари api / ui / db, builders, Allure, конфіги під середовища.
+- `perf/` — k6-сценарії (smoke у PR, load нічний), thresholds, performance-звіт.
+- `tools/test-agent` — AI-агент, що генерує й підтримує тести з обов’язковим рев’ю людини.
+- `docker-compose.yml` — стек API + PostgreSQL + тести однією командою.
+- `.github/workflows` — PR-перевірки, шардинг, нічні прогони, публікація звітів.
+- `docs/` — архітектура, ADR, нотатки; `README.md` англійською.
+
+```text
+portfolio/
+├─ apps/api/             # NestJS + Prisma (об’єкт тестування)
+├─ packages/framework/   # api / ui / db, builders, allure, config
+├─ perf/                 # k6
+├─ tools/test-agent/     # AI-агент
+├─ docs/                 # architecture.md, ADR, api-notes.md
+├─ .github/workflows/
+├─ docker-compose.yml
+└─ README.md             # англійською
+```
+
+## Етапи (прив’язані до модулів)
+
+| Після модуля | Що з’являється в репозиторії |
+|---|---|
+| [Т01 TypeScript](/track/t01-typescript/) | Репозиторій, `tsconfig` зі strict, ESLint, `src/utils` (retry, sleep, zod parse) |
+| [Т02 Node.js](/track/t02-nodejs/) | `src/config` (типізований env-конфіг), `scripts/wait-for-url.ts` |
+| [Т03 HTTP і REST](/track/t03-http-rest/) | `docs/api-notes.md`, перші HTTP-перевірки через fetch |
+| [Т04 SQL](/track/t04-sql-postgres/) | `db/schema.sql`, `db/seed.sql`, модуль `src/db` з типізованими запитами |
+| [Т05 NestJS](/track/t05-nestjs/) | `apps/api` з auth, Swagger і e2e-тестами |
+| [Т06 Playwright](/track/t06-playwright-architecture/) | Перший набір UI+API тестів: Page Objects, фікстури, моки |
+| [Т07 Власний фреймворк](/track/t07-own-framework/) | `packages/framework`: шари, builders, Allure, конфіги середовищ, README англійською |
+| [Т08 Docker](/track/t08-docker/) | `Dockerfile`, `docker-compose.yml`, `npm run test:docker` |
+| [Т09 CI/CD](/track/t09-github-actions/) | Workflows: PR, шардинг, нічні прогони, Pages |
+| [Т10 k6](/track/t10-performance-k6/) | `perf/` зі сценаріями, thresholds, звіт |
+| [Т11 AI](/track/t11-ai-testing/) | `tools/test-agent`, eval-набір |
+| [Т12 Архітектура](/track/t12-architecture/) | Черга BullMQ, structured logs, `docs/architecture.md` |
+| [Т13 Запуск](/track/t13-launch/) | Демо, бейджі, README англійською, реліз `v1.0` |
+
+## Правила репозиторію
+
+- Маленькі коміти з осмисленими повідомленнями: історія — частина портфоліо.
+- Жодних секретів у коді й історії (`.env` у `.gitignore`, `.env.example` у репо).
+- Кожен модуль завершується робочим станом: усе запускається однією командою з README.
+- Рішення, які варто пояснити, фіксуй коротким ADR у `docs/adr/`.
+
+<Aside type="caution">
+Не копіюй готові рішення без розуміння. На співбесіді тебе питатимуть «чому так?» про кожну частину.
+</Aside>

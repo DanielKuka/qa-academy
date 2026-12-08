@@ -1,0 +1,465 @@
+---
+title: "Процеси й CLI: child_process, аргументи, exit codes"
+description: "Ти пишеш CLI-скрипти з аргументами та правильними exit codes і запускаєш зовнішні команди через child_process."
+sidebar:
+  order: 8
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [HTTP у Node: fetch, http-сервер](/track/t02-nodejs/07-http-fetch/) · [Async у Node](/track/t02-nodejs/06-async-patterns/) · [Змінні оточення й конфіги](/track/t02-nodejs/04-env-config/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+**Exit code вирішує долю пайплайна.** CI не читає твоїх `console.log`: він дивиться на **код виходу**. Скрипт
+перевірки, який друкує «FAIL», але виходить з кодом 0, — і зламаний реліз потрапляє далі. Правильні exit codes — основа
+quality gates.
+
+**Оркестрація.** Перед тестами треба підняти стек (`docker compose up`), дочекатись готовності, запустити
+тести, зібрати артефакти й прибрати за собою. Це робиться скриптом, що керує іншими процесами.
+
+**Інструменти команди.** `scripts/wait-for-url.ts`, `scripts/seed.ts`, `scripts/cleanup.ts` — те, чим
+користується вся команда. Їм потрібні зрозумілі аргументи, `--help` і передбачувана поведінка.
+
+## Концепція
+
+### Процес і його «вхід-вихід»
+
+Кожен запущений процес має:
+
+| Канал | Що це | У Node |
+|---|---|---|
+| **stdin** | вхідні дані | `process.stdin` |
+| **stdout** | нормальний вивід | `process.stdout`, `console.log` |
+| **stderr** | діагностика й помилки | `process.stderr`, `console.error` |
+| **argv** | аргументи командного рядка | `process.argv` |
+| **env** | змінні оточення | `process.env` (урок 4) |
+| **exit code** | число-результат при завершенні | `process.exitCode` |
+
+Правило: **дані — у stdout, повідомлення про помилки й прогрес — у stderr.** Так вивід скрипта можна
+передати далі (`script > result.json`), і логи його не зіпсують.
+
+### Аргументи командного рядка
+
+```ts
+// node script.ts http://localhost:3000 --timeout 30
+console.log(process.argv);
+// [ '/path/to/node', '/path/to/script.ts', 'http://localhost:3000', '--timeout', '30' ]
+```
+
+Перші два елементи — шлях до Node і до скрипта; власні аргументи — `process.argv.slice(2)`. Парсити вручну
+незручно, тому у Node є вбудований `parseArgs`:
+
+```ts
+import { parseArgs } from 'node:util';
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    timeout: { type: 'string', short: 't', default: '60' },
+    interval: { type: 'string', default: '1000' },
+    verbose: { type: 'boolean', short: 'v', default: false },
+    help: { type: 'boolean', short: 'h' },
+  },
+});
+
+const url = positionals[0];
+const timeoutSec = Number(values.timeout);
+```
+
+Що важливо:
+
+- Значення опцій типу `string` — **завжди рядки**: число конвертуй і перевіряй сам (`Number.isFinite`).
+- Невідома опція викличе помилку `parseArgs` — це добре, опечатки не мовчать.
+- Для складних CLI (підкоманди, автогенерація довідки) беруть бібліотеки (`commander`, `yargs`) — але
+  для скриптів SDET `parseArgs` вистачає.
+
+### Exit codes
+
+**Код виходу** — ціле число, яке процес повертає ОС. Конвенція:
+
+| Код | Значення |
+|---|---|
+| `0` | успіх |
+| `1` | загальна помилка |
+| `2` | неправильне використання (невірні аргументи) — поширена домовленість |
+| `124` | таймаут (так робить утиліта `timeout`) — за бажанням |
+| `130` | перервано `Ctrl+C` (128 + 2) |
+
+Перевірити код останньої команди: `echo $?` (macOS/Linux), `echo $LASTEXITCODE` (PowerShell).
+
+### `process.exitCode` проти `process.exit()`
+
+```ts
+process.exitCode = 1;   // позначити «буде 1» і дати програмі нормально завершитись
+process.exit(1);        // завершити НЕГАЙНО
+```
+
+| | `process.exitCode = n` | `process.exit(n)` |
+|---|---|---|
+| Завершення | коли event loop спорожніє | одразу |
+| Незавершені async-операції та буфер stdout | дочекаються | можуть обірватись |
+| Коли | **за замовчуванням** | у крайньому разі, коли треба зупинитись зараз |
+
+Типова структура скрипта:
+
+```ts
+async function main(): Promise<void> {
+  // ... робота; кидаємо помилки, коли щось не так
+}
+
+main().catch((err: unknown) => {
+  console.error(err instanceof Error ? err.message : err);
+  process.exitCode = 1;
+});
+```
+
+Успіх лишається кодом 0 за замовчуванням; будь-яка непіймана помилка → 1 з повідомленням у stderr.
+
+### Приклад: CLI «порахувати рядки»
+
+Невеликий, але повний скрипт із усім перерахованим:
+
+```ts
+import { parseArgs } from 'node:util';
+import { readFile } from 'node:fs/promises';
+
+const USAGE = 'Використання: count-lines <файл> [--match текст]';
+
+async function main(): Promise<number> {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: { match: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+  });
+
+  if (values.help) {
+    console.log(USAGE);
+    return 0;
+  }
+  const file = positionals[0];
+  if (!file) {
+    console.error(`Не вказано файл.\n${USAGE}`);
+    return 2;                                   // неправильне використання
+  }
+
+  const text = await readFile(file, 'utf8');
+  const lines = text.split('\n').filter((l) => (values.match ? l.includes(values.match) : true));
+  console.log(lines.length);                    // результат — у stdout
+  return 0;
+}
+
+main().then(
+  (code) => { process.exitCode = code; },
+  (err: unknown) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exitCode = 1;
+  },
+);
+```
+
+Функція `main` **повертає код**, а єдине місце, де його виставляють — внизу. Так логіку легко тестувати.
+
+### Запуск інших програм: `child_process`
+
+Три основні способи:
+
+| Функція | Що робить | Коли |
+|---|---|---|
+| `execFile(cmd, args)` | запускає програму **без shell**, збирає stdout/stderr у буфер | короткі команди з невеликим виводом |
+| `spawn(cmd, args)` | запускає й дає **потоки** stdout/stderr | довгі процеси, великий вивід, потрібен потік |
+| `exec(commandString)` | запускає рядок **через shell** | уникай, якщо в рядку є зовнішні дані |
+
+#### `execFile` з `async/await`
+
+```ts
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+const { stdout } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD']);
+console.log(`коміт: ${stdout.trim()}`);
+```
+
+Якщо процес завершився з ненульовим кодом, промісна версія **відхиляється**; у помилці є `code`, `stdout`,
+`stderr`:
+
+```ts
+try {
+  await execFileAsync('node', ['-e', 'console.error("bad"); process.exit(3)']);
+} catch (e) {
+  const err = e as { code?: number | string; stderr: string };
+  console.log(err.code, err.stderr.trim());     // 3 'bad'
+}
+```
+
+Якщо програми немає взагалі, `code` дорівнює `'ENOENT'`.
+
+#### `spawn` для довгих процесів
+
+```ts
+import { spawn } from 'node:child_process';
+
+function run(cmd: string, args: string[]): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: 'inherit' });   // вивід дитини йде прямо в наш термінал
+    child.on('error', reject);                              // не вдалось запустити
+    child.on('close', (code) => resolve(code ?? 1));        // null означає «убито сигналом»
+  });
+}
+
+const code = await run('node', ['-e', 'process.exit(2)']);
+process.exitCode = code;                                    // «проброс» коду
+```
+
+- `stdio: 'inherit'` — дочірній процес пише в наш stdout/stderr; зручно для запуску тестів і docker compose.
+- Подію `error` слухай завжди — інакше невдалий запуск кине необроблений виняток.
+- Для зупинки: `child.kill()` (за замовчуванням `SIGTERM`).
+
+### Безпека: shell injection
+
+```ts
+// небезпечно: назва потрапляє в shell
+exec(`git log --author=${userInput}`);
+
+// безпечно: аргументи передаються масивом, shell не бере участі
+execFile('git', ['log', `--author=${userInput}`]);
+```
+
+Якщо `userInput` = `x; rm -rf ~`, у першому варіанті shell виконає другу команду. Правило: **зовнішні дані — лише
+як елементи масиву `args`**.
+
+### Особливості Windows
+
+На Windows запуск `npm` чи `npx` через `spawn('npm', ...)` без shell може впасти з `ENOENT`, бо там це
+`npm.cmd`. Варіанти: викликати через `process.execPath` (Node) і скрипт, використати `shell: true`
+(і тоді ретельно відфільтрувати аргументи) або перевіряти платформу. Не покладайся на «у мене працює»:
+перевір на обох ОС, коли скрипт мають запускати й колеги.
+
+### Сигнали і завершення
+
+```ts
+process.on('SIGINT', () => {
+  console.error('Перервано');
+  process.exitCode = 130;
+  // закрити ресурси, зупинити дочірні процеси
+});
+```
+
+`SIGINT` приходить на `Ctrl+C`, `SIGTERM` — на ввічливий запит зупинки (зокрема від CI/Docker). Дочірні процеси
+варто зупиняти разом із батьківським, інакше лишаються «сироти».
+
+### stdin: читання вводу
+
+```ts
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+```
+
+Дозволяє будувати конвеєри: `cat log.txt | node filter.ts`. Для SDET-скриптів це рідше, ніж аргументи.
+
+### Запуск TypeScript-скрипта через npm
+
+Для щоденного запуску: `npx tsx scripts/wait-for-url.ts http://localhost:3000`. У `package.json` оформлюй
+шляхи скриптів:
+
+```json
+{ "scripts": { "wait": "tsx scripts/wait-for-url.ts" } }
+```
+
+Тоді: `npm run wait -- http://localhost:3000 --timeout 30`.
+
+## Типові помилки
+
+1. **Скрипт перевірки завжди виходить з кодом 0.** CI «зелений», хоча перевірка провалилась. Виставляй
+   `process.exitCode = 1` у разі невдачі.
+2. **`process.exit()` одразу після `console.log`/запису.** Частина виводу може не встигнути. Віддавай
+   перевагу `process.exitCode`.
+3. **Усе в stdout.** Логи перемішуються з даними. Дані — stdout, повідомлення — stderr.
+4. **`exec` з користувацьким вводом.** Shell injection. `execFile`/`spawn` з масивом аргументів.
+5. **Немає обробника `error` у `spawn`.** Невдалий запуск ламає процес із незрозумілою помилкою.
+6. **Числа з `parseArgs` без перевірки.** `--timeout abc` → `NaN` → вічне очікування. Перевіряй `Number.isFinite`.
+7. **Дочірні процеси-сироти.** Після Ctrl+C лишається сервер на порту. Зупиняй дітей у обробнику сигналів.
+
+## Документація та ресурси
+
+1. [Node.js API: Child process](https://nodejs.org/docs/latest/api/child_process.html) — `execFile`, `spawn`, `stdio`.
+2. [Node.js API: process](https://nodejs.org/docs/latest/api/process.html) — `argv`, `exitCode`, `exit`, сигнали.
+3. [Node.js API: util.parseArgs](https://nodejs.org/docs/latest/api/util.html) — розділ `util.parseArgs`.
+4. [Node.js Learn](https://nodejs.org/en/learn) — статті про CLI, ввід-вивід і `process`.
+5. [Command Line Interface Guidelines](https://clig.dev/) — як проєктувати зручні CLI (загальні принципи).
+
+## Практика
+
+Усе в `scripts/` портфоліо. Запускай через `npx tsx`.
+
+### 🟢 Розминка: ехо аргументів
+
+Напиши `scripts/args-demo.ts` на `parseArgs`: позиційний аргумент, `--times` (число), `--shout` (булева, `-s`).
+Друкує позиційний аргумент `times` разів (великими літерами, якщо `--shout`).
+**Критерій:** `--help` друкує інструкцію й код 0; відсутній аргумент → повідомлення в stderr і код 2;
+`--times abc` → зрозуміла помилка, код 2.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які значення повертає `parseArgs` для опцій `string`?
+2. `Number.isInteger` або `Number.isFinite` для перевірки.
+3. Шаблон `main(): Promise<number>` з розділу «Приклад: CLI».
+
+</details>
+
+### 🟡 Основне: `wait-for-url.ts` (портфоліо)
+
+Напиши CLI `scripts/wait-for-url.ts`: приймає URL та опції `--timeout` (с, за замовчуванням 60), `--interval`
+(мс, за замовчуванням 1000), `--status` (очікуваний код, за замовчуванням 200). Опитує URL, поки не отримає
+очікуваний статус.
+**Критерій:** проти твого мока з уроку 7 (з затримкою старту 5 с) виходить з 0, щойно сервіс піднявся; проти
+мертвого порту виходить з кодом 1 після таймауту з повідомленням у stderr; поганий аргумент → код 2.
+Використай `waitFor`/`AbortSignal.timeout` з уроку 6.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що вважати «ще не готово»: помилку з'єднання чи неправильний статус? А чи обидва?
+2. Повтор перевірки до таймаута: рецепт `waitFor` з уроку 6; таймаут на кожну окрему спробу — `AbortSignal.timeout`.
+3. Каркас: `main()` повертає число, єдине місце виставлення `process.exitCode` — внизу файлу.
+
+</details>
+
+### 🟡 Основне: запускач «з очікуванням»
+
+Напиши `scripts/with-server.ts`: запускає команду сервера (`spawn`, наприклад твій мок), чекає на готовність URL (повторне
+використання `wait-for-url`), запускає другу команду (наприклад, тестовий скрипт), потім **завжди** зупиняє сервер і
+виходить із кодом другої команди.
+**Критерій:** якщо тести повертають `3`, `with-server` теж виходить із `3`; після завершення на порту
+нічого не слухає (`lsof -i :PORT` або `Get-NetTCPConnection`).
+
+<details>
+<summary>Підказки</summary>
+
+1. У якому блоці гарантовано зупиняти сервер незалежно від результату?
+2. `child.kill()`, подія `close` дитини.
+3. Код другої команди зберігай у змінну й виставляй `process.exitCode` після `finally`.
+
+</details>
+
+### 🔴 Виклик: безпечний git-інфо та ctrl+c
+
+Скрипт `scripts/build-info.ts`: збирає через `execFile` короткий хеш коміту, гілку та чи є незакомічені зміни,
+і пише `build-info.json`. Окремо: підтримай `Ctrl+C` під час довгої операції (`SIGINT`) з кодом 130 і без
+«сиріт».
+**Критерій:** поза git-репозиторієм скрипт повідомляє причину й виходить з 1, а не падає стеком; жодного
+використання `exec` із рядком; `Ctrl+C` під час очікування завершує все менш ніж за 1 с.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які git-команди дають хеш, гілку й чистоту дерева?
+2. `git rev-parse`, `git status --porcelain`.
+3. Помилку `execFile` розбери за `code` і `stderr`.
+
+</details>
+
+### У портфоліо
+
+- **`scripts/wait-for-url.ts`** (артефакт модуля) із `--help` і документованими exit codes у README.
+- `scripts/with-server.ts` і скрипти в `package.json` (`npm run wait -- URL`).
+
+## Самоперевірка
+
+<details>
+<summary>Куди писати дані, а куди — діагностику?</summary>
+
+Дані й результат — у stdout; помилки, прогрес, діагностику — у stderr.
+
+</details>
+
+<details>
+<summary>Чим `process.exitCode = 1` відрізняється від `process.exit(1)`?</summary>
+
+Перше лише виставляє код і дозволяє завершитись нормально (буфери спорожняться); друге обриває процес негайно.
+
+</details>
+
+<details>
+<summary>Коли `execFile`, а коли `spawn`?</summary>
+
+`execFile` — короткі команди з невеликим виводом у буфер; `spawn` — довгі процеси чи великий вивід у потоці.
+
+</details>
+
+<details>
+<summary>Чому `exec` із введенням користувача небезпечний?</summary>
+
+Рядок розбирає shell, тож можна впровадити додаткову команду (`; rm …`). Передавай аргументи масивом.
+
+</details>
+
+<details>
+<summary>Що означає код 0 і що — ненульові?</summary>
+
+`0` — успіх, будь-який інший — помилка; CI керується саме цим.
+
+</details>
+
+<details>
+<summary>Як пробросити код дочірнього процесу далі?</summary>
+
+Отримати його з події `close` і виставити в `process.exitCode`.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як CI дізнається, що скрипт провалився?** За ненульовим exit code.
+2. **Як отримати аргументи CLI в Node?** `process.argv.slice(2)` або `util.parseArgs`.
+3. **Чим відрізняються `spawn`, `exec`, `execFile`?** Потоки vs буфер, shell vs без shell.
+4. **Що таке shell injection і як його уникнути?** Виконання підміненої команди; масив аргументів без shell.
+5. **Навіщо stderr окремо від stdout?** Щоб дані можна було передати далі, не змішуючи з логами.
+6. **Як коректно зупиняти дочірні процеси?** Обробка `SIGINT/SIGTERM`, `child.kill()`, закриття ресурсів у `finally`.
+7. **Пастка:** «`process.exit(0)` після помилки допоможе швидше завершити». Він приховає збій від CI.
+8. **Пастка:** «`spawn('npm', ['test'])` однаково працює на всіх ОС». На Windows `npm` — це `npm.cmd`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How does CI know a script failed?** By a non-zero exit code.
+2. **How do you read CLI arguments in Node?** `process.argv.slice(2)` or `util.parseArgs`.
+3. **`spawn` vs `exec` vs `execFile`?** Streams vs buffered output, and shell vs no shell.
+4. **What is shell injection and how do you avoid it?** Injected extra commands; pass an args array and skip the shell.
+5. **Why keep stderr separate from stdout?** So data can be piped on without being polluted by logs.
+6. **How do you stop child processes cleanly?** Handle `SIGINT`/`SIGTERM`, `child.kill()`, clean up in `finally`.
+7. **Trap: "Calling `process.exit(0)` in a catch block is fine to end quickly."** It hides the failure from CI.
+8. **Trap: "`spawn('npm', ['test'])` behaves the same everywhere."** On Windows `npm` is `npm.cmd`; spawn without a shell can fail.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Аргументи | `parseArgs` | `parseArgs({ options: { url: { type: 'string' } } })` |
+| Код виходу | `process.exitCode` | `process.exitCode = 1` |
+| Негайний вихід | `process.exit` | `process.exit(2)` (рідко) |
+| Помилка в stderr | `console.error` | `console.error('Не вдалось')` |
+| Коротка команда | `execFile` | `await execFileAsync('git', ['status', '--porcelain'])` |
+| Довгий процес | `spawn` | `spawn(cmd, args, { stdio: 'inherit' })` |
+| Сигнал | `process.on` | `process.on('SIGINT', stop)` |
+| Запуск TS | `tsx` | `npx tsx scripts/x.ts --flag` |
+
+Коди: `0` успіх · `1` помилка · `2` неправильні аргументи · `130` Ctrl+C.
+
+**Золоті правила:**
+
+1. Скрипт, що щось перевіряє, **завжди** повертає чесний exit code.
+2. Дані — у stdout, повідомлення — у stderr.
+3. Зовнішні дані в команди — лише масивом аргументів, ніколи рядком для shell.
+
+<LessonProgress module="t02-nodejs" lesson="08-child-process-cli" />

@@ -1,0 +1,199 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зведена шпаргалка модуля, топ типових помилок, наскрізна практика на власному API і чекліст готовності."
+sidebar:
+  order: 11
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** усі попередні уроки модуля, особливо [Фікстури](/track/t06-playwright-architecture/03-fixtures/) і [Тестові дані](/track/t06-playwright-architecture/09-test-data/).
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+### Локатори й очікування ([урок 1](/track/t06-playwright-architecture/01-recap-locators/))
+
+| Задача | Як |
+|---|---|
+| Пошук | `getByRole` → `getByLabel` → `getByText` → `getByTestId` → CSS |
+| Звузити | `loc.filter({ hasText })`, `locator.getByRole(...)` |
+| Чекати | `await expect(loc).toHaveText(...)`; `expect.poll`; `toPass` |
+| Чекати запит | `const p = page.waitForResponse(...)` до дії |
+| Заборонено | `waitForTimeout`, асерт на прочитане значення |
+
+### Page Object ([урок 2](/track/t06-playwright-architecture/02-page-object/))
+
+- PO = локатори + прості дії; **жодного `expect`**, жодної бізнес-логіки.
+- Компонент приймає кореневий `Locator`; сторінка складає компоненти.
+- Повертай `Locator`, не значення; сценарій живе в тесті.
+
+### Фікстури ([урок 3](/track/t06-playwright-architecture/03-fixtures/))
+
+```ts
+export const test = base.extend<TestFx, WorkerFx>({
+  event: async ({ eventsApi }, use) => { const e = await eventsApi.create(); await use(e); await eventsApi.remove(e.id); },
+  token: [async ({ playwright }, use) => { /* ... */ await use(t); }, { scope: 'worker' }],
+});
+```
+
+`auto: true` для наскрізного, `option: true` для налаштовуваного, `mergeTests` для складання файлів.
+
+### API ([урок 4](/track/t06-playwright-architecture/04-api-testing/))
+
+`request.get/post`, `data`, `params`, `expect(res).toBeOK()`; окремі клієнти `newContext({ extraHTTPHeaders })`;
+схема відповіді через zod; негативні сценарії 401/403/404/400/409.
+
+### Мережа ([урок 5](/track/t06-playwright-architecture/05-network-mocking/))
+
+`route.fulfill` / `continue` / `abort` / `fetch`; `route` **до** дії; мокай межі системи; `page.route` не бачить server-to-server.
+
+### Авторизація ([урок 6](/track/t06-playwright-architecture/06-auth-storage-state/))
+
+setup-проєкт → `storageState` у `playwright/.auth/*.json` (у `.gitignore`) → `dependencies: ['setup']`; ролі через `test.use`; два користувачі через `browser.newContext`.
+
+### Паралельність і конфіг ([урок 7](/track/t06-playwright-architecture/07-parallel-config/))
+
+`fullyParallel`, `workers`, `projects`, `webServer`, `--shard=1/3`, `forbidOnly`; тести незалежні, дані унікальні.
+
+### Флейки ([урок 8](/track/t06-playwright-architecture/08-retries-flakiness/))
+
+Відтвори (`--repeat-each=30 --retries=0`) → звузь (`--workers=1`) → trace → виправ причину. Ретраї це сигнал, не ліки.
+
+### Дані ([урок 9](/track/t06-playwright-architecture/09-test-data/))
+
+`uniq()` + фабрики + фікстура-фабрика з teardown; API замість UI для підготовки; префікс `e2e-` і «підмітання».
+
+### Артефакти ([урок 10](/track/t06-playwright-architecture/10-traces-reports/))
+
+`trace: 'on-first-retry'`, `show-trace`, `show-report`, `test.step`, `testInfo.attach`; артефакти можуть містити секрети.
+
+### Найкорисніші команди
+
+```sh
+npx playwright test --project=api
+npx playwright test -g "vote" --repeat-each=20 --retries=0 --workers=1
+npx playwright test --ui
+npx playwright show-trace test-results/<папка>/trace.zip
+npx playwright show-report
+```
+
+## Типові помилки модуля
+
+1. `waitForTimeout` замість умови (уроки 1, 8).
+2. `expect` на вже прочитаному значенні замість локатора (1).
+3. Асерти й сценарії всередині Page Object (2).
+4. Фікстура без teardown або з `delete` в кінці тесту (3, 9).
+5. Тільки щасливий шлях в API-тестах; перевіряють лише статус (4).
+6. Мок власного бекенду в e2e; мок без контрактного тесту (5).
+7. Файли сесій чи токени в git; протухлий токен (6).
+8. Спільні дані між паралельними тестами; `serial` як ліки (7, 9).
+9. `retries: 3` «для зеленого CI»; збільшення таймаутів (8).
+10. Артефакти без політики: немає trace при `retries: 0`, або секрети в публічних артефактах (10).
+
+## Підсумкова практика
+
+**Задача: набір тестів «Клуб переглядів» проти `apps/api` + його UI.** Збери все, що вивчив, в одну
+наскрізну роботу.
+
+### 🟡 1. Каркас і конфіг
+Структура `tests/e2e/{pages,fixtures,api,data}`, `playwright.config.ts` з проєктами `setup`, `api`, `chromium`,
+`webServer`, репортерами й артефактами.
+**Готово, коли:** `npm run test:e2e` на чистій машині (після `npm ci`) сам піднімає API й проходить зеленим.
+
+### 🟡 2. Три шари тестів
+- 6+ API-тестів: щасливий шлях зі схемою, 401, 403, 404, 400, 409.
+- 4+ UI-тести через Page Objects: гість бачить список, member голосує, admin створює подію, member отримує 403.
+- 2+ тести з моками мережі: порожній список і збій зовнішнього сервісу рейтингів.
+
+**Готово, коли:** у `pages/` немає `expect`, у тестах немає `waitForTimeout`, а дані створюються лише через фікстури.
+
+### 🔴 3. Стабільність
+Прожени весь набір `--repeat-each=5 --fully-parallel --workers=4 --retries=0`.
+**Готово, коли:** 0 падінь і 0 flaky; будь-яке виправлення описане в `docs/flaky-log.md` («симптом, доказ, причина, виправлення»).
+
+### 🔴 4. Чистота
+Після 3 повних прогонів у БД немає даних із префіксом `e2e-`. Додай запасне очищення.
+**Готово, коли:** запит `GET /events` (і за потреби користувачів) не повертає тестових записів, а `git status` не показує токенів чи `playwright/.auth`.
+
+<details>
+<summary>Підказки до підсумкової практики</summary>
+
+1. Почни з API-шару й фікстур: UI-тести потім стануть дуже короткими.
+2. Якщо щось флейкає, одразу `--workers=1`, потім trace: порядок діагностики з уроку 8.
+3. Для мінімального UI-стенду бери сторінку з уроку 1, якщо власного UI в `apps/api` немає.
+
+</details>
+
+## Чекліст: що я маю вміти після модуля
+
+- [ ] Я проєктую Page Object без бізнес-логіки й асертів у ньому.
+  - [ ] Розрізняю сторінку, компонент і сценарій; відмовляюсь від методів-сценаріїв у PO.
+  - [ ] Повертаю `Locator`, а не прочитане значення.
+- [ ] Я пишу власні фікстури й розумію їхній scope.
+  - [ ] Пишу фікстуру з setup і teardown через `use`.
+  - [ ] Знаю, чому worker-фікстура не залежить від test-фікстури.
+  - [ ] Користуюсь `auto`, `option` і `mergeTests`.
+- [ ] Я ізолюю тести: кожен готує й чистить свої дані.
+  - [ ] Створюю дані через API, унікальні, з префіксом і гарантованим очищенням.
+  - [ ] Не залежу від кількості чужих записів.
+- [ ] Я діагностую флейк за trace і не «лікую» його sleep'ом.
+  - [ ] Відтворюю флейк `--repeat-each`, звужую `--workers=1`, читаю trace.
+  - [ ] Заміняю sleep умовою: web-first, `waitForResponse`, `expect.poll`.
+- [ ] Пишу API-тести зі схемою відповіді й негативними сценаріями.
+- [ ] Мокаю мережу точково й розумію межі `page.route`.
+- [ ] Налаштовую `storageState` і ролі, не додаю сесій у git.
+- [ ] Налаштовую workers, projects, webServer і розумію sharding.
+
+## Міні-завдання для портфоліо
+
+За вимогою модуля: перший набір тестів проти `apps/api` + його UI: Page Objects, фікстури, API-сетап даних,
+мок зовнішнього сервісу.
+
+1. **Структура.** `tests/e2e/pages`, `fixtures`, `api`, `data`; у корені `playwright.config.ts`.
+2. **Page Objects.** Мінімум три класи: сторінка + два компоненти; без `expect`.
+3. **Фікстури.** `eventsPage`, `adminApi`/`memberApi`, `makeEvent` із очищенням, worker-фікстура з токеном.
+4. **API-сетап.** Усі UI-сценарії готують дані через API; кроків «створити через форму» немає (окрім одного тесту самої форми).
+5. **Мок зовнішнього сервісу.** Фікстура `mockRatings` і два тести: успіх та збій.
+6. **Авторизація.** `auth.setup.ts` для двох ролей, `.gitignore` для `playwright/.auth/`.
+7. **Нотатки.** `docs/flaky-log.md`, `docs/test-data-policy.md`, `docs/mocking-limits.md`.
+8. **README (розділ «Як запустити тести»).** Команди для запуску, змінні оточення (`.env.example`, без значень секретів).
+9. **Коміти.** Окремі осмислені коміти на кожен крок; нічого секретного в історії.
+
+Оновлений розділ портфоліо дивись у [Портфоліо-проєкт](/track/portfolio/). Далі в [Т07](/track/t07-own-framework/) ці тести стануть основою шарового фреймворку.
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Як би ти спроєктував Page Object для сторінки зі списком подій? Що в ньому буде, а чого не буде?
+2. Поясни fixture scope: що має жити на рівні worker, а що на рівні test?
+3. Як ти організуєш тестові дані, щоб тести виконувались паралельно й не заважали одне одному?
+4. Коли в UI-тесті доцільно мокати мережу, а коли ні? Що мок не може перевірити?
+5. Як налаштуєш авторизацію для тестів із трьома ролями?
+6. Тест падає на CI раз на 10 прогонів. Опиши свої кроки від першої гіпотези до виправлення.
+7. Як ти організуєш API- та UI-тести в одному репозиторії? Що запускається в PR, а що вночі?
+8. Які артефакти зберігаєш у CI і чому?
+9. **З пасткою:** «Тестів 300, прогін 40 хв. Збільшимо workers і ретраї, і проблема розв'яжеться». Що в цьому плані ризиковано й що б ти зробив насправді? (Підказка: залежності даних, ретраї як маскування, піраміда: більше API й менше UI.)
+10. **З пасткою:** «Page Object має метод `loginAndCreateEvent()` з перевіркою успіху всередині. Що тут не так?»
+
+</TabItem>
+<TabItem label="English">
+
+1. How would you design a Page Object for the events list page? What goes in and what stays out?
+2. Explain fixture scope: what belongs at worker level and what at test level?
+3. How do you organise test data so tests run in parallel without interfering?
+4. When is mocking the network in a UI test appropriate, and when not? What can't a mock verify?
+5. How would you set up authentication for tests with three roles?
+6. A test fails on CI once in 10 runs. Walk me through your steps from first hypothesis to fix.
+7. How do you organise API and UI tests in one repository? What runs on a PR vs nightly?
+8. Which artifacts do you keep in CI and why?
+9. **Trap:** "300 tests, 40-minute run. We'll raise workers and retries and that solves it." What is risky and what would you do instead?
+10. **Trap:** "Our Page Object has `loginAndCreateEvent()` that asserts success inside." What is wrong?
+
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t06-playwright-architecture" lesson="11-cheatsheet" />

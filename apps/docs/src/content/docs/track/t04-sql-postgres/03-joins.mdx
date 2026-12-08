@@ -1,0 +1,438 @@
+---
+title: "JOIN: INNER, LEFT та інші, підзапити"
+description: "З'єднуєш кілька таблиць, знаходиш «осиротілі» рядки через LEFT JOIN і пишеш підзапити та CTE."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [SELECT, WHERE, ORDER BY, LIMIT, NULL](/track/t04-sql-postgres/02-select-filter/).
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+- Тест «після голосування в БД з'явився голос» має з'єднати `votes` → `members` → `events` → `movies`, щоб прочитати
+  зрозумілий результат, а не набір `id`.
+- Дашборд показує «подій без жодного голосу: 0», а їх 1. Розробник написав `INNER JOIN` — і події без голосів зникли з
+  вибірки. Це найчастіша причина «неправильних цифр» у звітах.
+- Пошук «осиротілих» даних (учасники без жодного голосу, фільми без подій) — це `LEFT JOIN … IS NULL`; такі запити
+  ти запускатимеш при розслідуванні багів і перевірці очищення.
+
+## Концепція
+
+### Нові таблиці: events і votes
+
+Таблиця `events` — перегляд конкретного фільму в певний час. `votes` — оцінка учасника за подію (1–5).
+Виконай (і додай у `db/schema.sql` та `db/seed.sql`; `REFERENCES` створює зовнішній ключ, докладно — в уроці 05):
+
+```sql
+CREATE TABLE events (
+  id        integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  movie_id  integer NOT NULL REFERENCES movies (id),
+  starts_at timestamptz NOT NULL,
+  venue     text NOT NULL,
+  capacity  integer NOT NULL
+);
+
+CREATE TABLE votes (
+  id        integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  event_id  integer NOT NULL REFERENCES events (id),
+  member_id integer NOT NULL REFERENCES members (id),
+  score     integer NOT NULL
+);
+
+INSERT INTO events (movie_id, starts_at, venue, capacity) VALUES
+  (1, '2025-01-10 19:00+00', 'Room A', 10),
+  (2, '2025-02-14 19:00+00', 'Room A', 8),
+  (3, '2025-03-07 18:30+00', 'Room B', 8),
+  (4, '2025-04-11 19:00+00', 'Room B', 12);
+
+INSERT INTO votes (event_id, member_id, score) VALUES
+  (1, 1, 5), (1, 2, 4), (1, 3, 5),
+  (2, 1, 4), (2, 3, 3), (2, 4, 5),
+  (3, 1, 5), (3, 2, 5), (3, 4, 4);
+```
+
+У `schema.sql` не забудь розширити `DROP TABLE IF EXISTS votes, events, movies, members CASCADE;` — і **створювати** таблиці
+в порядку залежностей: спершу `members` і `movies`, потім `events`, потім `votes`.
+
+Зв'язки: `events.movie_id → movies.id` (одна подія — один фільм, один фільм може мати багато подій) і
+`votes.event_id → events.id`, `votes.member_id → members.id`. Тобто `votes` з'єднує учасників і події: це зв'язок
+«багато до багатьох» через проміжну таблицю.
+
+Зверни увагу на дані: фільми №5 і №6 не мають подій; подія №4 (майбутня) ще не має голосів; учасниця Eve жодного разу
+не голосувала. Саме на таких «дірках» JOIN-и поводяться по-різному.
+
+### Як думати про JOIN
+
+`JOIN` складає рядки двох таблиць за умовою `ON`. Уяви, що БД бере кожен рядок лівої таблиці й шукає пари в правій.
+
+```sql
+SELECT e.id, m.title, e.starts_at
+FROM events AS e
+JOIN movies AS m ON m.id = e.movie_id
+ORDER BY e.starts_at;
+```
+
+- `e` і `m` — **псевдоніми таблиць** (aliases): коротко й однозначно вказують, звідки стовпець (`m.id` проти `e.id`).
+- `ON m.id = e.movie_id` — умова зв'язку: PK з одного боку, FK з іншого.
+
+### INNER JOIN: лише збіги
+
+`JOIN` без уточнення — це `INNER JOIN`. Рядок потрапляє у результат тільки якщо **знайдена пара** з обох боків.
+
+```sql
+SELECT m.title, e.id AS event_id
+FROM movies m
+JOIN events e ON e.movie_id = m.id;     -- 4 рядки: Paddington 2 і Untitled Draft зникли
+```
+
+### LEFT JOIN: усе зліва + збіги справа
+
+`LEFT JOIN` залишає **всі** рядки лівої таблиці. Якщо пари немає, стовпці правої — `NULL`.
+
+```sql
+SELECT m.title, e.id AS event_id
+FROM movies m
+LEFT JOIN events e ON e.movie_id = m.id
+ORDER BY m.id;
+```
+
+Результат — 6 рядків; у Paddington 2 і Untitled Draft `event_id` дорівнює `NULL`.
+
+#### Шаблон «знайти осиротілі»: anti-join
+
+```sql
+SELECT m.title
+FROM movies m
+LEFT JOIN events e ON e.movie_id = m.id
+WHERE e.id IS NULL;                      -- фільми, для яких не було жодної події
+```
+
+Перевіряємо `e.id` (PK правої таблиці), бо він ніколи не `NULL`, якщо пара знайшлась.
+
+<Aside type="caution" title="Фільтр у WHERE «вбиває» LEFT JOIN">
+Умова на стовпець **правої** таблиці у `WHERE` (наприклад, `WHERE e.venue = 'Room A'`) відкидає рядки з `NULL`, тож `LEFT JOIN`
+перетворюється на `INNER`. Якщо фільтр має обмежити саме приєднувані рядки, а лівих залишити всі — клади його в `ON`:
+`LEFT JOIN events e ON e.movie_id = m.id AND e.venue = 'Room A'`.
+</Aside>
+
+### Інші види JOIN
+
+| Вид | Що повертає | Коли |
+|---|---|---|
+| `INNER JOIN` | тільки пари | звичайний зв'язок «є в обох» |
+| `LEFT JOIN` | усе зліва + збіги | «покажи все, а де є — деталі» |
+| `RIGHT JOIN` | усе справа + збіги | те саме, що LEFT, лише дзеркально; на практиці міняють таблиці місцями й беруть LEFT |
+| `FULL JOIN` | усе з обох боків | звіряння двох наборів: що є лише в одному |
+| `CROSS JOIN` | усі комбінації (n × m) | генерація комбінацій; випадково — катастрофа |
+
+```sql
+-- FULL JOIN: що «висить» з будь-якого боку
+SELECT m.title, e.id
+FROM movies m
+FULL JOIN events e ON e.movie_id = m.id
+WHERE e.id IS NULL OR m.id IS NULL;
+```
+
+`CROSS JOIN` без `ON`: 6 фільмів × 5 учасників = 30 рядків. Коли забув `ON`/`WHERE` у «старому» стилі
+`FROM a, b`, отримуєш саме його — і мільйони рядків на великих таблицях.
+
+### JOIN трьох і більше таблиць
+
+Читай ланцюжком: кожен наступний `JOIN` приєднується до того, що вже зібране.
+
+```sql
+SELECT mem.name, mv.title, v.score
+FROM votes v
+JOIN members mem ON mem.id = v.member_id
+JOIN events  e   ON e.id   = v.event_id
+JOIN movies  mv  ON mv.id  = e.movie_id
+ORDER BY mem.name, mv.title;
+```
+
+Починай із «центральної» таблиці (тут `votes`), від неї йди по зовнішніх ключах. Малюй схему на папері: стрілка FK
+показує, яким стовпцем з'єднувати.
+
+### Self join: таблиця сама з собою
+
+```sql
+SELECT a.name AS first, b.name AS second
+FROM members a
+JOIN members b ON a.id < b.id          -- кожна пара один раз
+WHERE a.joined_on < '2024-10-01' AND b.joined_on < '2024-10-01';
+```
+
+Потрібні дві різні «ролі» тієї самої таблиці, тому псевдоніми обов'язкові.
+
+### Пастка «розмноження рядків» (fan-out)
+
+Якщо приєднуєш таблицю зв'язком «один-до-багатьох», рядок зліва **дублюється** на кожен збіг справа. Тоді агрегати
+порахують зайве.
+
+```sql
+-- Скільки комедій і скільки голосів на них? Три рівні: фільм -> події -> голоси
+SELECT mv.genre, count(*) AS rows_n, count(v.id) AS votes
+FROM movies mv
+LEFT JOIN events e ON e.movie_id = mv.id
+LEFT JOIN votes  v ON v.event_id = e.id
+GROUP BY mv.genre;
+```
+
+Для `comedy` отримаєш `rows_n = 4`, хоча комедій у таблиці дві: Amelie з трьома голосами дає 3 рядки, Paddington 2 без
+подій — ще 1. `count(*)` тут рахує вже не фільми, а **рядки після JOIN**. Щоб порахувати саме фільми, використовуй `count(DISTINCT mv.id)`.
+Групування й агрегати детально — в уроці [04](/track/t04-sql-postgres/04-group-by/).
+
+### Підзапити (subqueries)
+
+Підзапит — це `SELECT` усередині іншого запиту.
+
+```sql
+-- у WHERE: фільми, що вже показували до березня
+SELECT title FROM movies
+WHERE id IN (SELECT movie_id FROM events WHERE starts_at < '2025-03-01');
+
+-- скалярний: події з оцінкою вище загальної середньої
+SELECT event_id, avg(score)
+FROM votes
+GROUP BY event_id
+HAVING avg(score) > (SELECT avg(score) FROM votes);
+```
+
+Часто одну й ту саму задачу можна розв'язати й `JOIN`, й підзапитом. Правило вибору: потрібні стовпці з обох
+таблиць — `JOIN`; потрібно лише перевірити наявність — `EXISTS`.
+
+#### EXISTS проти IN
+
+```sql
+-- учасники, які ще не голосували
+SELECT name FROM members m
+WHERE NOT EXISTS (SELECT 1 FROM votes v WHERE v.member_id = m.id);     -- Eve
+```
+
+`NOT EXISTS` читається природно й **безпечний щодо NULL**. А ось `NOT IN` — пастка:
+
+```sql
+SELECT name FROM members WHERE id NOT IN (SELECT member_id FROM votes);
+-- якби в votes.member_id був хоч один NULL, результат був би ПОРОЖНІМ
+```
+
+Причина: `x NOT IN (1, NULL)` — це `x <> 1 AND x <> NULL`, а друга частина `NULL`. Звідси правило: для «не існує» вибирай `NOT EXISTS`
+або `LEFT JOIN … IS NULL`.
+
+### CTE: WITH-запити
+
+CTE (Common Table Expression) — іменований підзапит, що робить складний запит читабельним.
+
+```sql
+WITH per_event AS (
+  SELECT event_id, avg(score) AS avg_score
+  FROM votes
+  GROUP BY event_id
+)
+SELECT mv.title, round(pe.avg_score, 2) AS avg_score
+FROM per_event pe
+JOIN events e  ON e.id = pe.event_id
+JOIN movies mv ON mv.id = e.movie_id
+WHERE pe.avg_score >= 4.5;
+```
+
+Читай як «спершу порахуємо `per_event`, потім працюємо з ним як зі звичайною таблицею». Для складних звітів і розслідувань
+CTE — основний спосіб не загубитись.
+
+## Типові помилки
+
+1. **`INNER JOIN` там, де треба `LEFT`.** Події без голосів зникають зі звіту. Спитай себе: «чи може бути лівий рядок без пари
+   і чи хочу я його бачити?»
+2. **Фільтр правої таблиці у `WHERE` після `LEFT JOIN`** → дзеркальний `INNER JOIN`. Клади умову в `ON`.
+3. **Забутий або неповний `ON`** → декартів добуток: сотні тисяч зайвих рядків. Результат підозріло великий — перевір `ON`.
+4. **Fan-out.** `count(*)` і `sum()` після JOIN «один-до-багатьох» рахують дубльовані рядки. Агрегуй окремо в підзапиті/CTE або
+   використовуй `count(DISTINCT …)`.
+5. **`NOT IN` із підзапитом, що може повернути `NULL`.** Порожній результат без помилок. Використовуй `NOT EXISTS`.
+6. **Неоднозначний стовпець.** `SELECT id FROM events e JOIN movies m …` → помилка `column reference "id" is ambiguous`.
+   Завжди пиши `e.id`.
+
+## Документація та ресурси
+
+1. [PostgreSQL: Joined Tables](https://www.postgresql.org/docs/current/queries-table-expressions.html#QUERIES-FROM) — формальний опис усіх видів JOIN і `ON`/`USING`.
+2. [PostgreSQL: Subquery Expressions](https://www.postgresql.org/docs/current/functions-subquery.html) — `EXISTS`, `IN`, `ANY`.
+3. [PostgreSQL: WITH Queries](https://www.postgresql.org/docs/current/queries-with.html) — CTE (рекурсивну частину поки пропусти).
+4. [SQLBolt, уроки 6–7 (JOIN-и)](https://sqlbolt.com/) — інтерактивно закріпити INNER/LEFT/RIGHT/FULL.
+5. [PostgreSQL Exercises: Joins and Subqueries](https://pgexercises.com/) — задачі з автоперевіркою на тому ж рівні.
+
+## Практика
+
+Запити пиши в `playground/03-joins.sql`. Спершу додай `events` і `votes` у `db/schema.sql` та `db/seed.sql`, перезбери базу.
+
+### 🟢 Розминка
+
+(а) Виведи події з назвою фільму й часом (INNER JOIN). (б) Виведи всі фільми та `id` їхніх подій (LEFT JOIN).
+
+**Готово, коли:** (а) повертає 4 рядки, (б) — 6 рядків, два з них із `NULL` у `event_id`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який стовпець events посилається на movies?
+2. Розділ «Joined Tables» документації.
+3. `FROM movies m LEFT JOIN events e ON e.movie_id = m.id`
+
+</details>
+
+### 🟡 Основне: три таблиці
+
+Виведи всі голоси у вигляді «ім'я учасника, назва фільму, оцінка», відсортовані за іменем і назвою.
+
+**Готово, коли:** 9 рядків; перший — `Alice | Amelie | 5`; Eve у результаті немає.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка таблиця «центральна» і які в неї зовнішні ключі?
+2. Три `JOIN`-и підряд, кожен із власним `ON`.
+3. Шаблон: `FROM votes v JOIN members mem ON … JOIN events e ON … JOIN movies mv ON …`
+
+</details>
+
+### 🟡 Основне: осиротілі дані
+
+Знайди двома способами (`LEFT JOIN … IS NULL` і `NOT EXISTS`) учасників без жодного голосу, а потім — фільми без жодної події.
+
+**Готово, коли:** обидва способи для учасників дають Eve; для фільмів — Paddington 2 і Untitled Draft.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який стовпець правої таблиці `NULL`, якщо пари немає?
+2. Розділи «LEFT JOIN» і «EXISTS проти IN» цього уроку.
+3. `WHERE NOT EXISTS (SELECT 1 FROM votes v WHERE v.member_id = m.id)`
+
+</details>
+
+### 🟡 Основне: підзапит і CTE
+
+Виведи події, середня оцінка яких не нижча за 4.5, із назвою фільму. Зроби один раз через підзапит у `HAVING`/`WHERE`, а другий — через `WITH`.
+
+**Готово, коли:** обидва варіанти повертають Inception і Amelie.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як порахувати середню оцінку на кожну подію (подивись урок 04, якщо ще не знаєш `GROUP BY`)?
+2. Документація: «WITH Queries».
+3. `WITH per_event AS (SELECT event_id, avg(score) AS avg_score FROM votes GROUP BY event_id) SELECT …`
+
+</details>
+
+### 🔴 Виклик: fan-out
+
+Напиши запит «скільки голосів отримав кожен фільм (навіть якщо 0)». Спершу напиши «наївно» з `count(*)` і покажи, що фільм
+без голосів отримав `1`, а не `0`. Потім виправ.
+
+**Готово, коли:** у виправленому запиті Paddington 2 і Untitled Draft мають `0`, Inception — `3`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме рахує `count(*)` для лівого рядка без пари?
+2. Розділ «Агрегатні функції» — як `count(col)` ставиться до `NULL` (див. також урок 02).
+3. `count(v.id)` замість `count(*)`, і два `LEFT JOIN` (movies → events → votes).
+
+</details>
+
+### У портфоліо
+
+- Оновлені `db/schema.sql` і `db/seed.sql` з `events` та `votes`.
+- `playground/03-joins.sql` з розв'язаними завданнями.
+- У `db/NOTES.md` — схема зв'язків (текстом або діаграмою Mermaid): які FK з'єднують чотири таблиці.
+
+## Самоперевірка
+
+<details>
+<summary>Чим `INNER JOIN` відрізняється від `LEFT JOIN`?</summary>
+
+`INNER` залишає лише рядки, що мають пару в обох таблицях. `LEFT` залишає всі рядки лівої таблиці, а де пари немає — підставляє `NULL`.
+
+</details>
+
+<details>
+<summary>Як знайти рядки лівої таблиці без пари справа?</summary>
+
+`LEFT JOIN … WHERE правий_PK IS NULL` або `NOT EXISTS (підзапит)`.
+
+</details>
+
+<details>
+<summary>Чому фільтр правої таблиці у `WHERE` ламає `LEFT JOIN`?</summary>
+
+Для рядків без пари стовпці правої таблиці `NULL`, умова не `true`, і рядок відкидається — виходить `INNER JOIN`. Умову треба класти в `ON`.
+
+</details>
+
+<details>
+<summary>Що таке fan-out і як його уникнути?</summary>
+
+Дублювання лівих рядків при JOIN «один-до-багатьох», через що агрегати рахують зайве. Агрегуй до JOIN (підзапит/CTE) або використовуй `count(DISTINCT …)`.
+
+</details>
+
+<details>
+<summary>Чому `NOT IN` небезпечний?</summary>
+
+Якщо підзапит повертає хоч один `NULL`, `NOT IN` не дає `true` для жодного рядка — результат порожній. `NOT EXISTS` такої проблеми не має.
+
+</details>
+
+<details>
+<summary>Скільки рядків дасть `CROSS JOIN` таблиць на 6 і 5 рядків?</summary>
+
+30 (добуток).
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+  <TabItem label="Українською">
+
+1. **Поясни різницю між INNER, LEFT, RIGHT, FULL JOIN.** Пара / усе зліва / усе справа / усе з обох боків; де немає пари — `NULL`.
+2. **Як знайти записи без пов'язаних?** Anti-join: `LEFT JOIN … IS NULL` або `NOT EXISTS`.
+3. **Коли `EXISTS`, а коли `JOIN`?** `EXISTS` — лише перевірка наявності, не розмножує рядки; `JOIN` — коли потрібні дані з іншої таблиці.
+4. **Що таке CTE і навіщо?** Іменований підзапит через `WITH`; читабельність і повторне використання в межах запиту.
+5. **Що таке self join? Приклад.** З'єднання таблиці з нею самою через псевдоніми, напр. пари учасників або «співробітник — керівник».
+6. **Пастка: чому `LEFT JOIN … WHERE right.col = 'x'` повертає менше рядків, ніж очікували?** Фільтр у `WHERE` відкидає `NULL`-рядки, і LEFT стає INNER; умову треба в `ON`.
+7. **Пастка: що не так із `NOT IN (SELECT …)`?** Якщо підзапит поверне `NULL`, результат порожній.
+
+  </TabItem>
+  <TabItem label="English">
+
+1. **Explain INNER, LEFT, RIGHT and FULL JOIN.** Matches only / all left rows / all right rows / all rows from both; missing sides are NULL.
+2. **How do you find rows that have no related rows?** An anti-join: `LEFT JOIN … IS NULL` or `NOT EXISTS`.
+3. **When do you use `EXISTS` instead of `JOIN`?** `EXISTS` only checks presence and never multiplies rows; use `JOIN` when you need columns from the other table.
+4. **What is a CTE and why use it?** A named subquery via `WITH`; it makes complex queries readable and reusable within one statement.
+5. **What is a self join?** Joining a table to itself through aliases, for example pairs of members or employee-to-manager.
+6. **Trap: why does a `WHERE` filter on the right table turn a LEFT JOIN into an INNER JOIN?** Unmatched rows have NULLs on the right, the predicate is not true, and they are dropped; put the condition in `ON`.
+7. **Trap: what is wrong with `NOT IN (subquery)`?** A single NULL in the subquery makes the whole predicate never true, so you get no rows.
+
+  </TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Лише збіги | `JOIN … ON` | `FROM events e JOIN movies m ON m.id = e.movie_id` |
+| Усе зліва | `LEFT JOIN` | `FROM movies m LEFT JOIN events e ON e.movie_id = m.id` |
+| Осиротілі | `LEFT JOIN … IS NULL` | `… WHERE e.id IS NULL` |
+| Не існує | `NOT EXISTS` | `WHERE NOT EXISTS (SELECT 1 FROM votes v WHERE v.member_id = m.id)` |
+| Наявність | `EXISTS` / `IN` | `WHERE id IN (SELECT movie_id FROM events)` |
+| Іменований підзапит | `WITH` | `WITH x AS (SELECT …) SELECT * FROM x` |
+| Таблиця з самою собою | псевдоніми | `FROM members a JOIN members b ON a.id < b.id` |
+| Усі пари | `CROSS JOIN` | `FROM movies CROSS JOIN members` |
+
+**Золоті правила:** (1) у `JOIN` завжди псевдоніми й повні імена стовпців; (2) фільтр приєднуваної таблиці — в `ON`, а не у `WHERE`;
+(3) якщо цифри «роздулись», шукай fan-out; (4) «не існує» = `NOT EXISTS`, не `NOT IN`.
+
+<LessonProgress module="t04-sql-postgres" lesson="03-joins" />

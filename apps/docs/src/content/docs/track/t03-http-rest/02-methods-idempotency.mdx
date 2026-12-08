@@ -1,0 +1,328 @@
+---
+title: "Методи, безпечність та ідемпотентність"
+description: "Ти розрізняєш GET, POST, PUT, PATCH, DELETE, розумієш safe та idempotent і вмієш це перевіряти тестами."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Модель HTTP: запит, відповідь, версії, TLS](/track/t03-http-rest/01-http-basics/)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+Користувач клацнув «Записатись на подію» двічі, бо інтернет блимнув. У базі два записи й подвійна оплата. Або
+навпаки: мобільний клієнт автоматично повторює запит після таймауту, а сервер на `POST` створює дублікат.
+Це баги **ідемпотентності**, і їх знаходить лише той, хто спеціально перевіряє «що буде, якщо викликати двічі».
+
+Інший сценарій: `GET /events/42/cancel` скасовує подію. Пошуковий бот або браузер-префетч відкрив посилання — і подію
+скасовано. `GET` мав бути безпечним. Знання методів — це знання **обіцянок**, які API дає клієнтам.
+
+## Концепція
+
+### Методи — це семантика, а не «просто слово»
+
+Метод каже серверу **яку дію** клієнт хоче. Сервер не зобов'язаний поводитись правильно (код пише людина!), тому
+твоя робота — перевіряти, що поведінка відповідає семантиці з [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110).
+
+На прикладі ресурсу `events` (події клубу переглядів):
+
+| Метод | Типове значення | Приклад |
+|---|---|---|
+| `GET` | Прочитати ресурс | `GET /events/42` |
+| `POST` | Створити ресурс або виконати дію | `POST /events` (тіло — нова подія) |
+| `PUT` | **Замінити** ресурс повністю | `PUT /events/42` (усі поля) |
+| `PATCH` | **Частково** змінити ресурс | `PATCH /events/42` (лише `seats`) |
+| `DELETE` | Видалити ресурс | `DELETE /events/42` |
+| `HEAD` | Як `GET`, але лише заголовки, без тіла | `HEAD /events/42` |
+| `OPTIONS` | Які методи/можливості доступні (також для CORS) | `OPTIONS /events` |
+
+### Safe — безпечні методи
+
+Метод **safe**, якщо він **не змінює стан** сервера (лише читає). Це `GET`, `HEAD`, `OPTIONS`.
+Клієнти, кеші, боти мають право викликати їх коли завгодно. Тому ніколи не роби зміни через `GET`.
+
+### Idempotent — ідемпотентні методи
+
+Метод **idempotent**, якщо **N однакових викликів дають той самий стан сервера, що й один**. Відповіді можуть
+відрізнятись (перший `DELETE` дасть 204, другий — 404), але **стан** — ресурсу немає — однаковий.
+
+| Метод | Safe | Idempotent |
+|---|---|---|
+| GET, HEAD, OPTIONS | так | так |
+| PUT | ні | так |
+| DELETE | ні | так |
+| POST | ні | **ні** |
+| PATCH | ні | **не гарантовано** (залежить від реалізації) |
+
+Чому `PUT` ідемпотентний: «зроби ресурс рівним оцьому» — після першого разу він уже рівний, наступні нічого не
+змінюють. Чому `POST` ні: «створи» двічі — два ресурси.
+
+`PATCH` залежить від змісту: `{ "seats": 20 }` — ідемпотентний (встановлює значення), а
+`{ "op": "increment", "by": 1 }` — ні (кожен виклик додає). Тож перевіряй конкретний API.
+
+### PUT проти PATCH
+
+```text
+Стан:           { "title": "Солярис", "seats": 20, "room": "A" }
+
+PUT   { "title": "Солярис", "seats": 25 }   -> { "title": "Солярис", "seats": 25 }        (room зник!)
+PATCH { "seats": 25 }                       -> { "title": "Солярис", "seats": 25, "room": "A" }
+```
+
+`PUT` замінює весь ресурс: поле, яке не надіслали, зникає (або API має вимагати повний набір і відхилити неповний).
+`PATCH` змінює лише надіслане. Це гарне джерело тестів: **надішли неповний `PUT`** і подивись, що станеться.
+
+### POST: як зробити його безпечним до повторів
+
+Оскільки повтор `POST` небезпечний, API часто підтримують **idempotency key** — унікальний ідентифікатор запиту
+в заголовку (поширена назва `Idempotency-Key`, але це конвенція конкретних API, не частина базового HTTP):
+
+```ts
+const key = crypto.randomUUID();
+const send = () =>
+  fetch('http://localhost:3200/registrations', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'idempotency-key': key },
+    body: JSON.stringify({ eventId: 42, memberId: 7 }),
+  });
+
+const first = await send();
+const second = await send(); // повтор із тим самим ключем
+// Очікування: другий виклик не створює дублікат і повертає той самий результат
+```
+
+### Як це тестувати
+
+Для кожного ендпоінта став собі питання з таблиці:
+
+1. **Safe?** Зроби `GET`, потім перевір, що стан не змінився (другим `GET` або запитом до БД).
+2. **Idempotent?** Виклич двічі й порівняй **стан**, а не лише відповіді.
+3. **Різниця PUT/PATCH?** Надішли часткове тіло кожним методом і порівняй результат.
+
+Шаблон перевірки ідемпотентності (стан порівнюємо через `GET`):
+
+```ts
+async function getEvent(id: number): Promise<unknown> {
+  const res = await fetch(`http://localhost:3200/events/${id}`);
+  return res.json();
+}
+
+await fetch('http://localhost:3200/events/42', { method: 'DELETE' });
+const afterFirst = await fetch('http://localhost:3200/events/42');
+await fetch('http://localhost:3200/events/42', { method: 'DELETE' });
+const afterSecond = await fetch('http://localhost:3200/events/42');
+
+console.log(afterFirst.status, afterSecond.status); // 404 404 — стан однаковий
+```
+
+### Куди дивитися в `fetch`
+
+- Метод — поле `method` (за замовчуванням `GET`).
+- Тіло для `POST/PUT/PATCH` — `body`, зазвичай `JSON.stringify(...)` разом із `content-type: application/json`.
+- `GET` і `HEAD` **не мають тіла** — `fetch` кине помилку, якщо спробуєш його додати.
+
+<Aside type="caution" title="DELETE із тілом і GET із тілом">
+Формально `DELETE` може мати тіло, але більшість серверів і проксі його ігнорують. А `GET` із тілом у `fetch`
+заборонено. Не будуй API й тести на цьому.
+</Aside>
+
+## Типові помилки
+
+1. **«`POST` — створити, `PUT` — оновити», і крапка.** Це спрощення. Суть `PUT` — повна заміна й
+   ідемпотентність; `POST` — будь-яка дія без цієї гарантії. Тестуй поведінку, а не слово.
+2. **Перевіряти ідемпотентність за кодом відповіді.** Другий `DELETE` дає 404, і це **нормально**. Дивись на стан
+   після викликів, а не на однаковість кодів.
+3. **Змінювати стан через `GET`.** `GET /events/42/cancel` — баг дизайну: кеші, боти й префетч його викличуть.
+4. **Не тестувати повторний `POST`.** Саме подвійне надсилання форми — один із найчастіших реальних дефектів.
+5. **Очікувати, що `PATCH` завжди ідемпотентний.** Перевір на `increment`-подібних операціях.
+6. **Надсилати об'єкт без `JSON.stringify` і без `content-type`.** Сервер отримає `[object Object]`.
+   Правильно: `body: JSON.stringify(obj)` і заголовок `content-type: application/json`.
+
+## Документація та ресурси
+
+1. [MDN: HTTP request methods](https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods) — огляд усіх методів.
+2. [MDN: Idempotent](https://developer.mozilla.org/en-US/docs/Glossary/Idempotent) і [Safe](https://developer.mozilla.org/en-US/docs/Glossary/Safe/HTTP) — короткі визначення.
+3. [RFC 9110, розділ 9 «Methods»](https://www.rfc-editor.org/rfc/rfc9110) — первинне джерело (шукай по заголовку розділу).
+4. [JSONPlaceholder](https://jsonplaceholder.typicode.com/) — безкоштовний fake-API. Він **імітує** зміни: `POST/PUT/DELETE` повертають відповідь, але дані не зберігаються — це треба пам'ятати.
+5. [httpbin.org](https://httpbin.org/) — ендпоінти `/get`, `/post`, `/put`, `/patch`, `/delete`, `/anything` повертають те, що ти надіслав.
+
+## Практика
+
+Роби в `playground/t03/` портфоліо-репозиторію ([портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: п'ять методів на httpbin
+
+Напиши `methods.ts`: у циклі виклич `GET`, `POST`, `PUT`, `PATCH`, `DELETE` на `https://httpbin.org/anything`
+(для не-GET додай JSON-тіло `{ "movie": "solaris" }`). Для кожного надрукуй метод, статус і поле `method` з
+відповіді.
+
+**Готово, коли:** у виводі п'ять рядків зі статусом 200 і полем `method`, що збігається з надісланим.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де в `fetch` задається метод? Що буде, якщо його не вказати?
+2. [MDN: Using Fetch](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch), розділ про `method` і `body`.
+3. Фрагмент: `for (const method of ['GET','POST','PUT','PATCH','DELETE'])` і умовне додавання `body`.
+
+</details>
+
+### 🟡 Основне 1: міні-сервер подій
+
+Створи `events-server.ts` на `node:http` (порт 3200) із пам'яттю у `Map`: `GET /events/:id`, `PUT /events/:id`,
+`PATCH /events/:id`, `DELETE /events/:id`, `POST /events` (створює з новим id). Парсинг шляху — через `URL` і
+`split('/')`, без бібліотек. Відповіді: JSON, коди оберіть самі (повернешся до них у наступному уроці).
+
+**Готово, коли:** `curl` або `fetch` дозволяє створити подію, прочитати її, замінити, частково змінити й видалити.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як за `req.method` і `req.url` вибрати гілку логіки? Що зручніше: `switch` чи таблиця маршрутів?
+2. Повернись до уроку [HTTP у Node](/track/t02-nodejs/07-http-fetch/): читання тіла й `res.writeHead`.
+3. Фрагмент: `const [, resource, id] = new URL(req.url ?? '/', 'http://localhost').pathname.split('/');`
+
+</details>
+
+### 🟡 Основне 2: тести семантики
+
+Напиши `semantics.test.ts` на `node:test` (див. [node:test](/track/t02-nodejs/09-test-runner-debug/)), що запускає
+твій сервер і перевіряє:
+
+1. `GET` не змінює стан (два `GET` поспіль — однакові дані);
+2. `DELETE` ідемпотентний за **станом** (після першого й другого — 404 на `GET`);
+3. `PUT` із неповним тілом **замінює** ресурс, `PATCH` — **зберігає** решту полів;
+4. повторний `POST` створює два різні ресурси (і це очікувано).
+
+**Готово, коли:** `node --test` показує 4 успішні тести; якщо в сервері зламати `PUT` так, щоб він поводився як
+`PATCH`, тест №3 падає з підказкою, що саме не так.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме ти порівнюєш — коди відповіді чи стан ресурсу?
+2. [Node.js: node:test](https://nodejs.org/docs/latest/api/test.html), `assert.deepStrictEqual` із повідомленням.
+3. Фрагмент: `assert.deepStrictEqual(await readEvent(), before, 'GET не мав змінити стан');`
+
+</details>
+
+### 🔴 Виклик: Idempotency-Key
+
+Додай у сервер `POST /registrations` з підтримкою заголовка `Idempotency-Key`: повторний запит із тим самим
+ключем повертає **ту саму** відповідь і не створює нового запису. Напиши тест: два виклики з одним ключем дають 1
+запис, з різними — 2. Подумай, що має статись, якщо ключ той самий, а **тіло інше** (запиши рішення в коментар).
+
+**Готово, коли:** тести зелені, а в коментарі описано обрану поведінку для конфлікту ключа й тіла.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де сервер має запам'ятати, що ключ уже бачив, і що саме зберегти?
+2. Прочитай, як поводяться відомі платіжні API при повторі ключа (їхня документація — гарні приклади, шукай «idempotency key»).
+3. Фрагмент: `const seen = new Map<string, { status: number; body: string }>();`
+
+</details>
+
+### У портфоліо
+
+- `playground/t03/events-server.ts` + `semantics.test.ts` (він знадобиться в наступних уроках).
+- У `docs/api-notes.md` — таблиця методів твого майбутнього «клубу» з колонками safe / idempotent.
+
+## Самоперевірка
+
+<details>
+<summary>Чим safe відрізняється від idempotent?</summary>
+
+Safe — не змінює стан. Idempotent — повторні виклики дають той самий стан, що й один. Усі safe-методи
+ідемпотентні, але `PUT` і `DELETE` — ідемпотентні й не safe.
+
+</details>
+
+<details>
+<summary>Другий `DELETE` повернув 404. Це порушення ідемпотентності?</summary>
+
+Ні. Ідемпотентність про стан сервера, а не про код відповіді. Ресурсу немає і після першого, і після другого виклику.
+
+</details>
+
+<details>
+<summary>Що станеться з полем, яке не надіслали в `PUT`?</summary>
+
+За семантикою `PUT` — повна заміна, тож поле зникне (або API має відхилити неповне тіло). `PATCH` залишив би його.
+
+</details>
+
+<details>
+<summary>Чому `POST` не ідемпотентний і як це пом'якшують?</summary>
+
+Кожен виклик створює новий ресурс. Пом'якшення — idempotency key, за яким сервер впізнає повтор.
+
+</details>
+
+<details>
+<summary>Чому не можна скасовувати подію через `GET`?</summary>
+
+`GET` має бути safe: його можуть викликати кеші, боти, префетч браузера. Зміна стану через нього — баг дизайну.
+
+</details>
+
+<details>
+<summary>Чи завжди `PATCH` ідемпотентний?</summary>
+
+Ні. Установлення значення — так, відносна зміна («додай 1») — ні.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Різниця між `PUT` і `PATCH`?** — `PUT` замінює ресурс повністю й ідемпотентний; `PATCH` змінює частково й ідемпотентний лише залежно від реалізації.
+2. **Які методи safe, а які idempotent?** — Safe: GET, HEAD, OPTIONS. Idempotent: ті самі плюс PUT і DELETE. POST — ні те, ні інше.
+3. **Як би ти перевірив ідемпотентність `DELETE`?** — Викликати двічі, порівняти стан (ресурс відсутній), а не лише коди.
+4. **Як уберегти `POST` від дублікатів?** — Idempotency key, унікальні обмеження в БД, блокування кнопки на клієнті як додатковий (не єдиний) захист.
+5. **Що таке `HEAD` і навіщо він?** — Як `GET`, але без тіла: перевірити існування, розмір, заголовки кешу без завантаження.
+6. **З пасткою: «Другий `DELETE` повернув 404, отже API неідемпотентне». Згоден?** — Ні, стан однаковий; код відповіді не є критерієм.
+7. **З пасткою: `PATCH` завжди ідемпотентний?** — Ні, наприклад інкремент лічильника.
+
+</TabItem>
+<TabItem label="English">
+
+1. **PUT vs PATCH?** — PUT replaces the whole resource and is idempotent; PATCH applies a partial change and is only idempotent depending on the operation.
+2. **Which methods are safe and which are idempotent?** — Safe: GET, HEAD, OPTIONS. Idempotent: those plus PUT and DELETE. POST is neither.
+3. **How would you test that DELETE is idempotent?** — Call it twice and compare the resulting state (the resource is gone), not the status codes.
+4. **How do you protect a POST endpoint from duplicates?** — An idempotency key, unique constraints in the database, and client-side button locking as a secondary measure.
+5. **What is HEAD used for?** — Same as GET without a body: check existence, size or cache headers cheaply.
+6. **Trap: "The second DELETE returned 404, so it isn't idempotent." Agree?** — No. Idempotency is about server state, and the state is identical after one or many calls.
+7. **Trap: is PATCH always idempotent?** — No. A relative operation like "increment by one" isn't.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Метод | Safe | Idempotent | Тіло запиту | Типове призначення |
+|---|---|---|---|---|
+| GET | так | так | ні | Прочитати |
+| HEAD | так | так | ні | Лише заголовки |
+| OPTIONS | так | так | ні | Можливості, CORS preflight |
+| POST | ні | ні | так | Створити / дія |
+| PUT | ні | так | так | Замінити повністю |
+| PATCH | ні | залежить | так | Змінити частково |
+| DELETE | ні | так | зазвичай ні | Видалити |
+
+| Задача | Приклад |
+|---|---|
+| JSON-запит | `fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) })` |
+| Перевірка ідемпотентності | викликати двічі, порівняти **стан** через `GET` |
+
+**Золоті правила**
+1. Метод — це обіцянка поведінки; тестуй обіцянку.
+2. Ідемпотентність — про стан, не про код відповіді.
+3. Будь-яка зміна стану — не через `GET`.
+
+<LessonProgress module="t03-http-rest" lesson="02-methods-idempotency" />

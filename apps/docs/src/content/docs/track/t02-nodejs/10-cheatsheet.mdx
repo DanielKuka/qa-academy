@@ -1,0 +1,240 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зведена шпаргалка по Node.js, топ типових помилок, наскрізна практика й чекліст готовності до наступного модуля."
+sidebar:
+  order: 10
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [node:test, налагодження та логування](/track/t02-nodejs/09-test-runner-debug/) · пройдені уроки 1–9 цього модуля
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+### Runtime і event loop ([урок 1](/track/t02-nodejs/01-runtime-event-loop/))
+
+| Що | Коротко |
+|---|---|
+| Модель | один потік JS + libuv (I/O, пул потоків) |
+| Порядок | sync → `nextTick` → промісні мікротаски → таймери/I/O → `setImmediate` |
+| Блокування | синхронне важке в main thread «вішає» все: таймери, запити |
+| Лікування | async-API, ділити роботу, `worker_threads`/процес |
+
+### Модулі ([урок 2](/track/t02-nodejs/02-modules/))
+
+| Що | Як |
+|---|---|
+| Увімкнути ESM | `"type": "module"` |
+| Шлях до файлу | `import.meta.dirname` / `import.meta.filename` |
+| Вбудовані | `import { join } from 'node:path'` |
+| CJS у ESM | default-імпорт, `createRequire` |
+| Типи | `import type { X } from './x.ts'` |
+
+### npm ([урок 3](/track/t02-nodejs/03-npm-scripts/))
+
+| Що | Як |
+|---|---|
+| CI-встановлення | `npm ci` (lock комітимо) |
+| Хто підтягнув пакет | `npm ls pkg`, `npm explain pkg` |
+| Аргументи в скрипт | `npm test -- --flag` |
+| Workspace | `npm run test -w packages/framework`, `--workspaces --if-present` |
+| Версії | `^` = minor+patch, `~` = patch |
+
+### Конфіг ([урок 4](/track/t02-nodejs/04-env-config/))
+
+| Що | Як |
+|---|---|
+| Завантажити `.env` | `node --env-file=.env file.ts` |
+| Тип env | завжди `string \| undefined`; парсимо схемою |
+| Число / булеве | `z.coerce.number()` / `z.enum(['true','false']).transform(...)` |
+| Fail fast | `safeParse` при старті, помилка з усіма проблемами |
+
+### Файли ([урок 5](/track/t02-nodejs/05-fs-path-streams/))
+
+| Що | Як |
+|---|---|
+| Читання/запис | `readFile(p, 'utf8')`, `writeFile`, `appendFile` |
+| Шляхи | `join`, `resolve`, від `import.meta.dirname` |
+| Тека | `mkdir(d, { recursive: true })`, `rm(p, { recursive: true, force: true })` |
+| Тимчасове | `mkdtemp` + `finally` |
+| Великі файли | `pipeline`, `readline` + `for await` |
+
+### Async ([урок 6](/track/t02-nodejs/06-async-patterns/))
+
+| Що | Як |
+|---|---|
+| Пауза | `import { setTimeout as sleep } from 'node:timers/promises'` |
+| Таймаут | `AbortSignal.timeout(ms)` |
+| Скасування | `AbortController`, `AbortSignal.any([...])` |
+| Ліміт паралельності | пул `mapLimit(items, n, worker)` |
+| Нестабільне | `retry` + backoff; `waitFor` замість `sleep` |
+
+### HTTP ([урок 7](/track/t02-nodejs/07-http-fetch/))
+
+| Що | Як |
+|---|---|
+| Статус | `fetch` не кидає на 4xx/5xx: перевіряй `res.ok` |
+| JSON-тіло | заголовок `content-type`, `JSON.stringify` |
+| Валідація | `schema.parse(await res.json())` |
+| Мок | `createServer`, `listen(0)`, завжди `res.end()` |
+
+### Процеси й CLI ([урок 8](/track/t02-nodejs/08-child-process-cli/))
+
+| Що | Як |
+|---|---|
+| Аргументи | `util.parseArgs` |
+| Код виходу | `process.exitCode = 1` (0 успіх, 2 неправильні аргументи) |
+| Запуск команд | `execFile` (буфер), `spawn` (потік), не `exec` зі змінними |
+| Дані / діагностика | stdout / stderr |
+
+### Тести й дебаг ([урок 9](/track/t02-nodejs/09-test-runner-debug/))
+
+| Що | Як |
+|---|---|
+| Тест | `describe`/`it` + `assert/strict` |
+| Асинхронні помилки | `await assert.rejects(p, { name })` |
+| Mock | `mock.fn`, `mock.method`, `mock.timers` |
+| Дебаг | `node --inspect-brk --import tsx file.ts` або VS Code |
+| Логи | рівні + поля (JSON), без секретів |
+
+## Типові помилки модуля
+
+1. **Блокувати event loop** синхронним важким кодом або `*Sync` у сервері (урок 1).
+2. **Не розрізняти CJS/ESM** — шукати причину `require is not defined` не там, де вона (урок 2).
+3. **`npm install` у CI замість `npm ci`** і незакомічений lock (урок 3).
+4. **Читати `process.env` усюди** без валідації; `z.coerce.boolean()` для `'false'` (урок 4).
+5. **Шляхи від cwd і ручна склейка** рядками; `readFile` для гігабайтних файлів (урок 5).
+6. **Фіксований `sleep` замість `waitFor`**, `Promise.all` без ліміту, retry небезпечних операцій (урок 6).
+7. **Не перевіряти `res.ok`** і довіряти `res.json()` без схеми (урок 7).
+8. **Завжди exit code 0** у скриптах перевірки; `exec` зі зовнішнім вводом (урок 8).
+9. **Тест без `await`**, ресурси без `after`, фіксований порт мока (урок 9).
+10. **Секрети в логах, у `.env` у git або в зайвому виводі конфіга** (уроки 4 і 9).
+
+## Підсумкова практика
+
+### 🟡 Capstone: `check-stack` — перевірка стенда однією командою
+
+Збери в портфоліо CLI `scripts/check-stack.ts`, що поєднує всі уроки модуля. Він має:
+
+1. Прочитати **типізований конфіг** (`src/config`, урок 4): `BASE_URL`, `API_TOKEN`, `API_TIMEOUT_MS`, `LOG_LEVEL`.
+2. Прийняти аргументи (`parseArgs`, урок 8): `--timeout`, `--users` (скільки тестових учасників створити, за замовчуванням 20), `--out` (тека звіту).
+3. Якщо передано `--with-mock`, підняти твій мок-сервер із уроку 7 на вільному порту й використати його адресу як `BASE_URL`.
+4. Дочекатись готовності `/health` через `waitFor`/`wait-for-url` (уроки 6, 8).
+5. Створити N учасників через `mapLimit` (ліміт 5) + `retry` + `httpJson` зі схемою (уроки 6, 7).
+6. Зібрати результати (`allSettled`-логіка): скільки створено, скільки провалилось, скільки було retry, і записати **`report.json`** у `--out` (`fs/promises`, `path`, урок 5).
+7. Логувати через структурований логер (урок 9), без токена у виводі.
+8. Завершитись з кодом `0`, якщо всі створені; `1`, якщо були провали; `2`, якщо неправильні аргументи (урок 8). Мок зупиняти **завжди**.
+
+**Критерії готовності:**
+
+- `npx tsx scripts/check-stack.ts --with-mock --users 20 --out ./out` виходить з 0, у `out/report.json` є лічильники.
+- Мок із 20 % випадкових `503`: усе одно 0, а в звіті `retries` більше за 0.
+- Без `BASE_URL` (і без `--with-mock`) — зрозуміла помилка конфіга й код 1, **до** будь-яких запитів.
+- `--users abc` → код 2 і підказка.
+- Ніколи більше 5 одночасних запитів (довести лічильником у тесті).
+- Після завершення нічого не слухає на порту; `Ctrl+C` зупиняє все.
+
+<details>
+<summary>Підказки</summary>
+
+1. Розбий на модулі: `config`, `http` (клієнт), `async` (пул/retry/waitFor), `mock-server`, `logger`; сам скрипт лише «склеює».
+2. Нехай `main(argv): Promise<number>` повертає код виходу: так його легко тестувати без запуску процесу.
+3. Мок запускай у цьому ж процесі (`createServer`), а завершення — у `finally`, разом з `server.close()`.
+
+</details>
+
+### 🔴 Виклик: тести й дебаг capstone
+
+Напиши `node:test`-тести для `main()` з capstone: успіх, часткові провали (мок із постійним `500` для частини
+користувачів), неправильні аргументи, відсутній конфіг. Додай regression-тест на навмисно внесену й знайдену
+відладчиком помилку.
+**Критерії:** `npm test` зелений 10 разів поспіль, без реальних пауз понад 300 мс на тест; `npm run check` (typecheck + test) працює
+з чистого клону після `npm ci`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що замінити на тестову реалізацію, щоб тести були швидкими?
+2. Затримки й порти — параметри, а не константи.
+3. Результат `main()` — число: перевіряй його через `assert.equal`.
+
+</details>
+
+## Чекліст: що я маю вміти після модуля
+
+Контрольні навички модуля:
+
+- [ ] Я поясню event loop і чому блокуючий код «вішає» сервер.
+- [ ] Я читаю конфіг із env і валідую його при старті.
+- [ ] Я працюю з файлами через `fs/promises` і `path`.
+- [ ] Я пишу CLI-скрипт, що повертає правильний exit code.
+
+Деталізація:
+
+- [ ] Передбачаю порядок `sync`, `nextTick`, промісів і таймерів і пояснюю чому.
+- [ ] Налаштовую проєкт на ESM і розв'язую помилки `require`/`__dirname`/розширень.
+- [ ] Розумію різницю `npm install` і `npm ci`, читаю lock, організую workspaces.
+- [ ] Не склеюю шляхи рядками, обробляю `ENOENT`, читаю великі файли потоком.
+- [ ] Скасовую операції через `AbortSignal`, обмежую паралельність пулом.
+- [ ] Пишу `retry` з backoff і `waitFor` замість `sleep`.
+- [ ] Перевіряю статуси `fetch` і валідую відповіді схемою.
+- [ ] Піднімаю мок-сервер на `node:http` на вільному порту.
+- [ ] Запускаю команди через `execFile`/`spawn` без shell injection.
+- [ ] Пишу тести на `node:test`, використовую mock-и й налагоджую через inspector.
+
+## Міні-завдання для портфоліо
+
+Артефакти цього модуля в репозиторії (`/track/portfolio/`):
+
+1. **`src/config`** — типізований конфіг із env на zod:
+   - схема з `coerce`, `default`, `enum`; функція `loadConfig(env)` і експорт `config`;
+   - помилка на старті перелічує всі проблеми;
+   - `.env.example`, `.env` у `.gitignore`;
+   - тест на валідні й невалідні випадки.
+2. **`scripts/wait-for-url.ts`** — CLI, що чекає готовності сервісу:
+   - `parseArgs`: URL, `--timeout`, `--interval`, `--status`;
+   - таймаут на кожну спробу (`AbortSignal.timeout`) і на всю операцію;
+   - exit code `0` — готово, `1` — таймаут, `2` — поганий виклик; повідомлення в stderr;
+   - скрипт `npm run wait -- URL` у `package.json`, розділ у README.
+3. Додатково (за бажанням): `scripts/check-stack.ts` з capstone та `src/utils/async.ts`, `src/utils/http.ts`, `src/utils/logger.ts` із тестами.
+
+Після цього онови у README команди «Як запустити» (`npm ci`, `npm run check`, `npm run wait`).
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Поясни event loop і що відбувається при блокуючому коді.** Один потік, черги, мікротаски перед макро; важкий sync-код затримує все.
+2. **Як Node визначає ESM чи CommonJS?** Розширення і поле `type` у найближчому `package.json`.
+3. **Як у CI гарантувати однакові залежності?** Lock-файл у git і `npm ci`.
+4. **Як ти будуєш конфіг тестового проєкту?** Env + схема валідації, fail fast, `.env.example`, секрети лише з CI.
+5. **Як обробити великий лог на кілька гігабайт?** Потік (`createReadStream` + `readline`), не `readFile`.
+6. **Як реалізуєш паралельні запити з лімітом і повторами?** Пул воркерів, retry з backoff для ідемпотентних операцій, signal для скасування.
+7. **Що ти перевіриш у відповіді `fetch`?** `res.ok`/статус, `content-type`, форму тіла за схемою; мережеві помилки й таймаут обробляються окремо.
+8. **Як скрипт має повідомити CI про провал?** Ненульовий exit code; діагностика в stderr.
+9. **Як налагодиш тест, що падає тільки в CI?** Логи й артефакти з контекстом запиту, порівняння середовищ, відтворення локально в тих самих умовах.
+10. **Пастка:** «`async` у `forEach` дочекається всіх». Ні: `forEach` ігнорує проміси; `for...of` або `Promise.all`.
+11. **Пастка:** «`z.coerce.boolean()` розпарсить `HEADLESS=false` правильно». Ні, дасть `true`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Explain the event loop and what blocking code does.** One thread, queues, microtasks before macrotasks; heavy sync code delays everything.
+2. **How does Node decide between ESM and CommonJS?** File extension plus the `type` field of the nearest `package.json`.
+3. **How do you guarantee identical dependencies in CI?** Commit the lock file and use `npm ci`.
+4. **How do you design config for a test project?** Env vars plus a validation schema, fail fast, `.env.example`, secrets only from CI.
+5. **How do you process a multi-gigabyte log?** Streams (`createReadStream` with `readline`), not `readFile`.
+6. **How would you make many API calls with a concurrency cap and retries?** A worker pool, backoff retries for idempotent calls, an `AbortSignal` for cancellation.
+7. **What do you check in a `fetch` response?** Status or `res.ok`, content type, and the body against a schema; network errors and timeouts are handled separately.
+8. **How does a script tell CI it failed?** A non-zero exit code, with diagnostics on stderr.
+9. **How do you debug a failure that only happens in CI?** Logs and artifacts with request context, environment comparison, local reproduction under the same conditions.
+10. **Trap: "An `async` callback in `forEach` is awaited."** No: `forEach` ignores promises; use `for...of` or `Promise.all`.
+11. **Trap: "`z.coerce.boolean()` parses `HEADLESS=false` correctly."** No: any non-empty string becomes `true`.
+
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t02-nodejs" lesson="10-cheatsheet" />

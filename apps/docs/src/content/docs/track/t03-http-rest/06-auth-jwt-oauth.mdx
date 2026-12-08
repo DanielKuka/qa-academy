@@ -1,0 +1,389 @@
+---
+title: "Автентифікація: Basic, Bearer, JWT, OAuth 2.0"
+description: "Ти розрізняєш автентифікацію й авторизацію, розбираєш і перевіряєш JWT та розумієш основні потоки OAuth 2.0."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Cookies, сесії та CORS](/track/t03-http-rest/05-cookies-cors/) · [Змінні оточення й конфіги](/track/t02-nodejs/04-env-config/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Майже кожен API-тест починається з «отримай токен». Якщо ти не розумієш, що в токені, коли він спливає і чим 401
+відрізняється від 403, тести стають крихкими: «іноді падають зранку» — бо токен, отриманий увечері, прострочився.
+
+Ще гірше — **безпекові баги, які знаходить уважний тестувальник**: токен із чужим `userId` у payload, який сервер
+приймає без перевірки підпису; пароль у JWT; токен, що ніколи не спливає. А коли розробник каже «ми використовуємо
+OAuth», ти маєш уявляти, які редіректи й токени за цим стоять, щоб налаштувати тестовий логін без UI.
+
+## Концепція
+
+### Автентифікація та авторизація
+
+- **Автентифікація** (authentication, authn): **хто ти?** Перевірка особи. Провал → **401**.
+- **Авторизація** (authorization, authz): **що тобі дозволено?** Перевірка прав. Провал → **403**.
+
+Це два окремі кроки. У тестах перевіряй обидва: без токена (401), з токеном без прав (403), з потрібними правами (2xx).
+
+### Basic
+
+Логін і пароль у заголовку, закодовані в Base64 (**не зашифровані**!):
+
+```ts
+const credentials = Buffer.from('user:passwd').toString('base64'); // dXNlcjpwYXNzd2Q=
+const res = await fetch('https://httpbin.org/basic-auth/user/passwd', {
+  headers: { authorization: `Basic ${credentials}` },
+});
+console.log(res.status); // 200; з неправильним паролем — 401
+```
+
+Base64 — це кодування, його розкодує будь-хто, тож Basic безпечний **лише по HTTPS** і підходить для простих
+службових випадків.
+
+### Bearer-токени
+
+Схема `Authorization: Bearer <токен>`: «пред'явник» токена має доступ. Хто викрав токен — той і користується, тому
+токени мають бути **короткоживучими** й передаватись лише по HTTPS.
+
+```ts
+const res = await fetch('https://httpbin.org/bearer', {
+  headers: { authorization: `Bearer ${process.env.API_TOKEN ?? 'demo-token'}` },
+});
+console.log(res.status); // 200 з будь-яким непорожнім токеном; без заголовка — 401
+```
+
+Токен у реальних тестах бери зі змінних оточення, ніколи не вписуй у код.
+
+### JWT: будова
+
+**JWT** (JSON Web Token) — це самодостатній токен із трьох частин, розділених крапками: `header.payload.signature`.
+Кожна з перших двох — JSON у **Base64URL**.
+
+```text
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI3Iiwicm9sZSI6Im1lbWJlciJ9.<підпис>
+```
+
+| Частина | Що в ній | Приклад |
+|---|---|---|
+| header | Алгоритм і тип | `{"alg":"HS256","typ":"JWT"}` |
+| payload | **Claims** — твердження про користувача й токен | `{"sub":"7","role":"member","exp":1900000000}` |
+| signature | Підпис від `header.payload` секретним ключем | не читається, перевіряється |
+
+Стандартні claims: `sub` (суб'єкт, id користувача), `iat` (коли видано), `exp` (коли спливає, секунди Unix),
+`iss` (хто видав), `aud` (для кого).
+
+Розбираємо руками (лише читання, **без перевірки**):
+
+```ts
+function decodeJwt(token: string): { header: unknown; payload: unknown } {
+  const [h, p] = token.split('.');
+  const parse = (part: string | undefined): unknown =>
+    JSON.parse(Buffer.from(part ?? '', 'base64url').toString('utf8'));
+  return { header: parse(h), payload: parse(p) };
+}
+```
+
+### Головне про JWT
+
+- Payload **не зашифрований**, лише закодований: його читає будь-хто, хто має токен. Тож **не клади в JWT паролі,
+  персональні й чутливі дані**.
+- Підпис гарантує **цілісність**: ніхто не змінить payload непомітно. Але лише якщо сервер **перевіряє** підпис.
+- Токен діє до `exp`. Відкликати його складно (потрібні чорні списки або короткий `exp` + refresh-токени).
+- Декодувати ≠ довіряти. Сервер довіряє лише після перевірки підпису, `exp`, `iss`, `aud`.
+
+Підписування й перевірка HS256 на `node:crypto` (щоб побачити механіку; на реальних проєктах використовують перевірену
+бібліотеку):
+
+```ts
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
+
+export function sign(payload: object, secret: string): string {
+  const data = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64(payload)}`;
+  const sig = createHmac('sha256', secret).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+export function verify(token: string, secret: string): boolean {
+  const [h, p, s] = token.split('.');
+  if (!h || !p || !s) return false;
+  const expected = createHmac('sha256', secret).update(`${h}.${p}`).digest();
+  const actual = Buffer.from(s, 'base64url');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+```
+
+### Типові слабкості, які ти тестуєш
+
+| Атака / дефект | Як перевірити |
+|---|---|
+| Змінений payload (інший `sub` або `role`) без перепідпису | Заміни payload, залиш старий підпис: очікуй 401 |
+| Алгоритм `none` | Header `{"alg":"none"}` без підпису: сервер має відхилити |
+| Прострочений токен | `exp` у минулому: очікуй 401 |
+| Токен для іншого сервісу (`aud`) | Токен із чужим `aud`: очікуй 401 |
+| Токен без `exp` | Не повинен діяти вічно: це дефект |
+| Чутливі дані в payload | Розкодуй токен і прочитай |
+
+### OAuth 2.0: делегований доступ
+
+Проблема: застосунок «Клуб» хоче читати календар користувача в іншому сервісі, **не знаючи його пароля**. **OAuth 2.0**
+— протокол **авторизації** (делегування доступу): користувач дозволяє, сервіс видає **access token** із
+обмеженим доступом (**scopes**).
+
+Ролі: **resource owner** (користувач), **client** (застосунок), **authorization server** (видає токени),
+**resource server** (API, що приймає токени).
+
+Два потоки, які ти зустрінеш:
+
+1. **Authorization Code (з PKCE)** — для застосунків із користувачем:
+   1. клієнт перенаправляє користувача на authorization server із `client_id`, `redirect_uri`, `scope`, `state`
+      і `code_challenge`;
+   2. користувач входить і погоджується;
+   3. сервер повертає на `redirect_uri` одноразовий **`code`**;
+   4. клієнт міняє `code` + `code_verifier` на **access token** (і за потреби **refresh token**).
+2. **Client Credentials** — «машина з машиною», без користувача: клієнт має `client_id` і `client_secret`
+   і міняє їх на токен. Саме так найчастіше отримують токен у **тестах автоматизації**.
+
+**PKCE** (Proof Key for Code Exchange) захищає code: клієнт генерує випадковий `code_verifier`, надсилає його хеш
+(`code_challenge`), а при обміні — сам verifier. Перехоплений `code` без verifier марний.
+
+```ts
+import { createHash, randomBytes } from 'node:crypto';
+
+const verifier = randomBytes(32).toString('base64url');
+const challenge = createHash('sha256').update(verifier).digest('base64url');
+```
+
+**Refresh token** — довгоживучий токен для отримання нового access token без повторного входу.
+
+<Aside type="caution" title="OAuth не те саме, що «вхід»">
+OAuth 2.0 — про **доступ** до ресурсів. Для **входу** (хто ти) поверх нього використовують **OpenID Connect (OIDC)**,
+який додає `id_token` (це JWT). Деталі — у ресурсах нижче.
+</Aside>
+
+### Як це бачить тест
+
+Практичні правила для тестової автоматизації:
+
+- Отримуй токен **через API** (client credentials або спеціальний тестовий ендпоінт), а не клікаючи UI-логін щоразу.
+- Кешуй токен на час прогону й оновлюй за `exp`.
+- Секрети (`client_secret`, паролі) — у змінних оточення / CI secrets, не в коді й не в логах.
+- Окремо тестуй «погані» токени: прострочений, підроблений, без потрібного scope.
+
+## Типові помилки
+
+1. **Вважати Base64 шифруванням.** Basic і payload JWT читаються будь-ким. Захист — HTTPS і непередача секретів у
+   payload.
+2. **Класти в JWT чутливі дані.** Пароль, повний номер картки, зайві персональні дані — у токен не потрапляють.
+3. **Довіряти декодованому токену без перевірки підпису.** Декодування — це читання, не валідація.
+4. **Токен у коді або репозиторії.** Навіть «тестовий». Використовуй `process.env.API_TOKEN` та `.env`, що в
+   `.gitignore`.
+5. **Не тестувати негативні сценарії токена.** Прострочений, підроблений, чужий `aud`, відсутній scope —
+   саме тут живуть вразливості.
+6. **Плутати 401 і 403** у перевірках (див. урок про статус-коди) та **плутати OAuth із «логіном»**.
+
+## Документація та ресурси
+
+1. [MDN: HTTP authentication](https://developer.mozilla.org/en-US/docs/Web/HTTP/Authentication) — схеми Basic/Bearer, `WWW-Authenticate`.
+2. [jwt.io: Introduction](https://jwt.io/introduction) — будова JWT; на головній є декодер для експериментів (не вставляй у нього реальні токени).
+3. [RFC 7519: JSON Web Token](https://www.rfc-editor.org/rfc/rfc7519) — стандарт; корисні розділи про claims.
+4. [OAuth 2.0 Simplified](https://www.oauth.com/) — найзручніше пояснення потоків людською мовою.
+5. [oauth.net/2](https://oauth.net/2/) — довідник по специфікаціях, PKCE і сучасних практиках.
+6. [Node.js: crypto](https://nodejs.org/docs/latest/api/crypto.html) — `createHmac`, `createHash`, `timingSafeEqual`.
+
+## Практика
+
+Роби в `playground/t03/` ([портфоліо](/track/portfolio/)). Секрет для експериментів бери зі змінної
+`JWT_SECRET` (у `.env`, у `.gitignore`).
+
+### 🟢 Розминка: Basic і Bearer
+
+На `https://httpbin.org/basic-auth/user/passwd` перевір три випадки: правильний пароль (200), неправильний (401),
+без заголовка (401). Те саме для `https://httpbin.org/bearer`: з токеном і без.
+
+**Готово, коли:** маєш 5 перевірок із очікуваними кодами й виводом `OK`/`FAIL`; у `401` відповіді ти знайшов
+заголовок `www-authenticate`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як із `user:passwd` зробити Base64? Яку функцію Node використати?
+2. [MDN: HTTP authentication](https://developer.mozilla.org/en-US/docs/Web/HTTP/Authentication).
+3. Фрагмент: `Buffer.from('user:passwd').toString('base64')`.
+
+</details>
+
+### 🟡 Основне 1: розбери JWT
+
+Візьми тестовий токен (згенеруй сам функцією `sign` з уроку з payload на кшталт `sub`, `role`, `exp`) і напиши
+`decode-jwt.ts`, що друкує header, payload, час `exp` у людському вигляді та скільки секунд лишилось до закінчення.
+
+**Готово, коли:** скрипт коректно показує прострочений і діючий токен; на невалідному рядку (без двох крапок) друкує
+зрозумілу помилку, а не падає з необробленим винятком.
+
+<details>
+<summary>Підказки</summary>
+
+1. У якій одиниці `exp`: мілісекунди чи секунди? Як це вплине на порівняння з `Date.now()`?
+2. [jwt.io: Introduction](https://jwt.io/introduction).
+3. Фрагмент: `const left = Number(payload.exp) - Math.floor(Date.now() / 1000);`
+
+</details>
+
+### 🟡 Основне 2: сервер із JWT-логіном
+
+Створи `auth-server.ts` (порт 3400): `POST /login` (`username`, `password` із заглушок) повертає JWT із `sub`, `role`
+(`member` або `admin`), `exp` (+15 хв). `GET /me` вимагає `Authorization: Bearer` і повертає payload.
+`DELETE /events/:id` дозволено лише `admin`: без токена 401, `member` — 403.
+
+**Готово, коли:** curl/fetch відтворює всі три випадки (200/401/403) для захищених маршрутів.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який крок відповідає за 401, а який за 403? Чи можна їх виконати в довільному порядку?
+2. Використай `sign`/`verify` з розділу «Концепція» або перевірену бібліотеку (перевір актуальну документацію).
+3. Фрагмент: `const token = (req.headers.authorization ?? '').replace(/^Bearer /, '');`
+
+</details>
+
+### 🟡 Основне 3: негативні тести токена
+
+Напиши `auth.test.ts` (`node:test`): прострочений токен → 401; змінений payload зі старим підписом → 401;
+`alg: none` → 401; токен `member` на admin-маршруті → 403; відсутній заголовок → 401.
+
+**Готово, коли:** усі 5 тестів зелені; якщо вимкнути перевірку підпису в сервері, тест про змінений payload падає.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як зібрати токен «з підробленим payload», не знаючи секрету? Що ти змінюєш, а що лишаєш?
+2. Повернись до таблиці «Типові слабкості».
+3. Фрагмент: `const [h, , s] = good.split('.'); const forged = [h, b64({ sub: '1', role: 'admin' }), s].join('.');`
+
+</details>
+
+### 🔴 Виклик: client credentials і кеш токена
+
+Додай до сервера `POST /oauth/token` (`grant_type=client_credentials`, `client_id`, `client_secret` із env),
+що видає токен із `scope`. Напиши клієнтську функцію `getToken()`, яка кешує токен у пам'яті, оновлює його
+за 30 с до `exp` і не робить зайвих запитів при паралельних викликах (кілька `await getToken()` одночасно дають один
+запит). Тест: 5 паралельних викликів → 1 звернення до `/oauth/token`.
+
+**Готово, коли:** тест із лічильником звернень зелений, а при `exp` у найближчі 30 с токен перевидається.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що треба зберігати, щоб паралельні виклики «підхопили» один запит: значення чи сам промис?
+2. Повернись до [Async у Node](/track/t02-nodejs/06-async-patterns/) і до промісів у курсі.
+3. Фрагмент: `let pending: Promise<string> | undefined;` — і поверни `pending` замість нового запиту.
+
+</details>
+
+### У портфоліо
+
+- `playground/t03/auth-server.ts` + `auth.test.ts` (негативні тести токена).
+- У `docs/api-notes.md` — розділ «Автентифікація»: схема (Bearer JWT), claims, час життя, перелік захищених маршрутів і очікувані 401/403.
+
+## Самоперевірка
+
+<details>
+<summary>Чим автентифікація відрізняється від авторизації?</summary>
+
+Автентифікація — хто ти (401 при провалі). Авторизація — що тобі можна (403 при провалі).
+
+</details>
+
+<details>
+<summary>Назви три частини JWT і що кожна дає.</summary>
+
+Header (алгоритм), payload (claims про користувача й токен), signature (цілісність: підпис від header.payload ключем).
+
+</details>
+
+<details>
+<summary>Чи можна зберігати пароль у payload JWT?</summary>
+
+Ні. Payload лише закодований у Base64URL, його прочитає будь-хто з токеном.
+
+</details>
+
+<details>
+<summary>Що перевіряє сервер, окрім підпису?</summary>
+
+`exp` (не прострочений), за потреби `iss` і `aud`, дозволений алгоритм, scope/роль для ресурсу.
+
+</details>
+
+<details>
+<summary>Який потік OAuth зручний для автотестів без UI?</summary>
+
+Client Credentials: клієнт міняє `client_id` і `client_secret` на токен без участі користувача.
+
+</details>
+
+<details>
+<summary>Для чого PKCE?</summary>
+
+Щоб перехоплений authorization code не можна було обміняти на токен без `code_verifier`.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **401 чи 403, якщо токен валідний, але роль не та?** — 403.
+2. **З чого складається JWT і чи він зашифрований?** — Header, payload, signature; payload лише закодований, не зашифрований.
+3. **Як би ти протестував безпеку JWT на API?** — Прострочений, підроблений payload, `alg: none`, чужий `aud`, відсутній `exp`, чутливі дані в claims.
+4. **Яка різниця між access і refresh токеном?** — Access короткоживучий для доступу до API; refresh довший, лише для видачі нових access.
+5. **Що таке OAuth 2.0 і чим він відрізняється від OIDC?** — OAuth про делегований доступ; OIDC додає автентифікацію (`id_token`).
+6. **Як у CI безпечно працювати з токенами?** — Секрети в CI secrets/env, не в коді й логах; короткий термін дії; окремі тестові облікові записи.
+7. **З пасткою: «JWT підписаний, значить дані в ньому безпечні». Так?** — Ні: підпис дає цілісність, не конфіденційність.
+8. **З пасткою: чому не варто довіряти токену після декодування?** — Декодування не перевіряє підпис і `exp`; довіра — лише після повної валідації.
+
+</TabItem>
+<TabItem label="English">
+
+1. **401 or 403 when the token is valid but the role is wrong?** — 403.
+2. **What does a JWT consist of and is it encrypted?** — Header, payload and signature; the payload is only encoded, not encrypted.
+3. **How would you security-test JWT handling on an API?** — Expired token, tampered payload, `alg: none`, wrong `aud`, missing `exp`, sensitive data in claims.
+4. **Access vs refresh token?** — Access tokens are short-lived and call the API; refresh tokens live longer and are used only to obtain new access tokens.
+5. **What is OAuth 2.0 and how does OIDC differ?** — OAuth is delegated authorization; OIDC adds authentication with an `id_token`.
+6. **How do you handle tokens safely in CI?** — Keep secrets in CI secrets or env vars, never in code or logs, use short lifetimes and dedicated test accounts.
+7. **Trap: "A JWT is signed, so the data in it is safe." True?** — No. A signature provides integrity, not confidentiality.
+8. **Trap: why shouldn't you trust a token just because you decoded it?** — Decoding doesn't verify the signature or expiry; trust only follows full validation.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Basic | `Authorization: Basic base64(user:pass)` | `Buffer.from('u:p').toString('base64')` |
+| Bearer | `Authorization: Bearer <token>` | `` `Bearer ${process.env.API_TOKEN}` `` |
+| Розібрати JWT | розділити по `.`, Base64URL → JSON | `Buffer.from(p, 'base64url').toString()` |
+| Підписати HS256 | `createHmac('sha256', secret)` | див. урок |
+| Порівняти підписи | `timingSafeEqual` | довжини мають збігатися |
+| Client Credentials | `POST /token` із `grant_type` | токен → кеш до `exp` |
+| PKCE challenge | sha256 від verifier у base64url | `createHash('sha256').update(v).digest('base64url')` |
+
+| Код | Коли |
+|---|---|
+| 401 | немає/недійсний/прострочений токен |
+| 403 | токен валідний, прав немає |
+
+**Золоті правила**
+1. Base64 не шифрує; у JWT не кладемо чутливе.
+2. Декодувати ≠ довіряти: перевіряй підпис, `exp`, `aud`.
+3. Токени й секрети — лише з env/CI secrets, ніколи не в репозиторії.
+
+<LessonProgress module="t03-http-rest" lesson="06-auth-jwt-oauth" />

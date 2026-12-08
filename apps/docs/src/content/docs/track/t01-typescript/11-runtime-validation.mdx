@@ -1,0 +1,449 @@
+---
+title: "Валідація на межі системи: zod і виведення типів зі схеми"
+description: "Після уроку ти перевірятимеш дані з мережі схемою zod і виводитимеш TypeScript-тип зі схеми, а не дублюватимеш його вручну."
+sidebar:
+  order: 11
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Звуження типів](/track/t01-typescript/07-narrowing/) · [Обробка помилок](/track/t01-typescript/09-errors/) · [Generics](/track/t01-typescript/05-generics/).
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+- Бекенд змінив тип поля `price` зі `number` на рядок. Тест, що написав `const p = (await res.json()) as Product`,
+  далі рахує `p.price * 2` і отримує `NaN`. Помилка виявилась за три кроки від справжньої причини. Якби відповідь перевіряла
+  схема, тест упав би **одразу** з повідомленням «price: очікувалось число, прийшов рядок».
+- API-тест — це по суті перевірка контракту. Схема описує контракт і перевіряє його при кожному виклику.
+- Конфіг із змінних оточення (`process.env`) теж «ззовні»: його теж перевіряємо схемою (цим ми займемось у модулі про Node).
+
+## Концепція
+
+### Проблема: типи стираються
+
+Нагадування з [першого уроку](/track/t01-typescript/01-setup-tsconfig/): типи існують лише на етапі компіляції.
+
+```ts
+interface Member { id: number; name: string }
+
+const data = (await res.json()) as Member;   // TS просто повірив
+```
+
+Якщо сервер повернув `{ "id": "7" }`, жодна помилка не з'явиться: `as` — це обіцянка, а не перевірка.
+**Межа системи** (boundary) — місце, де дані входять у твою програму: відповідь API, файл, `process.env`, ввід
+користувача. Там дані потрібно **перевіряти під час виконання**.
+
+Ручні перевірки (як `isMemberDto` у [уроці про звуження](/track/t01-typescript/07-narrowing/)) довгі й легко розходяться з типом.
+Рішення: **схема**, з якої виводиться і перевірка, і тип.
+
+### zod: що це
+
+**zod** — безкоштовна бібліотека валідації, створена для TypeScript. Ідея: ти описуєш **схему** (schema), і
+з неї отримуєш (1) функцію перевірки даних, (2) TypeScript-тип.
+
+Встановлення:
+
+```sh
+npm install zod
+```
+
+(Сучасні версії zod містять типи, окремий `@types` не потрібен.) Імпорт:
+
+```ts
+import { z } from 'zod';
+```
+
+<Aside type="note" title="Версії zod">
+Бібліотека активно розвивається; між великими версіями є зміни в окремих методах (наприклад, способи
+описати email чи UUID). Основи цього уроку (`z.object`, `z.infer`, `safeParse`) стабільні, але **перевір
+документацію для своєї версії** на zod.dev.
+</Aside>
+
+### Перша схема
+
+```ts
+import { z } from 'zod';
+
+const MemberSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  email: z.string().email(),
+});
+
+type Member = z.infer<typeof MemberSchema>;
+// { id: number; name: string; email: string }
+```
+
+Головне тут: **тип `Member` ми не пишемо**, а виводимо зі схеми через `z.infer<typeof ...>`. Одне джерело
+правди: змінив схему, змінився тип. Ніякого дублювання й розходжень. Це і є мета цього модуля, коли ми
+вчили `typeof` та utility types.
+
+### `parse` і `safeParse`
+
+Є два способи перевірити дані:
+
+```ts
+// 1. parse: кидає ZodError при невідповідності
+const member = MemberSchema.parse(json);   // member: Member
+
+// 2. safeParse: не кидає, повертає Result-подібний об'єкт
+const result = MemberSchema.safeParse(json);
+
+if (result.success) {
+  console.log(result.data.name);     // result.data: Member
+} else {
+  console.log(result.error.issues);  // список проблем
+}
+```
+
+`safeParse` повертає discriminated union з міткою `success`: ти це вже знаєш з уроків про звуження та Result.
+Вибір:
+
+| Метод | Коли |
+|---|---|
+| `parse` | Дані **мають** бути правильні; інакше — це помилка (кидаємо) |
+| `safeParse` | Невідповідність — очікуваний випадок, треба обробити (звіт, Result) |
+
+Об'єкт помилки містить `issues`: масив проблем, кожна з `path` (де) та `message` (що не так).
+
+```ts
+const bad = MemberSchema.safeParse({ id: '7', name: 'Оля' });
+if (!bad.success) {
+  for (const issue of bad.error.issues) {
+    console.log(issue.path.join('.'), '→', issue.message);
+  }
+}
+// id → очікувалось число, прийшов рядок
+// email → поле обов'язкове
+```
+
+(Точні тексти повідомлень залежать від версії; структура `path` і `message` однакова.)
+
+### Основні типи схем
+
+```ts
+z.string()                     // рядок
+z.number()                     // число
+z.boolean()
+z.literal('open')              // конкретне значення
+z.enum(['open', 'closed'])     // один зі списку
+z.array(z.string())            // string[]
+z.object({ a: z.number() })    // об'єкт
+z.string().optional()          // string | undefined
+z.string().nullable()          // string | null
+z.string().min(1)              // непорожній рядок
+z.number().int().min(0)        // ціле, не менше 0
+```
+
+Корисні модифікатори:
+
+```ts
+const MovieSchema = z.object({
+  id: z.number().int(),
+  title: z.string().min(1),
+  year: z.number().int().min(1888),
+  rating: z.number().min(0).max(10).optional(),
+  genre: z.enum(['drama', 'comedy', 'sci-fi']),
+  tags: z.array(z.string()).default([]),
+});
+
+type Movie = z.infer<typeof MovieSchema>;
+```
+
+`.default([])` підставляє значення, якщо поле відсутнє; тип після виведення вже без `undefined`.
+
+### Вкладені схеми й композиція
+
+Схеми будуються з менших:
+
+```ts
+const EventSchema = z.object({
+  id: z.number(),
+  title: z.string(),
+  movie: MovieSchema,
+  attendees: z.array(MemberSchema),
+});
+
+// Як utility types, тільки для схем
+const CreateMemberSchema = MemberSchema.omit({ id: true });
+const MemberPatchSchema = MemberSchema.partial();
+const MemberPreviewSchema = MemberSchema.pick({ id: true, name: true });
+```
+
+`omit`, `partial`, `pick`, `extend` — аналоги utility types, але для схем. Типи теж виводяться:
+`z.infer<typeof CreateMemberSchema>` — це `Omit<Member, 'id'>`.
+
+### Discriminated union у схемах
+
+Результат API з прикладу про звуження:
+
+```ts
+const ApiResultSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('ok'), data: MemberSchema }),
+  z.object({ status: z.literal('error'), message: z.string(), code: z.number() }),
+]);
+
+type ApiResult = z.infer<typeof ApiResultSchema>;
+```
+
+Схема перевіряє форму, а виведений тип — той самий discriminated union, який ми писали руками.
+
+### Невідомі поля
+
+За замовчуванням `z.object` **відкидає** зайві поля при розборі: вони не потраплять у результат (режим `strip`).
+Це зручно: ти отримуєш лише те, що описано. Якщо треба вважати зайве поле помилкою (контрактний тест), використай
+строгий режим (`z.strictObject(...)` або `.strict()`; перевір синтаксис для своєї версії).
+
+### Коерсія й перетворення
+
+Дані із змінних оточення чи query-рядка — завжди рядки. Zod вміє перетворювати:
+
+```ts
+const EnvSchema = z.object({
+  BASE_URL: z.string().url(),
+  RETRIES: z.coerce.number().int().min(0).default(0),
+});
+```
+
+`z.coerce.number()` пробує привести значення до числа (`'3'` → `3`). Зручно для env, але для відповідей API
+обережніше: там тип має бути **саме** числом, і `'3'` — це баг контракту, який ми хочемо побачити.
+
+### Типізований `getJson` зі схемою
+
+Збираємо все разом: функція, що ходить у мережу й **перевіряє** результат.
+
+```ts
+async function getJson<S extends z.ZodType>(url: string, schema: S): Promise<z.infer<S>> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} для ${url}`);
+
+  const parsed = schema.safeParse(await res.json());
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((i) => `${i.path.join('.')}: ${i.message}`)
+      .join('; ');
+    throw new Error(`Контракт порушено для ${url}: ${details}`);
+  }
+  return parsed.data;
+}
+
+const member = await getJson('https://api.example.test/members/1', MemberSchema);
+// member: Member, і гарантовано перевірений
+```
+
+Зверни увагу: ми використали generics (`S extends z.ZodType`), `z.infer<S>` для виведення типу
+й власне повідомлення про помилку з контекстом (див. [урок про помилки](/track/t01-typescript/09-errors/)). Це готова
+основа для API-клієнта у твоєму тестовому фреймворку.
+
+Якщо компілятор не приймає точний вираз `z.infer<S>` у твоїй версії zod, відкрий документацію «Basic usage» / «Type inference»
+на zod.dev: сигнатури generic-хелперів могли змінитись.
+
+### Коли валідувати, а коли довіряти типам
+
+| Місце | Валідація |
+|---|---|
+| Відповідь стороннього API / API під тестом | Так |
+| `process.env`, конфіг-файли | Так |
+| Ввід користувача, файли, JSON | Так |
+| Виклик між твоїми функціями всередині програми | Ні, довіряй типам |
+
+Правило: **валідуй на межі, всередині довіряй типам**. Тоді «брудні» дані не проходять далі, а код
+усередині лишається простим і швидким.
+
+### Валідація в тестах: чи не подвоює вона перевірки?
+
+Схема перевіряє **форму** відповіді (є поля, типи правильні). Твоя `expect` перевіряє **значення** («статус
+`'open'`», «баланс дорівнює 100»). Вони доповнюють одна одну: перша ловить зламаний контракт, друга — зламану логіку.
+
+## Типові помилки
+
+1. **`as Type` замість схеми.** Нічого не перевіряє. Використовуй `parse`/`safeParse`.
+2. **Тип пишуть руками і окремо схему.** Вони розійдуться. Виводь `z.infer<typeof Schema>`.
+3. **`z.any()` або `z.unknown()` «щоб проходило».** Тоді схема нічого не гарантує. Описуй поля.
+4. **Забувають `.optional()` / `.nullable()`.** Валідний, але рідкісний варіант відповіді «ламає» тест. Звір схему з контрактом.
+5. **Коерсія в API-тестах.** `z.coerce` приховує, що сервер повернув рядок замість числа. Для контрактів — без коерсії.
+6. **Ковтають помилки валідації.** Показуй `path` і `message`: це і є інформація, яка ловить баг.
+
+## Документація та ресурси
+
+1. [Документація zod](https://zod.dev/) — установка, «Basic usage», розділи про `object`, `parse`/`safeParse` та виведення типів. Перевір версію, яку ставиш.
+2. [TypeScript Handbook: Narrowing](https://www.typescriptlang.org/docs/handbook/2/narrowing.html) — нагадування, чому потрібна перевірка під час виконання.
+3. [TypeScript Handbook: Typeof Type Operator](https://www.typescriptlang.org/docs/handbook/2/typeof-types.html) — `typeof Schema` у позиції типу.
+4. [MDN: Response.json()](https://developer.mozilla.org/en-US/docs/Web/API/Response/json) — що саме повертає розбір відповіді (невідомі дані).
+5. [JSONPlaceholder](https://jsonplaceholder.typicode.com/) — безкоштовний публічний API для вправ.
+
+## Практика
+
+### 🟢 Розминка: перша схема
+
+Встанови `zod`. Опиши `MemberSchema` і виведи `Member`. Перевір `parse` на коректному об'єкті й `safeParse` на двох некоректних.
+
+**Готово, коли:** коректний об'єкт повертає значення типу `Member`, а для некоректних `safeParse` повертає `success: false`
+і ти друкуєш `path` та `message` для кожної проблеми.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод не кидає помилку, а повертає результат із прапорцем?
+2. zod.dev: розділ «Basic usage», `safeParse`.
+3. `const r = MemberSchema.safeParse(x); if (!r.success) { r.error.issues }`
+
+</details>
+
+### 🟡 Основне: перевірка публічного API
+
+Опиши схему відповіді `https://jsonplaceholder.typicode.com/users/1` (хоча б `id`, `name`, `email`, вкладений `address.city`). Напиши
+`getJson(url, schema)`. Перевір на правильному URL і підміни схему на хибну (наприклад, `id: z.string()`), щоб побачити помилку контракту.
+
+**Готово, коли:** з хибною схемою функція кидає помилку, що містить URL і `path` поля (`id`); із правильною повертає об'єкт із виведеним типом.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як зробити так, щоб функція працювала з будь-якою схемою і повертала відповідний тип?
+2. [Урок про generics](/track/t01-typescript/05-generics/); zod.dev: «Type inference».
+3. `async function getJson<S extends z.ZodType>(url: string, schema: S): Promise<z.infer<S>>`
+
+</details>
+
+### 🟡 Основне: похідні схеми
+
+З `MemberSchema` отримай `CreateMemberSchema` (`omit`), `MemberPatchSchema` (`partial`) і `MemberPreviewSchema` (`pick`).
+Виведи типи й порівняй їх із відповідними utility types з [шостого уроку](/track/t01-typescript/06-utility-types/).
+
+**Готово, коли:** наведення курсора на виведені типи показує очікувані форми, а некоректні дані відхиляються кожною зі схем.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод схеми прибирає поле?
+2. zod.dev: методи `pick`, `omit`, `partial`, `extend` об'єктної схеми.
+3. `MemberSchema.omit({ id: true })`
+
+</details>
+
+### 🔴 Виклик: схеми для discriminated union і env
+
+1. Опиши `ApiResultSchema` через `z.discriminatedUnion` (варіанти `ok` / `error`) і розбери три тестові відповіді.
+2. Опиши `EnvSchema` (`BASE_URL` — URL, `RETRIES` — ціле з `coerce` і значенням за замовчуванням) і розбери об'єкт-імітацію `process.env`.
+3. Напиши `loadEnv(source: Record<string, string | undefined>)`, що кидає **одну** помилку з усіма проблемами одразу.
+
+**Готово, коли:** некоректний env дає одну помилку з переліком усіх полів, що не пройшли; коректний повертає типізований об'єкт.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як зібрати всі `issues` в один текст?
+2. zod.dev: `discriminatedUnion`, `coerce`, `default`; MDN: `Array.prototype.map`, `join`.
+3. Для кожної проблеми зроби рядок із `path` і `message`, а потім з'єднай рядки через `join('; ')`.
+
+</details>
+
+### У портфоліо
+
+- `src/utils/parse.ts` (або `src/api/http.ts`) із функцією `getJson(url, schema)` або `parseWith(schema, data)`.
+- `src/schemas/club.ts` зі схемами `Member`, `Movie`, `ClubEvent` і виведеними типами.
+- Вимога репозиторію: типи доменних сутностей **виводяться** зі схем, а не дублюються руками.
+
+## Самоперевірка
+
+<details>
+<summary>Чому `as Member` не захищає від поганої відповіді API?</summary>
+
+Бо типи стираються після компіляції, а `as` лише наказує компілятору повірити. Під час виконання нічого не перевіряється.
+
+</details>
+
+<details>
+<summary>Що робить `z.infer<typeof Schema>`?</summary>
+
+Виводить TypeScript-тип зі схеми, тож тип і перевірка завжди узгоджені.
+
+</details>
+
+<details>
+<summary>`parse` чи `safeParse`?</summary>
+
+`parse` кидає помилку (дані мають бути правильні); `safeParse` повертає результат із `success` для очікуваної невідповідності.
+
+</details>
+
+<details>
+<summary>Що таке «межа системи» і чому валідуємо саме там?</summary>
+
+Місце, де дані заходять у програму (мережа, файли, env, ввід). Усередині довіряємо типам, на вході перевіряємо.
+
+</details>
+
+<details>
+<summary>Чому `z.coerce` небезпечний для API-тестів?</summary>
+
+Приховує розбіжність контракту: рядок `'3'` мовчки стане числом `3`, і баг сервера лишиться непоміченим.
+
+</details>
+
+<details>
+<summary>Чим схема-перевірка відрізняється від `expect`?</summary>
+
+Схема перевіряє форму й типи; `expect` — конкретні значення й бізнес-логіку. Вони доповнюють одна одну.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чому TS недостатньо для даних із мережі?** Типи стираються; дані ззовні можуть не відповідати очікуваному, тому
+   потрібна валідація під час виконання.
+2. **Що таке schema-first підхід?** Описуємо схему й виводимо з неї тип; одне джерело правди.
+3. **`parse` проти `safeParse`?** Перший кидає помилку, другий повертає discriminated union (`success`).
+4. **Де валідувати?** На межах системи: відповіді API, env, файли, ввід; усередині довіряти типам.
+5. **Як схема допомагає в API-тестах?** Перевіряє контракт кожної відповіді (форма, типи) і швидко
+   показує, яке саме поле зламалось.
+6. **З пасткою: «Ми використовуємо zod, тож `as` у коді більше не потрібен»? Чи так?** Не зовсім: на межі
+   `as` справді стає зайвим, але валідація не охоплює все. Крім того, погано написана схема (`z.any()`, зайві
+   `optional`) нічого не гарантує, тож схему теж треба переглядати.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Why isn't TypeScript enough for network data?** Types are erased; external data may not match
+   expectations, so you need runtime validation.
+2. **What is the schema-first approach?** Define a schema and derive the type from it: a single source of truth.
+3. **`parse` vs `safeParse`?** The first throws; the second returns a discriminated union (`success`).
+4. **Where should you validate?** At system boundaries: API responses, env, files, user input. Trust types inside.
+5. **How does a schema help API tests?** It checks the contract of every response (shape, types) and pinpoints
+   the broken field.
+6. **Trap: "We use zod, so we never need `as` any more." True?** Not entirely: at the boundary `as` becomes
+   unnecessary, but validation doesn't cover everything. And a sloppy schema (`z.any()`, needless
+   `optional`) guarantees nothing, so schemas need review too.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Запис |
+|---|---|
+| Встановити | `npm install zod` |
+| Схема об'єкта | `z.object({ id: z.number(), name: z.string() })` |
+| Тип зі схеми | `type T = z.infer<typeof Schema>` |
+| Кине помилку | `Schema.parse(data)` |
+| Без кидання | `const r = Schema.safeParse(data); if (r.success) r.data` |
+| Список проблем | `r.error.issues` (`path`, `message`) |
+| Необов'язкове / null | `.optional()` / `.nullable()` |
+| Масив / enum | `z.array(S)` / `z.enum(['a', 'b'])` |
+| Похідні схеми | `.pick({...})`, `.omit({...})`, `.partial()` |
+| Union за міткою | `z.discriminatedUnion('status', [...])` |
+| Рядок → число (env) | `z.coerce.number()` |
+
+**Золоті правила**
+
+1. Валідуй на межі, всередині довіряй типам.
+2. Тип виводиться зі схеми, а не дублюється руками.
+3. У повідомленні про помилку завжди `path` і `message`.
+
+<LessonProgress module="t01-typescript" lesson="11-runtime-validation" />

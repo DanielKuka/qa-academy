@@ -1,0 +1,378 @@
+---
+title: "Providers і dependency injection"
+description: "Зрозумієш, що таке provider і dependency injection, чому Nest не використовує new, і як це робить код тестованим."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Controllers і маршрутизація](/track/t05-nestjs/02-controllers/) · [Об'єкти: interface і type](/track/t01-typescript/03-objects-interfaces/) · [Класи і this](/modules/01-javascript/14-classes/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Ти хочеш протестувати логіку голосування: «учасник не може проголосувати двічі на одній події».
+Якщо сервіс усередині сам створює підключення до бази через `new`, то перевірити це можна тільки з
+реальною БД: повільно, нестабільно, з бруду в даних. Якщо ж залежності **передаються ззовні**, у
+unit-тесті ти підставляєш «фальшиву» базу й перевіряєш правило за мілісекунди.
+
+Другий приклад: у CI тест на надсилання листа не повинен реально слати пошту. Інженер, що розуміє DI,
+замінює поштовий провайдер заглушкою — і тест стабільний. Інженер, що не розуміє, пише флейкові тести або
+мокає глобальні модулі хитрими способами.
+
+Dependency injection (DI) — це не «модне слово», а механізм, що робить код придатним до тестування.
+Саме тому цей урок один з найважливіших для SDET.
+
+## Концепція
+
+### Проблема: клас сам створює свої залежності
+
+```ts
+class VotesService {
+  private readonly repo = new VotesRepository(); // жорстко «прибито»
+
+  vote(memberId: number, movieId: number) {
+    return this.repo.save({ memberId, movieId });
+  }
+}
+```
+
+Щоб замінити `VotesRepository` на фальшивий у тесті, треба переписувати клас. Класи **зчеплені**.
+
+### Рішення: попросити залежність у конструкторі
+
+```ts
+class VotesService {
+  constructor(private readonly repo: VotesRepository) {}
+
+  vote(memberId: number, movieId: number) {
+    return this.repo.save({ memberId, movieId });
+  }
+}
+```
+
+Тепер хто створює `VotesService`, той і вирішує, який `repo` дати. У проді — справжній, у тесті — заглушку.
+Це і є **dependency injection** (впровадження залежностей): клас не створює залежності, а отримує їх.
+
+Додаткова вигода: сервіс не знає, звідки береться `repo`, і не залежить від способу його створення.
+
+### Що робить Nest: контейнер DI
+
+Вручну збирати ланцюжок `new A(new B(new C()))` незручно. Nest має **IoC-контейнер** (Inversion of Control):
+ти лише позначаєш, що клас — provider, а Nest сам створює екземпляри й передає їх у конструктори.
+
+```ts
+import { Injectable } from '@nestjs/common';
+
+@Injectable()
+export class EventsService {
+  private events = [{ id: 1, title: 'Вечір Кубрика' }];
+
+  findAll() {
+    return this.events;
+  }
+}
+```
+
+`@Injectable()` каже: «цей клас можна створювати й впроваджувати через контейнер». Провайдером може бути
+сервіс, репозиторій, фабрика, хелпер.
+
+Щоб контролер отримав сервіс:
+
+```ts
+@Controller('events')
+export class EventsController {
+  constructor(private readonly eventsService: EventsService) {}
+
+  @Get()
+  findAll() {
+    return this.eventsService.findAll();
+  }
+}
+```
+
+Nest читає **тип параметра конструктора** (`EventsService`) і знає, який провайдер підставити. Жодного `new`.
+
+Щоб це працювало, `EventsService` має бути зареєстрований у модулі:
+
+```ts
+@Module({
+  controllers: [EventsController],
+  providers: [EventsService],
+})
+export class EventsModule {}
+```
+
+Реєстрація в `providers` — це «запис у контейнері». Модулі детально — в уроці 4.
+
+### Часті помилки реєстрації: розбір повідомлення
+
+Якщо ти забув додати сервіс у `providers`, при старті побачиш помилку на кшталт
+`Nest can't resolve dependencies of the EventsController (?)`. Вона каже: у конструкторі контролера
+є залежність, для якої немає провайдера. Читай її уважно: Nest називає клас і позицію аргументу.
+
+### Область життя: scope
+
+За замовчуванням провайдер — **singleton**: один екземпляр на весь застосунок. Він створюється при
+старті й живе, доки працює процес.
+
+```ts
+@Injectable()
+export class EventsService {
+  private calls = 0; // спільний для всіх запитів!
+  hit() { return ++this.calls; }
+}
+```
+
+Це має наслідок для тестування: **стан у полі сервісу живе між запитами**. Якщо ти колись збережеш щось
+у `private events = []`, дані з одного запиту будуть видні в наступному (і в наступному тесті, якщо
+застосунок не перестворювати). Інші області (request-scoped, transient) існують, але вимагають
+обережності; про них — у документації [Injection scopes](https://docs.nestjs.com/fundamentals/injection-scopes).
+
+### Власні токени: `@Inject` і `useValue`/`useClass`/`useFactory`
+
+Іноді залежність — не клас, а значення чи інтерфейс (інтерфейси зникають у runtime, тож за типом їх
+не знайти). Тоді використовують **токен**:
+
+```ts
+export const CLOCK = 'CLOCK';
+
+export interface Clock {
+  now(): Date;
+}
+
+@Module({
+  providers: [
+    EventsService,
+    { provide: CLOCK, useValue: { now: () => new Date() } },
+  ],
+})
+export class EventsModule {}
+```
+
+```ts
+@Injectable()
+export class EventsService {
+  constructor(@Inject(CLOCK) private readonly clock: Clock) {}
+
+  isPast(startsAt: Date) {
+    return startsAt < this.clock.now();
+  }
+}
+```
+
+Навіщо? Щоб у тесті підставити годинник із фіксованою датою й перевірити «подія в минулому» без
+очікування чи залежності від реального часу. Це прямий шлях до **детермінованих** тестів.
+
+Варіанти реєстрації (деталі й актуальний синтаксис — в [Custom providers](https://docs.nestjs.com/fundamentals/custom-providers)):
+
+| Форма | Коли |
+|---|---|
+| `useClass` | підмінити реалізацію іншим класом |
+| `useValue` | готове значення чи фейк |
+| `useFactory` | зібрати залежність функцією (можна з власними залежностями) |
+| `useExisting` | псевдонім до іншого провайдера |
+
+### Ланцюжок залежностей
+
+Сервіси можуть залежати від інших сервісів:
+
+```ts
+@Injectable()
+export class VotesService {
+  constructor(
+    private readonly events: EventsService,
+    private readonly members: MembersService,
+  ) {}
+}
+```
+
+Nest будує граф залежностей сам. Якщо `A` залежить від `B`, а `B` від `A` — це **циклічна залежність**,
+яку Nest не зможе розв'язати без спеціальних хитрощів. Це майже завжди ознака поганої декомпозиції:
+перенеси спільну логіку в третій провайдер.
+
+### Подивимося на тестованість
+
+Unit-тест із фейком (без Nest, просто руками — щоб побачити суть):
+
+```ts
+const fakeRepo = { save: (x: unknown) => ({ id: 1, ...(x as object) }) };
+const service = new VotesService(fakeRepo as unknown as VotesRepository);
+
+const saved = service.vote(1, 10);
+// перевіряємо правило без БД
+```
+
+У Nest те саме робить `Test.createTestingModule` із `overrideProvider` (урок 11). Ідея однакова:
+**залежність можна підмінити, бо її не створюють усередині класу**.
+
+## Типові помилки
+
+1. **Забути `@Injectable()` або реєстрацію в `providers`.** Помилка «can't resolve dependencies». Читай, який
+   клас і який аргумент Nest не зміг знайти.
+2. **Створювати сервіс через `new` у контролері.** Контейнер про такий екземпляр не знає; залежності цього
+   сервісу не підставляться, а підмінити його в тесті не вийде.
+3. **Зберігати стан у полі singleton-сервісу.** Дані «протікають» між запитами й тестами. Стан має жити в БД.
+4. **Використовувати інтерфейс як токен.** Інтерфейси зникають у runtime; потрібен клас або рядковий/символьний токен з `@Inject`.
+5. **Циклічні залежності.** Сервіси залежать один від одного. Виділи спільну частину в третій провайдер.
+6. **Залежати від глобальних речей** (`Date.now()`, `Math.random()`, `process.env`) усередині логіки. Це
+   робить тести недетермінованими. Загорни їх у провайдер (годинник, генератор id, конфіг).
+
+## Документація та ресурси
+
+- [Nest: Providers](https://docs.nestjs.com/providers) — `@Injectable`, DI, реєстрація; прочитай повністю.
+- [Nest: Custom providers](https://docs.nestjs.com/fundamentals/custom-providers) — токени, `useValue`/`useClass`/`useFactory`; перевір актуальний синтаксис для своєї версії.
+- [Nest: Injection scopes](https://docs.nestjs.com/fundamentals/injection-scopes) — singleton, request, transient.
+- [Nest: Circular dependency](https://docs.nestjs.com/fundamentals/circular-dependency) — чому це проблема й чим лікувати.
+- [uk.javascript.info: Класи](https://uk.javascript.info/classes) — конструктори й поля класів, якщо щось незрозуміло.
+
+## Практика
+
+Працюй у `apps/api` портфоліо ([Портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: перший сервіс
+
+Створи `EventsService` з масивом подій у пам'яті та методами `findAll`, `findOne`. Прибери масив із контролера (з уроку 2), контролер
+викликає сервіс через конструктор.
+
+**Критерій готовності:** маршрути працюють як раніше; у контролері немає масиву даних і немає `new`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме Nest читає в конструкторі, щоб зрозуміти, що підставити?
+2. Розділ «Dependency injection» у Providers.
+3. `constructor(private readonly eventsService: EventsService) {}` і `providers: [EventsService]` у модулі.
+
+</details>
+
+### 🟡 Основне: годинник як залежність
+
+Створи токен `CLOCK` і провайдер із `now()`. У `EventsService` додай метод `isPast(id)`, що порівнює дату події з `clock.now()`.
+Додай ендпоінт `GET /events/:id/is-past`.
+
+**Критерій готовності:** змінивши реалізацію годинника на фіксовану дату (тимчасово в модулі), ти отримуєш
+передбачувану відповідь незалежно від реального часу.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чим токен відрізняється від класу в конструкторі?
+2. Custom providers: `useValue` і `@Inject`.
+3. `{ provide: CLOCK, useValue: { now: () => new Date('2030-01-01T00:00:00Z') } }`
+
+</details>
+
+### 🟡 Основне: помилка на власні очі
+
+Навмисно прибери `EventsService` із `providers`, запусти застосунок і прочитай помилку. Запиши в `README` 2–3 речення:
+що сказала помилка, як ти знайшов причину.
+
+**Критерій готовності:** ти можеш за повідомленням назвати клас і аргумент, що не вирішилися, і виправити.
+
+### 🔴 Виклик: ручний unit-тест без Nest
+
+Напиши (поки без Jest-інфраструктури Nest, просто в TS-файлі й запуском через `ts-node`/`tsx` або в тесті Jest)
+перевірку `VotesService`: створи його вручну з фейковими залежностями й переконайся, що повторний голос
+того ж учасника на ту саму подію відхиляється. Для цього зроби `VotesService` із залежністю-репозиторієм, який
+вмієш підмінити.
+
+**Критерій готовності:** тест проходить без БД і без піднімання HTTP; зміна фейка (повертає «голос уже є» чи ні) змінює результат.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод репозиторія потрібен, щоб дізнатися, чи голос уже існує?
+2. Якщо під рукою немає Jest у проєкті, Nest уже налаштував його: файли `*.spec.ts`.
+3. Скелет: `const repo = { exists: () => true }; expect(() => service.vote(1, 1, 1)).toThrow();`
+
+</details>
+
+### У портфоліо
+
+- `EventsService` + `EventsController`, що використовує його через DI.
+- Токен `CLOCK` (або інша підміна залежності) як приклад «детермінованої» залежності.
+
+## Самоперевірка
+
+<details>
+<summary>Що таке dependency injection одним реченням?</summary>
+
+Клас не створює свої залежності, а отримує їх ззовні (через конструктор), тому їх можна підмінити.
+
+</details>
+
+<details>
+<summary>Навіщо `@Injectable()` і запис у `providers`?</summary>
+
+Перше позначає клас як придатний до впровадження, друге реєструє його в контейнері модуля. Без запису Nest не знає, як створити залежність.
+
+</details>
+
+<details>
+<summary>Що означає, що провайдер за замовчуванням singleton, і чим це небезпечно?</summary>
+
+Є один екземпляр на застосунок. Стан у його полях живе між запитами й тестами, тож дані можуть «протікати».
+
+</details>
+
+<details>
+<summary>Коли потрібен `@Inject` із токеном?</summary>
+
+Коли залежність — не клас (інтерфейс, значення, конфіг). Інтерфейси не існують у runtime, тому тип не може бути ключем.
+
+</details>
+
+<details>
+<summary>Чому код із `Date.now()` усередині логіки складно тестувати?</summary>
+
+Результат залежить від поточного часу. Загорни час у провайдер-годинник і підставляй фіксований у тесті.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Що таке dependency injection і яку проблему він розв'язує?
+2. Як Nest визначає, яку залежність передати в конструктор?
+3. Чим `useClass`, `useValue` і `useFactory` відрізняються?
+4. Які наслідки того, що провайдери за замовчуванням singleton?
+5. Як DI допомагає писати unit-тести?
+6. **З пасткою.** Чи можна використати `interface` як ключ провайдера? Чому?
+   (Ні: інтерфейси стираються при компіляції, потрібен токен.)
+
+</TabItem>
+<TabItem label="English">
+
+1. What is dependency injection and what problem does it solve?
+2. How does Nest decide which dependency to inject into a constructor?
+3. What is the difference between `useClass`, `useValue` and `useFactory`?
+4. What are the consequences of providers being singletons by default?
+5. How does DI make unit testing easier?
+6. **Trap.** Can you use an `interface` as a provider key? Why not?
+   (No — interfaces are erased at compile time; you need a token.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як |
+|---|---|
+| Зробити провайдер | `@Injectable() export class X {}` |
+| Зареєструвати | `providers: [X]` у `@Module` |
+| Отримати залежність | `constructor(private readonly x: X) {}` |
+| Токен-залежність | `@Inject(TOKEN)` + `{ provide: TOKEN, useValue: ... }` |
+| Підмінити в тесті | `overrideProvider(X).useValue(fake)` (урок 11) |
+
+**Золоті правила**
+
+1. Не роби `new` для сервісів у застосунку: проси їх у конструкторі.
+2. Стан зберігай у БД, а не в полях singleton-сервісу.
+3. Усе недетерміноване (час, випадкове) обгортай провайдером.
+
+<LessonProgress module="t05-nestjs" lesson="03-providers-di" />

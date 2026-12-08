@@ -1,0 +1,474 @@
+---
+title: "Метрики: Prometheus і Grafana"
+description: "Ти додаєш метрики в API, збираєш їх Prometheus, дивишся в Grafana й читаєш по них стан системи та якість."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Логування](/track/t12-architecture/05-logging/) · [Docker Compose](/track/t08-docker/) · [k6](/track/t10-performance-k6/).
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+Після релізу «щось повільно». Логи не допомагають: 200 тисяч рядків, усі `info`. Питання, на які мають відповісти
+**метрики**: скільки запитів на секунду? Яка частка помилок? Який p95 часу відповіді вчора й сьогодні? Скільки
+задач у черзі й чи зростає це число?
+
+Перший сценарій: нічний k6-тест показує, що p95 виріс удвічі, але **де саме**? Метрики зі сторони сервера
+дають відповідь: затримка в БД чи в черзі.
+
+Другий: черга «тихо» зростає, поки не заповнить Redis. Алерт на глибину черги спрацював би за годину до
+відмови. Метрики — це очі, які бачать тренд, а не окрему подію.
+
+## Концепція
+
+### Логи, метрики, трейси: хто для чого
+
+| | Що це | Відповідає на питання | Розмір |
+|---|---|---|---|
+| **Логи** | Окремі події з деталями | Що саме сталося в цьому запиті? | Великий |
+| **Метрики** | Числа в часі | Як поводиться система в цілому? | Малий |
+| **Трейси** | Шлях одного запиту через сервіси | Де саме він гальмував? | Середній |
+
+Разом їх називають **спостережуваністю (observability)** — здатністю зрозуміти внутрішній стан системи за її
+зовнішніми сигналами. Метрики — перший сигнал «щось не так», логи й трейси — для розбору «що саме».
+
+### Типи метрик Prometheus
+
+**Prometheus** — система збору метрик і зберігання їх як часових рядів. Вона сама **опитує (scrape)** ендпоінт
+`/metrics` твого застосунку з заданим інтервалом (модель pull).
+
+| Тип | Що це | Приклад |
+|---|---|---|
+| **Counter** | Число, що тільки зростає (скидається при перезапуску) | `http_requests_total` |
+| **Gauge** | Число, що йде вгору й вниз | `queue_waiting_jobs`, використання пам'яті |
+| **Histogram** | Розподіл значень по «кошиках» (buckets) | `http_request_duration_seconds` |
+
+Формат `/metrics` — простий текст:
+
+```text
+# HELP http_requests_total Total HTTP requests
+# TYPE http_requests_total counter
+http_requests_total{method="POST",route="/votes",status="201"} 42
+http_requests_total{method="POST",route="/votes",status="500"} 3
+```
+
+Частини в `{...}` називаються **мітками (labels)**: вони розрізають метрику на окремі часові ряди.
+
+### Що вимірювати: RED і USE
+
+Не знаєш, з чого почати, — візьми готові набори.
+
+**RED** — для сервісів, що обробляють запити:
+
+- **R**ate — скільки запитів на секунду;
+- **E**rrors — частка помилок;
+- **D**uration — час відповіді (p50, p95, p99).
+
+**USE** — для ресурсів (БД, пам'ять, черга):
+
+- **U**tilization — наскільки зайнято;
+- **S**aturation — чи накопичується черга очікування;
+- **E**rrors — кількість помилок.
+
+Для нашого `apps/api`: RED для HTTP, а для черги — глибина (`waiting`) й кількість `failed`.
+
+### Метрики в застосунку: prom-client
+
+Бібліотека `prom-client` (`npm install prom-client`) створює метрики й віддає їх у форматі Prometheus.
+
+```ts
+import { Registry, Counter, Histogram, Gauge, collectDefaultMetrics } from 'prom-client';
+
+export const register = new Registry();
+collectDefaultMetrics({ register });   // CPU, пам'ять, event loop lag, тощо
+
+export const httpRequests = new Counter({
+  name: 'http_requests_total',
+  help: 'Total HTTP requests',
+  labelNames: ['method', 'route', 'status'],
+  registers: [register],
+});
+
+export const httpDuration = new Histogram({
+  name: 'http_request_duration_seconds',
+  help: 'HTTP request duration in seconds',
+  labelNames: ['method', 'route'],
+  buckets: [0.01, 0.05, 0.1, 0.3, 1, 3],    // межі «кошиків» у секундах
+  registers: [register],
+});
+
+export const queueWaiting = new Gauge({
+  name: 'notifications_queue_waiting_jobs',
+  help: 'Jobs waiting in the notifications queue',
+  registers: [register],
+  async collect() {                          // викликається при кожному scrape
+    this.set(await notificationsQueue.getWaitingCount());
+  },
+});
+```
+
+Middleware, що рахує запити й час:
+
+```ts
+import type { Request, Response, NextFunction } from 'express';
+
+export function metricsMiddleware(req: Request, res: Response, next: NextFunction) {
+  const stop = httpDuration.startTimer();
+  res.on('finish', () => {
+    const route = req.route?.path ?? 'unknown';          // шаблон маршруту, а не реальний URL!
+    httpRequests.inc({ method: req.method, route, status: String(res.statusCode) });
+    stop({ method: req.method, route });
+  });
+  next();
+}
+```
+
+Ендпоінт для Prometheus:
+
+```ts
+app.get('/metrics', async (_req, res) => {
+  res.set('Content-Type', register.contentType);
+  res.end(await register.metrics());
+});
+```
+
+<Aside type="caution" title="Кардинальність міток">
+Кожна унікальна комбінація міток — окремий часовий ряд. Якщо в мітку `route` потрапляє `/events/123`,
+`/events/124` тощо — рядів безліч, і Prometheus «захлинеться». Мітка має мати **обмежену** множину значень:
+шаблон `/events/:id`, але не сам id. Ніколи не став у мітки `userId`, email, `correlationId`.
+</Aside>
+
+### Prometheus і Grafana в docker-compose
+
+Додай до `docker-compose.yml` портфоліо (сервіс `api` у тебе вже є з [Т08](/track/t08-docker/)):
+
+```yaml
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3001:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"        # лише для локальної розробки!
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+    volumes:
+      - ./observability/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+```
+
+`observability/prometheus.yml`:
+
+```yaml
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ["api:3000"]    # ім'я сервісу з compose і його внутрішній порт
+```
+
+`observability/grafana-datasources.yml`:
+
+```yaml
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+```
+
+Запуск і перевірка:
+
+```sh
+docker compose up -d api prometheus grafana
+# Prometheus: http://localhost:9090  -> Status -> Targets: api має бути UP
+# Grafana:    http://localhost:3001
+```
+
+<Aside type="note" title="Версії">
+Образи й параметри Grafana змінюються між версіями. Якщо щось не працює, звір з офіційною документацією
+Prometheus і Grafana (посилання нижче) для твоєї версії.
+</Aside>
+
+### PromQL: мінімум, що потрібен QA
+
+**PromQL** — мова запитів Prometheus. Вводь запити на сторінці Prometheus (`Graph`) або в панелі Grafana.
+
+| Питання | Запит |
+|---|---|
+| Запитів на секунду | `sum(rate(http_requests_total[1m]))` |
+| Помилок (5xx) на секунду | `sum(rate(http_requests_total{status=~"5.."}[1m]))` |
+| Частка помилок | `sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))` |
+| p95 часу відповіді | `histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))` |
+| Глибина черги | `notifications_queue_waiting_jobs` |
+
+Пояснення: `rate(x[1m])` — швидкість зростання лічильника за хвилину (лічильник сам по собі лише росте, тому
+дивимось на швидкість); `histogram_quantile` обчислює перцентиль із «кошиків» гістограми.
+
+**Перцентиль (p95)** — значення, нижче якого лежать 95 % вимірів. Середнє приховує повільні запити, p95/p99 їх показують.
+Це та сама логіка, що у thresholds k6 з [Т10](/track/t10-performance-k6/).
+
+### Алерти: коли метрика стає сигналом
+
+**Алерт (alert)** — правило «якщо метрика в поганому стані певний час, повідом». Приклади:
+
+- частка 5xx > 2 % протягом 5 хвилин;
+- p95 > 1 с протягом 10 хвилин;
+- глибина черги росте й > 1000 понад 15 хвилин;
+- `failed`-задач більше 0 за годину.
+
+Для QA важливо: алерт має бути **змістовним** (спрацьовує на реальній проблемі) і **діяльним** (відомо, що робити).
+Алерти, що спрацьовують щодня, ігнорують. Синтаксис правил — у документації Prometheus (розділ Alerting rules);
+для портфоліо достатньо описати їх у `docs/architecture.md` і, за бажання, налаштувати панель Grafana.
+
+### Як QA використовує метрики
+
+1. **Під час навантажувальних тестів:** запускаєш k6 і дивишся на сервері RED + глибину черги, а не лише на
+   звіт клієнта.
+2. **Перевірка тестованої поведінки:** після сценарію лічильник збільшився на очікуване число.
+3. **Виявлення регресій:** порівняння p95 до й після змін.
+4. **Тест самого моніторингу:** чи справді метрика збільшується при помилці? Метрика, що не змінюється, —
+   найгірша: вона створює хибну впевненість.
+
+Тест метрик у коді:
+
+```ts
+import { test, expect } from '@playwright/test';
+
+async function counterValue(request: import('@playwright/test').APIRequestContext, line: string): Promise<number> {
+  const text = await (await request.get('/metrics')).text();
+  const found = text.split('\n').find((l) => l.startsWith(line));
+  return found ? Number(found.split(' ').pop()) : 0;
+}
+
+test('помилковий запит збільшує лічильник 404', async ({ request }) => {
+  const series = 'http_requests_total{method="GET",route="/events/:id",status="404"}';
+  const before = await counterValue(request, series);
+
+  await request.get('/events/00000000-0000-0000-0000-000000000000');
+
+  const after = await counterValue(request, series);
+  expect(after - before, 'лічильник 404 має зрости рівно на 1').toBe(1);
+});
+```
+
+(Порядок міток у виводі може відрізнятися — перевір, як виглядає твій `/metrics`.) Тест порівнює **різницю**,
+а не абсолютне значення: інші тести теж роблять запити.
+
+## Типові помилки
+
+1. **Мітки з високою кардинальністю (id, email).** Вибухає кількість рядів. Правильно: шаблон маршруту, обмежений
+   набір значень.
+2. **Дивитись на середнє, а не на перцентилі.** Середнє ховає хвіст повільних запитів. Правильно: p95/p99.
+3. **Рахувати `rate` по Gauge або забувати `rate` на Counter.** Лічильник сам по собі росте без кінця.
+   Правильно: `rate()`/`increase()` для counter.
+4. **Метрики, які не перевірені.** Помилка в instrumentation: лічильник завжди 0. Правильно: тест, що викликає
+   подію й перевіряє зміну метрики.
+5. **Алерти без тями.** Спрацьовують щодня й ігноруються. Правильно: поріг із даних, опис дії.
+6. **Відкритий `/metrics` у проді.** Витік внутрішньої інформації. Правильно: закрити мережево чи автентифікацією.
+7. **Абсолютні значення в тестах.** Тест падає від паралельних запитів. Правильно: порівнювати зміну «до/після».
+
+## Документація та ресурси
+
+- [Prometheus: Overview](https://prometheus.io/docs/introduction/overview/) — модель pull, типи метрик, архітектура.
+- [Prometheus: Querying basics](https://prometheus.io/docs/prometheus/latest/querying/basics/) — основи PromQL; далі `rate` і `histogram_quantile` у розділі functions.
+- [prom-client (GitHub)](https://github.com/siimon/prom-client) — README: Counter, Gauge, Histogram, `collectDefaultMetrics`.
+- [Grafana: документація](https://grafana.com/docs/grafana/latest/) — розділи про dashboards і provisioning (перевір актуальний синтаксис для своєї версії).
+- [Google SRE Book: Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/) — «чотири золоті сигнали»: latency, traffic, errors, saturation.
+
+## Практика
+
+### 🟢 Розминка: /metrics
+
+Додай `prom-client` і ендпоінт `/metrics`; відкрий його в браузері або `curl`.
+
+**Критерій готовності:** у відповіді є дефолтні метрики (`process_cpu_...`, `nodejs_eventloop_lag...`) і заголовок
+`Content-Type` у форматі Prometheus.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод реєстру повертає текст метрик?
+2. Подивись у README `prom-client` розділ про `register.metrics()`.
+3. `res.set('Content-Type', register.contentType); res.end(await register.metrics());`
+
+</details>
+
+### 🟡 Основне 1: RED для API
+
+Додай `http_requests_total` і `http_request_duration_seconds` із middleware, а також `Gauge` глибини черги
+сповіщень. Підніми Prometheus і Grafana за конфігурацією з уроку.
+
+**Критерій готовності:** на сторінці Prometheus **Status -> Targets** `api` має стан UP; запит
+`sum(rate(http_requests_total[1m]))` показує ненульове значення після кількох запитів до API.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який хост має бути в `targets`: `localhost` чи ім'я сервісу compose?
+2. Згадай мережу compose з [Т08](/track/t08-docker/): контейнери бачать один одного за іменами сервісів.
+3. Якщо target DOWN, перевір `docker compose logs prometheus` і чи відкриває API `/metrics` на порту `3000`.
+
+</details>
+
+### 🟡 Основне 2: панель Grafana
+
+Створи dashboard з чотирьох панелей: RPS, частка помилок, p95, глибина черги. Експортуй JSON
+(`Share -> Export`) і збережи в `observability/dashboards/api.json`.
+
+**Критерій готовності:** під час 1-хвилинного k6-прогону (`perf/` з Т10) бачиш зміну всіх панелей; JSON-файл у репозиторії.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які запити PromQL із таблиці уроку відповідають кожній панелі?
+2. Подивись у документації Grafana, як створити панель із джерелом Prometheus.
+3. Для p95 використовуй `histogram_quantile(0.95, sum by (le) (rate(..._bucket[5m])))`.
+
+</details>
+
+### 🟡 Основне 3: тест метрик
+
+Напиши тест, що перевіряє: (а) запит із 404 збільшує відповідний лічильник на 1; (б) постановка задачі й обробка
+змінюють метрику черги так, як очікуєш.
+
+**Критерій готовності:** тест зелений при повторному запуску й при паралельному виконанні (бо порівнює різницю).
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому абсолютне значення лічильника ненадійне в тестах?
+2. Подивись, як виглядає точний рядок серії у твоєму `/metrics`.
+3. `before` -> дія -> `after`; `expect(after - before).toBe(1)`.
+
+</details>
+
+### 🔴 Виклик: помилка, яку видно лише в метриках
+
+Внеси в обробник навмисну повільність (затримка 300 мс на 10 % запитів). Запусти k6-навантаження й знайди
+проблему **лише за метриками**: по p95 і p99, а не по середньому. Додай alert-правило (описом чи в конфігу Prometheus)
+для p95 > 0.5 с.
+
+**Критерій готовності:** у нотатці — скріншот чи опис панелі, де p95 виріс, а середнє майже не змінилось;
+сформульоване правило алерта з порогом і вікном.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому 10 % повільних запитів мало впливають на середнє, але добре видно на p95?
+2. Подивись у документації Prometheus розділ про alerting rules.
+3. Шаблон: `expr: histogram_quantile(0.95, ...) > 0.5` і `for: 5m`.
+
+</details>
+
+### У портфоліо
+
+- `observability/prometheus.yml`, `grafana-datasources.yml`, `dashboards/api.json`, сервіси в `docker-compose.yml`.
+- Метрики й `/metrics` у `apps/api`, тести метрик.
+- У `docs/architecture.md` — розділ «Метрики»: що вимірюємо (RED + черга), які алерти пропонуємо й чому.
+
+## Самоперевірка
+
+<details>
+<summary>Чим Counter відрізняється від Gauge?</summary>
+
+Counter лише зростає (скидається при перезапуску), Gauge рухається в обидва боки. Для лічильника дивимося
+`rate`, для Gauge — значення.
+
+</details>
+
+<details>
+<summary>Що таке RED?</summary>
+
+Rate, Errors, Duration: базовий набір метрик для сервісу, що обробляє запити.
+
+</details>
+
+<details>
+<summary>Чому p95 корисніший за середнє?</summary>
+
+Показує хвіст повільних запитів, які середнє приховує.
+
+</details>
+
+<details>
+<summary>Що таке кардинальність міток і чому це небезпечно?</summary>
+
+Кількість унікальних комбінацій значень міток. Висока кардинальність створює надто багато рядів і перевантажує
+Prometheus.
+
+</details>
+
+<details>
+<summary>Навіщо тестувати метрики?</summary>
+
+Метрика, що не змінюється при події, створює хибну впевненість; тест перевіряє instrumentation.
+
+</details>
+
+<details>
+<summary>Pull чи push у Prometheus?</summary>
+
+Pull: Prometheus сам опитує `/metrics` за розкладом.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чим метрики відрізняються від логів і трейсів?** Метрики — числа в часі для тренду й алертів; логи — деталі
+   подій; трейси — шлях запиту через сервіси.
+2. **Що таке RED і USE?** RED — Rate/Errors/Duration для сервісів; USE — Utilization/Saturation/Errors для ресурсів.
+3. **Що таке histogram і навіщо?** Розподіл значень по кошиках; дозволяє рахувати перцентилі.
+4. **Як за метриками знайти регресію продуктивності?** Порівняти p95/p99 до й після змін, подивитись на глибину
+   черги й насичення ресурсів.
+5. **Що таке висока кардинальність?** Забагато унікальних значень міток (id користувачів) — проблема для сховища.
+6. **З пасткою: «Середній час відповіді 120 мс, отже, усе добре».** Ні: середнє ховає хвіст; потрібні p95/p99
+   і частка помилок.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do metrics differ from logs and traces?** Metrics are numbers over time for trends and alerts; logs
+   are event details; traces show a request's path across services.
+2. **What are RED and USE?** RED: Rate/Errors/Duration for services; USE: Utilization/Saturation/Errors for resources.
+3. **What is a histogram and why use it?** A distribution across buckets; it lets you compute percentiles.
+4. **How do you find a performance regression with metrics?** Compare p95/p99 before and after a change, and check
+   queue depth and resource saturation.
+5. **What is high label cardinality?** Too many unique label values (like user ids); it overloads the storage.
+6. **Trap: "Average latency is 120 ms, so we are fine."** No: the average hides the tail; you need p95/p99 and the error rate.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Створити лічильник | `Counter` | `httpRequests.inc({ method, route, status })` |
+| Виміряти час | `Histogram.startTimer` | `const stop = h.startTimer(); stop(labels)` |
+| Поточне значення | `Gauge` | `queueWaiting.set(n)` |
+| Віддати метрики | `register.metrics()` | `GET /metrics` |
+| RPS | PromQL | `sum(rate(http_requests_total[1m]))` |
+| p95 | PromQL | `histogram_quantile(0.95, sum by (le) (rate(x_bucket[5m])))` |
+
+Золоті правила:
+
+1. Вимірюй RED + стан черги; дивись на перцентилі, не на середнє.
+2. Мітки мають обмежену множину значень.
+3. Метрики тестують різницею «до/після», а не абсолютним числом.
+
+<LessonProgress module="t12-architecture" lesson="06-metrics" />

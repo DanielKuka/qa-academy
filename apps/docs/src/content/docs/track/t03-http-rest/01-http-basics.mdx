@@ -1,0 +1,341 @@
+---
+title: "Модель HTTP: запит, відповідь, версії, TLS"
+description: "Ти читаєш сирий HTTP-запит і відповідь, розбираєш URL на частини й розумієш, що саме робить fetch у Node."
+sidebar:
+  order: 1
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [HTTP у Node: fetch, мінімальний http-сервер](/track/t02-nodejs/07-http-fetch/) · [HTTP: методи, статуси, заголовки](/modules/04-web/)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+Тест падає з `fetch failed`, а в логах більше нічого. Хто винен: DNS, сертифікат, firewall, сервер, що закрив
+з'єднання, чи твій код? Інженер, який знає, **з яких кроків складається один HTTP-виклик**, перевіряє їх по черзі
+за хвилину. Той, хто бачить у `fetch` магічну функцію, гадає годину.
+
+Ще сценарій: розробник каже «на сервері в мене приходить інший заголовок, ніж ти надсилаєш». Ти показуєш сирий запит
+(`curl -v` або власний міні-сервер, що друкує все, що отримав) — і розмова закінчується фактами.
+
+HTTP — це **текстовий протокол**. Усі API-тести, які ти писатимеш, — це складання таких текстів і перевірка
+текстів у відповідь.
+
+## Концепція
+
+### Що відбувається при одному виклику
+
+Коли ти робиш `fetch('https://api.example.test/movies?limit=5')`, під капотом виконується ланцюжок:
+
+1. **DNS** — ім'я `api.example.test` перетворюється на IP-адресу.
+2. **TCP-з'єднання** з IP і портом (для `https` це 443, для `http` — 80).
+3. **TLS-рукостискання** (лише для `https`): сервер показує сертифікат, сторони домовляються про ключі шифрування.
+4. **HTTP-запит** — клієнт надсилає текст.
+5. **HTTP-відповідь** — сервер повертає текст.
+6. З'єднання закривається або лишається для наступних запитів (**keep-alive**).
+
+Помилки на кожному кроці виглядають по-різному: `ENOTFOUND` — DNS, `ECONNREFUSED` — на порту ніхто не слухає,
+помилка сертифіката — TLS. А от **будь-яка відповідь сервера, навіть 500, — це успішний HTTP-обмін**. Для `fetch`
+це важливо: він кидає помилку тільки коли відповіді не було взагалі.
+
+### Анатомія URL
+
+```text
+https://user@api.club.test:8443/v1/events/42?status=open&limit=5#details
+└─┬──┘   └┬─┘ └────┬──────┘└┬─┘└────┬─────┘ └──────┬───────┘ └──┬──┘
+scheme userinfo   host    port    path           query       fragment
+```
+
+- **scheme** — протокол (`http`, `https`).
+- **host + port** — куди підключатись. Порт можна не писати, якщо він стандартний.
+- **path** — який ресурс.
+- **query** — пари `ключ=значення` через `&`; значення треба кодувати (percent-encoding).
+- **fragment** (`#...`) — **на сервер не відправляється**, це справа браузера.
+
+У Node не склеюй URL рядками — використовуй клас `URL`:
+
+```ts
+const url = new URL('https://api.club.test/v1/events');
+url.searchParams.set('status', 'open');
+url.searchParams.set('q', 'Кіно & піца'); // сам закодує пробіл, & та кирилицю
+
+console.log(url.toString());
+// https://api.club.test/v1/events?status=open&q=%D0%9A%D1%96%D0%BD%D0%BE+%26+%D0%BF%D1%96%D1%86%D0%B0
+console.log(url.pathname, url.searchParams.get('status')); // /v1/events open
+```
+
+### Запит (request)
+
+Запит — це три частини: **стартовий рядок**, **заголовки** (headers), порожній рядок і необов'язкове **тіло** (body).
+
+```http
+POST /v1/events HTTP/1.1
+Host: api.club.test
+Content-Type: application/json
+Accept: application/json
+Content-Length: 32
+
+{"title":"Вечір Кубрика","seats":20}
+```
+
+- Стартовий рядок: **метод**, **шлях із query**, **версія**. Методи розберемо в наступному уроці.
+- Заголовки — пари `Ім'я: значення`. Імена нечутливі до регістру. `Host` обов'язковий у HTTP/1.1.
+- Між заголовками й тілом — порожній рядок (`\r\n\r\n`). Це і є межа.
+
+### Відповідь (response)
+
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json
+Location: /v1/events/42
+Content-Length: 45
+
+{"id":42,"title":"Вечір Кубрика","seats":20}
+```
+
+Стартовий рядок відповіді: **версія**, **статус-код** (число) і **reason phrase** (текст, його ігнорують).
+Далі знову заголовки й тіло. Статус-коди — тема окремого уроку; поки запам'ятай: перша цифра — клас
+(2xx успіх, 3xx перенаправлення, 4xx помилка клієнта, 5xx помилка сервера).
+
+### Як це виглядає у `fetch`
+
+```ts
+const res = await fetch('https://httpbin.org/get?movie=solaris');
+
+console.log(res.status);                       // 200
+console.log(res.ok);                           // true для 200–299
+console.log(res.headers.get('content-type'));  // application/json
+const body = (await res.json()) as { args: Record<string, string>; url: string };
+console.log(body.args.movie);                  // solaris
+```
+
+Тіло відповіді — це **потік**, його можна прочитати **лише один раз**: `res.json()`, `res.text()`
+або `res.arrayBuffer()`. Другий виклик кине помилку. Якщо треба двічі — читай `res.clone()` до першого читання.
+
+### Версії HTTP
+
+| Версія | Ключова ідея | Що це змінює для тебе |
+|---|---|---|
+| HTTP/1.1 | Текстовий, одне з'єднання обробляє запити по черзі | Саме так виглядають приклади вище; зручно читати вручну |
+| HTTP/2 | Бінарний, багато запитів в одному з'єднанні (multiplexing), стиснення заголовків | Той самий зміст (методи, коди, заголовки), інший «дріт». Імена заголовків — у нижньому регістрі |
+| HTTP/3 | Працює поверх QUIC (UDP), швидше відновлюється при втратах | Семантика та сама |
+
+**Семантика HTTP (методи, коди, заголовки) — спільна для всіх версій.** Тому тест на `status` і `headers` не
+залежить від версії. Різниця проявляється в продуктивності та налагодженні.
+
+### HTTPS і TLS у двох словах
+
+TLS дає три речі: **шифрування** (ніхто на шляху не прочитає), **цілісність** (ніхто не підмінить) і
+**автентичність сервера** (сертифікат підтверджує, що ти говориш з тим сервером). Для тестів це означає:
+
+- на локальних і тестових стендах часто **самопідписані сертифікати** — це нормально, але вимикати перевірку
+  (`NODE_TLS_REJECT_UNAUTHORIZED=0`) можна **лише локально**, ніколи в спільному CI-конфігу;
+- «прострочений сертифікат» — це теж справжній баг стенду, а не «флейк».
+
+<Aside type="tip" title="curl — найкращий друг">
+`curl -v https://httpbin.org/get` показує все: DNS, TLS, рядки запиту (`>`) і відповіді (`<`). Якщо твій тест
+і `curl` поводяться по-різному — шукай різницю в заголовках, які додає твій код.
+</Aside>
+
+## Типові помилки
+
+1. **Вважати, що `fetch` кидає помилку на 404/500.** Він не кидає. Завжди перевіряй `res.status` або `res.ok`,
+   інакше тест «пройде» на сторінці з помилкою.
+2. **Читати тіло двічі.** `await res.json()` і потім `await res.text()` → `TypeError: Body is unusable`.
+   Читай один раз і зберігай результат у змінній.
+3. **Клеїти query рядком.** `'?q=' + text` ламається на `&`, `#`, пробілах і кирилиці. Використовуй
+   `URL` / `URLSearchParams`.
+4. **Плутати «немає відповіді» і «погана відповідь».** `ECONNREFUSED` — проблема стенду/мережі, 500 — проблема
+   логіки сервера. Це різні баги з різними власниками.
+5. **Вимкнути перевірку TLS «щоб працювало» і забути.** Така змінна в CI маскує реальні проблеми сертифікатів.
+6. **Забути таймаут.** Запит до зависшого сервера висить вічно. Додавай `signal: AbortSignal.timeout(5000)`
+   (див. [Async у Node](/track/t02-nodejs/06-async-patterns/)).
+
+## Документація та ресурси
+
+1. [MDN: An overview of HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Overview) — загальна картина, читай першою.
+2. [MDN: HTTP messages](https://developer.mozilla.org/en-US/docs/Web/HTTP/Messages) — формат запиту й відповіді.
+3. [MDN: Evolution of HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Evolution_of_HTTP) — чому з'явились HTTP/2 і HTTP/3.
+4. [MDN: Using the Fetch API](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch) — `Response`, `Headers`, тіло.
+5. [httpbin.org](https://httpbin.org/) — безкоштовний сервіс, що «відображає» твій запит назад; є сторінка з усіма ендпоінтами.
+6. [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) — первинне джерело; не читай підряд, використовуй як словник.
+
+<Aside type="note" title="Про httpbin.org">
+Публічний сервіс іноді повільний або тимчасово недоступний. Це нормальна ситуація для зовнішніх залежностей —
+і гарний привід у практиці нижче зробити **локальний міні-сервер**, який завжди під рукою.
+</Aside>
+
+## Практика
+
+Роби все в `playground/t03/` свого портфоліо-репозиторію ([портфоліо](/track/portfolio/)). Запускай через
+`node --experimental-strip-types файл.ts` (або `tsx`, якщо вже налаштував).
+
+### 🟢 Розминка: розбери URL
+
+Напиши `url-parts.ts`, що приймає URL як аргумент командного рядка й друкує `protocol`, `host`, `port`
+(або «типовий»), `pathname` і всі пари query окремим рядком кожна.
+
+**Готово, коли:** `node --experimental-strip-types url-parts.ts "https://api.club.test:8443/v1/events?status=open&q=a%26b"`
+друкує пару `q = a&b` (розкодовану).
+
+<details>
+<summary>Підказки</summary>
+
+1. Який вбудований клас розуміє URL і дає доступ до query? Подивись, що повертає `url.searchParams`.
+2. Читай [MDN: URL](https://developer.mozilla.org/en-US/docs/Web/API/URL). Аргументи командного рядка — у `process.argv`.
+3. Фрагмент: `for (const [key, value] of url.searchParams) console.log(key, '=', value);`
+
+</details>
+
+### 🟡 Основне 1: перший HTTP-чек
+
+Напиши `first-check.ts`: GET на `https://httpbin.org/get?movie=solaris` із таймаутом 5 с. Перевір: статус 200,
+`content-type` починається з `application/json`, у тілі `args.movie === 'solaris'`. Кожна перевірка друкує
+`OK` або `FAIL: що очікував / що отримав`. При будь-якому `FAIL` встанови `process.exitCode = 1`.
+
+**Готово, коли:** скрипт завершується з кодом 0; якщо змінити очікуване значення на `'stalker'`, друкує зрозумілий
+`FAIL` і код виходу 1 (`echo $?` / `echo %ERRORLEVEL%`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка властивість `Response` каже, чи статус у діапазоні 2xx? А яка дає точне число?
+2. [MDN: Response](https://developer.mozilla.org/en-US/docs/Web/API/Response), [AbortSignal.timeout()](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static).
+3. Фрагмент: `const res = await fetch(url, { signal: AbortSignal.timeout(5000) });` — решту перевірок склади сам.
+
+</details>
+
+### 🟡 Основне 2: сервер, що показує сирий запит
+
+Підніми з `node:http` локальний сервер на порту 3100: він збирає з `req` метод, шлях, версію (`req.httpVersion`),
+заголовки (`req.rawHeaders`) і тіло, друкує їх у консоль і відповідає JSON `{ "ok": true }`. Надішли йому
+`fetch` із `POST`, власним заголовком `X-Club-Trace: demo` і JSON-тілом.
+
+**Готово, коли:** у консолі сервера видно метод `POST`, твій заголовок `X-Club-Trace` і тіло. Окремо випиши, які
+заголовки `fetch` додав **сам** (підказка: `user-agent`, `accept`, `content-length`…).
+
+<details>
+<summary>Підказки</summary>
+
+1. Тіло в `node:http` приходить шматками. Подія якого типу сигналізує, що воно закінчилось?
+2. Повернись до [HTTP у Node](/track/t02-nodejs/07-http-fetch/), розділ про сервер.
+3. Фрагмент: `const chunks: Buffer[] = []; req.on('data', (c: Buffer) => chunks.push(c));` — далі `req.on('end', ...)`.
+
+</details>
+
+### 🔴 Виклик: HTTP «руками» через сокет
+
+За допомогою `node:net` підключись до свого сервера з попереднього завдання й **вручну** надішли рядок
+`GET /hello HTTP/1.1`, заголовки `Host` і `Connection: close`, порожній рядок. Надрукуй усе, що прийшло у відповідь.
+
+**Готово, коли:** ти бачиш стартовий рядок відповіді `HTTP/1.1 200 OK`, заголовки й тіло так, як вони йдуть
+по дроту. Поясни письмово (у коментарі), де в потоці закінчуються заголовки.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який символьний розділювач стоїть в кінці кожного рядка заголовків і який — після останнього?
+2. [Node.js: net](https://nodejs.org/docs/latest/api/net.html), метод `net.createConnection`.
+3. Фрагмент: `socket.write('GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');` і `socket.on('data', ...)`.
+
+</details>
+
+### У портфоліо
+
+- `playground/t03/raw-http-server.ts` — сервер, що друкує сирий запит.
+- `playground/t03/first-check.ts` — перша перевірка з кодом виходу.
+- Початок `docs/api-notes.md`: розділ «Анатомія запиту й відповіді» власними словами (5–8 рядків).
+
+## Самоперевірка
+
+<details>
+<summary>Які кроки відбуваються до того, як сервер отримає перший байт HTTP-запиту через https?</summary>
+
+DNS-розв'язання імені, TCP-з'єднання, TLS-рукостискання. Лише після цього передається HTTP-текст.
+
+</details>
+
+<details>
+<summary>`fetch` повернув відповідь зі статусом 500. Він кине помилку?</summary>
+
+Ні. Відповідь отримана, HTTP-обмін успішний. Помилка (`TypeError: fetch failed`) — лише коли відповіді немає
+(мережа, DNS, TLS, таймаут через `AbortSignal`).
+
+</details>
+
+<details>
+<summary>Що з URL не потрапляє на сервер?</summary>
+
+Фрагмент (`#...`). Його обробляє лише клієнт.
+
+</details>
+
+<details>
+<summary>Чим відрізняються HTTP/1.1 і HTTP/2 з точки зору тесту на статус і заголовки?</summary>
+
+Нічим у семантиці: методи, коди й заголовки ті самі. Різниця в способі передачі (бінарний multiplexing),
+тож проявляється в продуктивності й інструментах налагодження.
+
+</details>
+
+<details>
+<summary>Чому не варто вимикати перевірку TLS-сертифікатів у CI?</summary>
+
+Бо це приховує справжні проблеми (прострочений або неправильний сертифікат) і привчає ігнорувати попередження.
+Допустимо лише локально й свідомо.
+
+</details>
+
+<details>
+<summary>Що буде, якщо двічі викликати `res.json()`?</summary>
+
+`TypeError`: тіло — потік, що споживається один раз. Читай один раз або роби `res.clone()` заздалегідь.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що відбувається, коли ти вводиш URL у браузері або викликаєш `fetch`?** — DNS, TCP, TLS (для https), HTTP-запит, відповідь, закриття або повторне використання з'єднання.
+2. **З яких частин складається HTTP-запит?** — Стартовий рядок (метод, шлях, версія), заголовки, порожній рядок, необов'язкове тіло.
+3. **Чим HTTP/2 відрізняється від HTTP/1.1?** — Бінарний протокол, multiplexing кількох запитів в одному з'єднанні, стиснення заголовків; семантика та сама.
+4. **Що гарантує TLS?** — Шифрування, цілісність, автентифікацію сервера через сертифікат.
+5. **Як відрізнити проблему мережі від проблеми застосунку в тесті?** — Якщо відповіді немає (`ENOTFOUND`, `ECONNREFUSED`, таймаут) — мережа/стенд; якщо є код 4xx/5xx — застосунок.
+6. **З пасткою: чи надсилається `#fragment` на сервер?** — Ні, це лише клієнтська частина URL.
+7. **З пасткою: `fetch` повернув 404 — промис відхилено?** — Ні, промис виконано; `res.ok` буде `false`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What happens when you call `fetch` on an https URL?** — DNS lookup, TCP connect, TLS handshake, then the HTTP request and response; the connection may be kept alive for reuse.
+2. **Describe the structure of an HTTP message.** — A start line, headers, an empty line, and an optional body.
+3. **What does HTTP/2 change compared to HTTP/1.1?** — It's binary, multiplexes many requests over one connection and compresses headers, but the semantics (methods, status codes, headers) stay the same.
+4. **How do you tell a network failure from an application failure in a test?** — No response at all (DNS error, connection refused, timeout) points to infrastructure; any status code, even 500, means the server answered.
+5. **Why shouldn't you disable TLS verification in a shared CI config?** — It hides real certificate problems and can mask a man-in-the-middle in environments that matter.
+6. **Trap: does `fetch` reject on a 404?** — No. It only rejects when no response arrives. You must check `res.ok` or `res.status` yourself.
+7. **Trap: is the URL fragment sent to the server?** — No, it's handled entirely by the client.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Зібрати URL із query | `URL` + `searchParams` | `url.searchParams.set('q', text)` |
+| Перевірити статус | `res.status`, `res.ok` | `if (!res.ok) throw new Error(String(res.status))` |
+| Прочитати JSON | `await res.json()` (один раз) | `const data = (await res.json()) as Movie[]` |
+| Заголовок відповіді | `res.headers.get(name)` | `res.headers.get('content-type')` |
+| Таймаут | `AbortSignal.timeout(ms)` | `fetch(u, { signal: AbortSignal.timeout(5000) })` |
+| Побачити все | `curl -v URL` | `curl -v https://httpbin.org/get` |
+
+**Золоті правила**
+1. Відповідь будь-якого коду — це успішний обмін; помилка `fetch` — це відсутність відповіді.
+2. Тіло читається один раз.
+3. Не клей URL рядками, не вимикай TLS-перевірку «назавжди».
+
+<LessonProgress module="t03-http-rest" lesson="01-http-basics" />

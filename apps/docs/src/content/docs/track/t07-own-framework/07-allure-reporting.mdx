@@ -1,0 +1,442 @@
+---
+title: "Звіти Allure: кроки, вкладення, історія"
+description: "Ти підключиш Allure до Playwright, додаси кроки, вкладення й метадані та зробиш звіт, з якого зрозуміло, що саме впало і чому."
+sidebar:
+  order: 7
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Builders і фабрики](/track/t07-own-framework/06-data-builders/) · [Trace Viewer, відео й звіти](/track/t06-playwright-architecture/10-traces-reports/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+- Нічний прогін: 12 тестів червоні. Розробник питає: «Що саме не так?» Якщо ти відповідаєш «подивись у лог на 4000 рядків» — звітом ніхто не користується.
+- Менеджер питає: «Скільки в нас критичних сценаріїв і що з ними?» Якщо тести не мають міток і розбиття на функціональність, відповіді немає.
+- Тест падає раз на тиждень. Без історії не видно, що він нестабільний (flaky), а не зламаний.
+
+Звіт — це **інтерфейс між тестами й людьми**. Allure дає структуру (епіки, фічі, кроки), вкладення (запити, скріншоти, trace) і історію прогонів. Мета уроку — щоб після падіння відповідь на «що, де і чому» була видна за 30 секунд.
+
+## Концепція
+
+### Як це влаштовано
+
+```text
+Playwright tests ──(reporter allure-playwright)──▶ allure-results/  (сирі JSON + вкладення)
+allure-results/  ──(allure generate)──▶ allure-report/  (HTML-сторінка)
+```
+
+1. Під час прогону **reporter** пише файли в теку `allure-results`.
+2. Окрема команда перетворює їх на HTML-звіт.
+3. Звіт відкривається локально або публікується (публікацію в Pages зробимо в модулі про CI).
+
+Allure має кілька поколінь (CLI і формат налаштувань відрізняються між мажорними версіями). Принцип нижче однаковий, але **точні команди й опції перевіряй у [документації](https://allurereport.org/docs/playwright/) для своєї версії**.
+
+### Крок 1. Підключення
+
+```sh
+npm i -D allure-playwright
+```
+
+```ts
+// playwright.config.ts (фрагмент)
+export default defineConfig({
+  reporter: [
+    ['list'],
+    ['allure-playwright', { resultsDir: 'allure-results' }],
+  ],
+  use: {
+    screenshot: 'only-on-failure',
+    trace: 'retain-on-failure',
+    video: 'retain-on-failure',
+  },
+});
+```
+
+Важливо:
+
+- `list` лишаємо для консолі, Allure — додатковий reporter.
+- Скріншоти, trace і відео Playwright створює сам за налаштуваннями `use`; Allure-reporter підхоплює їх як вкладення. Це дешевий спосіб отримати «докази» падіння.
+- Назва опції теки результатів залежить від версії (`resultsDir` у сучасних; перевір у README reporter-а).
+
+Генерація й відкриття (CLI залежить від версії Allure; обери пакет за документацією):
+
+```sh
+npx allure generate allure-results --clean -o allure-report
+npx allure open allure-report
+```
+
+Теки `allure-results` і `allure-report` — у `.gitignore`.
+
+### Крок 2. Кроки (steps)
+
+Без кроків звіт показує тест як «чорну скриньку». Кроки перетворюють його на історію:
+
+```ts
+import { test, expect } from '@playwright/test';
+
+test('member votes for a movie', async ({ page }) => {
+  await test.step('Open the event page', async () => {
+    await page.goto('/events/42');
+  });
+
+  await test.step('Vote for "Arrival"', async () => {
+    await page.getByRole('button', { name: 'Vote' }).click();
+  });
+});
+```
+
+Playwright `test.step` — штатна можливість, і `allure-playwright` показує такі кроки в звіті з вкладеністю, часом і статусом. Це **стабільний** шлях, і починати варто з нього.
+
+Скільки кроків потрібно? Корисна міра: крок = **бізнес-дія або важливий технічний виклик**, а не кожен рядок. «Open the event page» — так; «click button» — шум.
+
+### Крок 3. Кроки автоматично зі шарів
+
+Найбільша цінність — коли кроки з'являються **без зусиль у тесті**. Тому загортаємо методи шарів:
+
+```ts
+// src/core/step.ts
+import { test } from '@playwright/test';
+
+export function step<T>(name: string, body: () => Promise<T>): Promise<T> {
+  return test.step(name, body);
+}
+```
+
+Використання в шарах:
+
+```ts
+// у HttpClient.send (фрагмент)
+async send(method: Method, path: string, data?: unknown): Promise<ApiResult> {
+  return step(`API ${method} ${path}`, async () => {
+    const response = await this.context.fetch(path, { method, data });
+    // ... як раніше
+  });
+}
+```
+
+```ts
+// у VotingFlow
+async voteForMovie(eventId: string, movieTitle: string): Promise<void> {
+  await step(`Vote for "${movieTitle}" in event ${eventId}`, async () => {
+    await this.eventPage.open(eventId);
+    await this.eventPage.movieCard(movieTitle).vote();
+  });
+}
+```
+
+Тепер **кожен виклик клієнта й flow** з'являється в звіті власним кроком, а тест лишається чистим. `test.step` може викликатися з будь-якої функції, що виконується під час тесту.
+
+<Aside type="tip" title="Не засмічуй звіт">
+Загортай у step flows, клієнти й методи БД, але не геттери локаторів і дрібні утиліти. Забагато кроків ховає суть так само, як їх відсутність. Для внутрішніх кроків, які не мають потрапляти у звіт як окремі рядки, у новіших версіях Playwright є опція `box` для `test.step` — перевір документацію своєї версії.
+</Aside>
+
+### Крок 4. Вкладення (attachments)
+
+Вкладення — це докази: тіло відповіді, SQL-результат, скріншот. Штатний спосіб Playwright:
+
+```ts
+import { test } from '@playwright/test';
+
+await test.info().attach('response-body', {
+  body: JSON.stringify(result.body, null, 2),
+  contentType: 'application/json',
+});
+```
+
+Allure покаже це в тесті чи кроці як вкладення зі своїм переглядачем JSON.
+
+**Що вкладати:**
+
+| Вкладення | Коли |
+|---|---|
+| Запит і відповідь API | при падінні (або завжди, якщо тіло невелике) |
+| Результат SQL | при падінні перевірки в БД |
+| Скріншот, trace, відео | при падінні (налаштовується в `use`) |
+| Конфіг середовища (без секретів!) | завжди, один раз на прогін |
+
+Автоматичне вкладення при падінні робиться через **auto-fixture**: вона виконується для кожного тесту без явного запиту, а після `use` перевіряє результат.
+
+```ts
+// src/core/call-log.ts
+export interface CallEntry {
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+}
+
+export class CallLog {
+  readonly entries: CallEntry[] = [];
+  add(entry: CallEntry): void {
+    this.entries.push(entry);
+  }
+}
+```
+
+```ts
+// src/fixtures/index.ts (фрагмент)
+callLog: [
+  async ({}, use, testInfo) => {
+    const log = new CallLog();
+    await use(log);
+    if (testInfo.status !== testInfo.expectedStatus && log.entries.length > 0) {
+      await testInfo.attach('api-calls', {
+        body: JSON.stringify(log.entries, null, 2),
+        contentType: 'application/json',
+      });
+    }
+  },
+  { auto: true },
+],
+```
+
+`HttpClient` отримує цей `CallLog` і дописує в нього кожен виклик (метод, шлях, статус, час). Тепер у звіті впалого тесту є **повна хронологія API-викликів**, і не потрібно перезапускати тест із логуванням.
+
+<Aside type="caution">
+Перед вкладенням **маскуй секрети**: заголовок `Authorization`, паролі в тілі логіну, токени. Ніколи не вкладай сирі заголовки запитів. Звіт часто публікується більш широкому колу, ніж код.
+</Aside>
+
+### Крок 5. Метадані: epic / feature / story / severity
+
+Щоб звіт можна було «розрізати» за функціональністю, тестам додають мітки. У `allure-playwright` (версії 3.x) вони приходять із пакета `allure-js-commons`:
+
+```ts
+import * as allure from 'allure-js-commons';
+
+test('member votes for a movie', async ({ voting }) => {
+  await allure.epic('Movie club');
+  await allure.feature('Voting');
+  await allure.story('Member votes');
+  await allure.severity('critical');
+  // ...
+});
+```
+
+Точні функції й імпорти залежать від версії — **звір із документацією `allure-playwright`**. Мітки зручно виставляти не в кожному тесті вручну, а через допоміжну функцію або auto-fixture, що бере значення з анотацій тесту (наступний урок — про теги й анотації).
+
+Що дають мітки: групування у звіті («Behaviors»), фільтри за пріоритетом, відповідь на «скільки critical-тестів червоні».
+
+### Крок 6. Середовище і історія
+
+**Інформація про середовище.** Звіт без контексту малокорисний: проти чого запускали? Allure підхоплює файл `environment.properties` у теці результатів (формат «ключ=значення»). Можна записувати його перед прогоном (наприклад, у global setup):
+
+```ts
+import { mkdir, writeFile } from 'node:fs/promises';
+
+await mkdir('allure-results', { recursive: true });
+await writeFile(
+  'allure-results/environment.properties',
+  [`ENV=${config.envName}`, `BASE_URL=${config.webUrl}`, `API_URL=${config.apiUrl}`].join('\n'),
+);
+```
+
+Додавай лише **несекретні** значення. (Деякі версії reporter-а мають опцію для цього — перевір README.)
+
+**Історія й тренди.** Allure показує, як тест поводився в попередніх прогонах (стабільність, тривалість), якщо йому передати історію. Загальна ідея для всіх версій: перед генерацією нового звіту **забрати файли історії зі старого звіту** й покласти їх поруч із новими результатами. Механізм (тека `history` для Allure 2, налаштування історії для новіших версій) описано в документації. Автоматизуємо це в CI в [модулі про GitHub Actions](/track/t09-github-actions/), поки достатньо розуміти ідею й зробити вручну двічі.
+
+Навіщо історія SDET: вона відрізняє **зламаний** тест (червоний у кожному прогоні) від **нестабільного** (то червоний, то зелений) — а це різні дії.
+
+### Як виглядає хороший звіт про падіння
+
+Прочитай падіння за 30 секунд:
+
+1. **Назва і мітки** — що це за сценарій (feature, severity).
+2. **Кроки** — на якому кроці зупинились.
+3. **Помилка** — повідомлення `expect` з підказкою (`expect(value, 'пояснення')`).
+4. **Вкладення** — список API-викликів, скріншот, trace.
+5. **Середовище** — проти чого й коли.
+
+Якщо чогось із цього немає — додай у фреймворк, а не в окремий тест.
+
+## Типові помилки
+
+1. **Звіт без кроків.** Видно лише «failed», без шляху до місця падіння. Рішення: кроки у flows і клієнтах.
+2. **Забагато кроків.** Кожен `click` — окремий рядок; нічого не видно. Рішення: крок = бізнес-дія.
+3. **Секрети у вкладеннях.** Токен у заголовках потрапив у публічний звіт. Рішення: маскування, вкладати лише потрібне.
+4. **Старі результати змішуються з новими.** Не очищено `allure-results` — у звіті «привиди» минулого прогону. Рішення: чистити теку перед прогоном (наприклад, пакет `rimraf` у скрипті `pretest`).
+5. **Історія не передається.** Кожен звіт «з нуля», немає трендів. Рішення: зберігати й повертати історію (у CI).
+6. **Вкладення при кожному проходженні.** Гігабайти скріншотів і відео. Рішення: `only-on-failure` / `retain-on-failure`.
+7. **Копіювання назв міток.** Одну й ту саму feature записано трьома способами. Рішення: константи для епіків і фіч (урок про конвенції).
+
+## Документація та ресурси
+
+- [Allure Report: Playwright](https://allurereport.org/docs/playwright/) — встановлення reporter-а, конфігурація, кроки, мітки; це головне джерело для твоєї версії.
+- [Allure Report: документація](https://allurereport.org/docs/) — як генерувати, відкривати звіт, працювати з історією й середовищем.
+- [Playwright: Test reporters](https://playwright.dev/docs/test-reporters) — як підключати кілька reporter-ів одночасно.
+- [Playwright: test.step](https://playwright.dev/docs/api/class-test#test-step) — опис кроків і їхніх опцій.
+- [Playwright: Attachments (TestInfo.attach)](https://playwright.dev/docs/api/class-testinfo#test-info-attach) — як додавати вкладення.
+
+## Практика
+
+### 🟢 Розминка: перший звіт
+
+**Що зробити.** Встанови `allure-playwright`, підключи reporter, запусти набір, згенеруй і відкрий звіт. Додай `allure-results` і `allure-report` у `.gitignore`.
+
+**Критерій готовності.** У браузері відкривається звіт, у ньому видно всі твої тести; `git status` не показує тек звіту.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який reporter Playwright відповідає за консоль, а який — за Allure, і чи можна мати обидва?
+2. Документація Allure Report: сторінка Playwright → «Installation» та «Generate a report».
+3. `reporter: [['list'], ['allure-playwright']]`
+
+</details>
+
+### 🟡 Основне: кроки зі шарів
+
+**Що зробити.** Реалізуй `step()` і загорни в нього `HttpClient.send`, flows і методи репозиторіїв. Запусти комбінований тест.
+
+**Критерій готовності.** У звіті тест має вкладені кроки: flow → дії, API-виклики з методом і шляхом; сам тест при цьому не містить `test.step`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки можна викликати `test.step`, щоб він потрапив у звіт саме цього тесту?
+2. Playwright: `test.step(title, body)` повертає результат тіла.
+3. `return test.step(name, body);` — обгортка в одну стрічку.
+
+</details>
+
+### 🟡 Основне: вкладення при падінні
+
+**Що зробити.** Додай `CallLog`, передай його в `HttpClient`, зроби auto-fixture, що вкладає список викликів, якщо тест упав. Навмисно зламай тест, щоб побачити вкладення.
+
+**Критерій готовності.** У звіті падіння є вкладення `api-calls` із методами, шляхами, статусами; у зеленого тесту його немає. Жодного заголовка `Authorization` у вкладенні.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як fixture дізнається, що тест не пройшов?
+2. Playwright: об'єкт `testInfo` (третій аргумент fixture) має `status` та `expectedStatus`.
+3. `if (testInfo.status !== testInfo.expectedStatus) { await testInfo.attach(...) }`
+
+</details>
+
+### 🟡 Основне: мітки й середовище
+
+**Що зробити.** Додай до 4–5 тестів мітки epic/feature/severity (через `allure-js-commons` за документацією своєї версії) і запиши `environment.properties` без секретів.
+
+**Критерій готовності.** У звіті вкладка з групуванням за функціональністю показує твої епіки й фічі; блок Environment містить `ENV`, `BASE_URL`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка інформація в середовищі корисна читачу звіту, а яка небезпечна?
+2. Документація `allure-playwright`: розділ про метадані (labels / epic / feature / story).
+3. Для середовища: `mkdir` з `recursive: true`, потім `writeFile` у `allure-results`.
+
+</details>
+
+### 🔴 Виклик: історія двох прогонів
+
+**Що зробити.** Згенеруй звіт, потім внеси в один тест навмисну нестабільність (випадкове падіння ~50%), запусти ще двічі й перенеси історію між прогонами за документацією Allure.
+
+**Критерій готовності.** У фінальному звіті видно історію/тренд для нестабільного тесту (кілька попередніх запусків з різними статусами). Запиши в `docs/architecture-notes.md`, як саме переносиш історію.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме має пережити між двома прогонами, щоб Allure «пам'ятав» минуле?
+2. Allure docs: розділ «History and retries» або подібний (назва залежить від версії).
+3. Спершу зроби вручну (скопіювати теку історії), потім у [CI-модулі](/track/t09-github-actions/) автоматизуєш.
+
+</details>
+
+### У портфоліо
+
+- `playwright.config.ts` з Allure-reporter-ом і `use` для скріншотів/trace.
+- `src/core/step.ts`, `CallLog` і auto-fixture із вкладенням.
+- Знімок або посилання на згенерований звіт у `docs/` (скріншот сторінки падіння з кроками й вкладеннями) — потрібен для README.
+
+## Самоперевірка
+
+<details>
+<summary>Як дані потрапляють із тестів у HTML-звіт?</summary>
+
+Reporter під час прогону пише сирі результати у `allure-results`, а окрема команда генерації перетворює їх на HTML у `allure-report`.
+
+</details>
+
+<details>
+<summary>Навіщо кроки у шарах, а не в тестах?</summary>
+
+Тоді кожен виклик клієнта чи flow з'являється у звіті автоматично, тест лишається чистим, а звіти однакові скрізь.
+
+</details>
+
+<details>
+<summary>Як вкласти дані лише при падінні тесту?</summary>
+
+Через fixture: після `use` перевірити `testInfo.status !== testInfo.expectedStatus` і викликати `testInfo.attach`.
+
+</details>
+
+<details>
+<summary>Чому не можна вкладати сирі заголовки запитів?</summary>
+
+Там токени й ключі; звіти часто доступні ширше за код. Секрети треба маскувати або не вкладати.
+
+</details>
+
+<details>
+<summary>Для чого потрібна історія прогонів?</summary>
+
+Вона показує стабільність і тривалість тестів у часі: відрізняє зламаний тест від нестабільного.
+
+</details>
+
+<details>
+<summary>Чому `allure-results` треба чистити перед прогоном?</summary>
+
+Старі файли змішаються з новими, і звіт покаже тести, яких зараз немає, або старі статуси.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що ти очікуєш від хорошого звіту?** Зрозуміти падіння без повторного запуску: кроки, помилка з поясненням, докази, контекст середовища, мітки для фільтрації.
+2. **Як влаштований Allure з Playwright?** Reporter пише результати у теку, генератор будує HTML; steps, attachments і labels збагачують результат.
+3. **Як ти додаєш докази падіння?** Скріншот/trace/відео через `use`, API-лог і SQL-результат як вкладення в auto-fixture.
+4. **Що таке flaky-тест і як звіт допомагає?** Нестабільний тест; історія покаже чергування статусів і допоможе пріоритезувати лікування.
+5. **Які ризики безпеки у звітах?** Секрети у вкладеннях і логах; маскування, мінімум даних, обмеження публікації.
+6. **Пастка: «Чому б не вставити крок на кожну дію?»** Звіт стає нечитабельним, і важливі кроки тонуть. Крок має бути бізнес-значущим.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What do you expect from a good test report?** Being able to understand a failure without re-running: steps, an explanatory error, evidence, environment context, labels for filtering.
+2. **How does Allure work with Playwright?** A reporter writes results to a folder, a generator builds the HTML; steps, attachments and labels enrich the data.
+3. **How do you capture evidence of a failure?** Screenshots, trace and video through `use` options, plus API logs and SQL results as attachments from an auto fixture.
+4. **What is a flaky test and how does reporting help?** A test that passes and fails without code changes; history shows alternating statuses so you can prioritize fixing it.
+5. **What security risks do reports have?** Secrets in attachments and logs; mask data, attach the minimum, and limit where reports are published.
+6. **Trap: "Why not add a step for every action?"** The report becomes unreadable and the important steps drown. A step should be a meaningful business or technical operation.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Підключити | reporter | `['allure-playwright', { resultsDir: 'allure-results' }]` |
+| Згенерувати | CLI (за версією) | `npx allure generate allure-results --clean -o allure-report` |
+| Крок | `test.step` | `await test.step('Open page', async () => { ... })` |
+| Вкладення | `testInfo.attach` | `attach('name', { body, contentType })` |
+| Лише при падінні | `status !== expectedStatus` | в auto-fixture |
+| Докази UI | `use` | `screenshot: 'only-on-failure'` |
+| Метадані | `allure-js-commons` | `await allure.feature('Voting')` |
+
+**Золоті правила**
+
+1. Крок = бізнес-дія; кроки пишуть шари, а не тести.
+2. Докази — лише при падінні й без секретів.
+3. Чисті результати перед прогоном, історія — між прогонами.
+
+<LessonProgress module="t07-own-framework" lesson="07-allure-reporting" />

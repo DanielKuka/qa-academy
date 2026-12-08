@@ -1,0 +1,512 @@
+---
+title: "LLM API: виклики, structured output, валідація через zod"
+description: "Ти викликаєш LLM API з TypeScript, просиш структурований JSON і гарантуєш форму виходу валідацією через zod із повтором при помилці."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Промптинг для тестової роботи](/track/t11-ai-testing/02-prompting/) · [TypeScript](/track/t01-typescript/) · [Власний фреймворк](/track/t07-own-framework/)
+> **Час:** ≈ 8 год
+
+<Aside type="caution" title="Ключ, кредити й актуальність">
+API потребує ключа й кредитів/білінгу. Вправи цього уроку розраховані на мінімальні витрати: короткі
+промпти, малий ліміт токенів, кілька запусків. Назви методів SDK і параметрів **перевір в офіційній
+документації для своєї версії**: вони еволюціонують. Ми не фіксуємо id моделей: бери «актуальну модель
+із документації» й клади її в змінну середовища.
+</Aside>
+
+## Навіщо це SDET
+
+Ти робиш інструмент, що читає текст падіння з CI і повертає «категорія: flaky / product bug / env».
+Модель відповіла: «Схоже, що це flaky, бо таймаут». Як це використати в коді? Розбирати регулярками?
+Завтра формулювання зміниться, і скрипт зламається.
+
+Правильний шлях: просиш **JSON за схемою**, парсиш, **валідуєш** і лише тоді довіряєш полям. Якщо
+валідація провалилась: повторюєш запит з поясненням помилки або безпечно відмовляєшся. Це та сама
+дисципліна, що й тест відповіді REST API: контракт, а не «схоже, працює».
+
+## Концепція
+
+### Що таке виклик LLM API
+
+З точки зору коду: HTTP-запит із текстом (повідомлення, обмеження, інструменти) і відповідь із текстом
+та метаданими (скільки токенів, чому зупинилась). Тобі потрібні:
+
+1. **Ключ** (API key): секрет. Лише в `process.env`.
+2. **Модель**: рядок-ідентифікатор з документації. Не хардкодь у багатьох місцях.
+3. **Повідомлення**: історія діалогу (role: user/assistant) і за потреби системна інструкція.
+4. **Ліміт виходу** (`max_tokens`): обов'язковий для багатьох API; захищає від довгих (дорогих) відповідей.
+
+### Мінімальний виклик
+
+Офіційний SDK для TypeScript/JavaScript встановлюється пакетом `@anthropic-ai/sdk` (перевір актуальну
+інструкцію в документації). Загальна форма виклику:
+
+```ts
+import Anthropic from '@anthropic-ai/sdk';
+
+// Клієнт читає ключ зі змінної середовища ANTHROPIC_API_KEY (перевір у документації).
+const client = new Anthropic();
+
+// Актуальну модель із документації тримай у конфігурації, не в коді.
+const MODEL = process.env.CLAUDE_MODEL;
+if (!MODEL) throw new Error('Задай CLAUDE_MODEL (актуальна модель із документації)');
+
+const response = await client.messages.create({
+  model: MODEL,
+  max_tokens: 300,
+  messages: [{ role: 'user', content: 'Назви 3 граничні значення для оцінки фільму від 1 до 10.' }],
+});
+
+// Відповідь: масив блоків контенту. Нас цікавлять текстові.
+for (const block of response.content) {
+  if (block.type === 'text') console.log(block.text);
+}
+console.log(response.stop_reason, response.usage);
+```
+
+Що тут важливо:
+
+- `response.content`: **масив блоків**, а не рядок. Блок може бути текстом, а пізніше (урок про агента) й
+  запитом на виклик інструмента. Тому перевіряємо `block.type`.
+- `stop_reason` каже, чому модель зупинилась: закінчила думку чи досягла `max_tokens`. Обрізана
+  відповідь = зламаний JSON. **Завжди перевіряй.**
+- `usage`: кількість токенів: для обліку вартості.
+
+<Aside type="note">
+Запускаєш модуль ESM-стилем (`type: "module"`) і `node --experimental-strip-types` або `tsx`
+(перевір, що використовує твій фреймворк із попередніх модулів). Топ-рівневий `await` вимагає ESM.
+</Aside>
+
+### Чому вихід треба валідувати
+
+Навіть якщо ти попросив JSON, модель може повернути:
+
+- JSON, обгорнутий у пояснення або Markdown-блок;
+- JSON без обов'язкового поля або з неправильним типом (`"severity": "critical"`, хоча дозволено три значення);
+- обірваний JSON (ліміт токенів);
+- взагалі відмову або текст.
+
+Тому ланцюжок такий: **текст → JSON.parse → схема (zod) → типізований об'єкт**. Кожен крок може
+впасти, і кожне падіння ти обробляєш.
+
+### zod: схема як єдине джерело правди
+
+**zod**: бібліотека TypeScript для опису схем і валідації даних під час виконання (runtime). Схема дає
+і перевірку, і тип. Встанови `npm i zod` і перевір актуальний API на [zod.dev](https://zod.dev/).
+
+```ts
+import { z } from 'zod';
+
+// Схема тріажу падіння тесту.
+const TriageSchema = z.object({
+  category: z.enum(['flaky', 'product_bug', 'test_bug', 'environment', 'unknown']),
+  confidence: z.number().min(0).max(1),
+  reason: z.string().min(1),
+  evidence: z.array(z.string()).max(5),
+});
+
+// Тип виводиться зі схеми: двох джерел правди немає.
+type Triage = z.infer<typeof TriageSchema>;
+
+const raw: unknown = JSON.parse('{"category":"flaky","confidence":0.7,"reason":"timeout","evidence":[]}');
+const result = TriageSchema.safeParse(raw);
+
+if (result.success) {
+  const triage: Triage = result.data;
+  console.log(triage.category);
+} else {
+  console.error(result.error.issues); // список конкретних проблем: що й де
+}
+```
+
+- `safeParse` **не кидає виняток**, а повертає `success: true/false`. Для вхідних даних від LLM це
+  зручніше за `parse`.
+- `z.infer` дає тип TS, тож решта коду типобезпечна.
+- `result.error.issues`: машинозчитуваний список проблем; його ми віддамо моделі для виправлення.
+
+### Як просити структурований вихід
+
+Є три підходи (від найпростішого):
+
+1. **Інструкція в промпті + власна валідація.** Описуєш форму, просиш «лише JSON». Працює для
+   більшості випадків, але гарантії немає: тому валідація обов'язкова.
+2. **Примусовий виклик інструмента (tool use).** Описуєш «інструмент» зі схемою аргументів і просиш модель його
+   викликати: аргументи і є структурований вихід. Детальніше в уроці про агента.
+3. **Вбудовані можливості structured outputs** провайдера (якщо є для твоєї моделі): суворіші гарантії
+   на боці API. **Перевір в документації, чи підтримується й який синтаксис.**
+
+Незалежно від підходу: **валідуй на своєму боці**. Гарантії API не скасовують твоєї відповідальності за
+контракт, бо схема може не покривати всі твої правила (наприклад, `evidence` має цитувати реальні
+рядки логу).
+
+### Парсинг із запасним планом
+
+Моделі іноді обгортають JSON у Markdown-блок коду. Простий екстрактор:
+
+```ts
+export function extractJson(text: string): unknown {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const candidate = (fenced ? fenced[1] : text).trim();
+  return JSON.parse(candidate); // кине SyntaxError, якщо це не JSON: це ок, обробимо вище
+}
+```
+
+Не намагайся «чинити» довільний зламаний JSON регулярками: краще повторити запит.
+
+### Повний патерн: запит → парсинг → валідація → повтор
+
+```ts
+import Anthropic from '@anthropic-ai/sdk';
+import { z } from 'zod';
+
+const client = new Anthropic();
+const MODEL = process.env.CLAUDE_MODEL ?? '';
+
+export async function askStructured<S extends z.ZodTypeAny>(
+  schema: S,
+  instruction: string,
+  data: string,
+  maxAttempts = 2,
+): Promise<z.infer<S>> {
+  let feedback = '';
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const response = await client.messages.create({
+      model: MODEL,
+      max_tokens: 500,
+      messages: [
+        {
+          role: 'user',
+          content:
+            `${instruction}\nПоверни ТІЛЬКИ валідний JSON без пояснень.\n` +
+            `<data>\n${data}\n</data>\n${feedback}`,
+        },
+      ],
+    });
+
+    if (response.stop_reason === 'max_tokens') {
+      feedback = 'Попередня відповідь обірвалась. Будь коротшим.';
+      continue;
+    }
+
+    const text = response.content
+      .filter((b) => b.type === 'text')
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('');
+
+    try {
+      const parsed = schema.safeParse(extractJson(text));
+      if (parsed.success) return parsed.data;
+      feedback = `Попередня відповідь не пройшла валідацію: ${JSON.stringify(parsed.error.issues)}. Виправ.`;
+    } catch {
+      feedback = 'Попередня відповідь не була валідним JSON. Поверни лише JSON.';
+    }
+  }
+  throw new Error(`LLM не повернула валідну структуру за ${maxAttempts} спроб`);
+}
+
+function extractJson(text: string): unknown {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  return JSON.parse((fenced ? fenced[1] : text).trim());
+}
+```
+
+Розбір:
+
+- Дані в `<data>`: відокремлені від інструкції.
+- Повтор **обмежений** (2-3 спроби): нескінченний цикл = безкінечні гроші.
+- При повторі модель отримує **конкретну помилку** валідації: це найефективніший спосіб виправлення.
+- Після вичерпання спроб: **явна помилка**, а не «мовчки підставити щось». Рішення «що робити далі»
+  (позначити падіння як `unknown`, повідомити людину) ухвалює виклична сторона.
+
+<Aside type="tip">
+Типи в `Promise<z.infer<S>>` залежать від версії zod: якщо компілятор скаржиться, звір приклади
+generic-ів у документації zod для твоєї версії.
+</Aside>
+
+### Тестування коду з LLM: ізолюй виклик
+
+Код, що викликає API, складно тестувати: платно, повільно, недетерміновано. Рішення (знайоме з курсу):
+**відокремити виклик від логіки**.
+
+```ts
+export type LlmCall = (prompt: string) => Promise<string>;
+
+// Логіка не знає, чи справжня модель за LlmCall, чи заглушка.
+export async function triage(llm: LlmCall, log: string) {
+  const text = await llm(`Класифікуй падіння:\n<log>${log}</log>`);
+  return TriageSchema.parse(JSON.parse(text));
+}
+```
+
+У юніт-тестах підставляєш `async () => '{"category":"flaky",...}'` і перевіряєш **парсинг, валідацію й
+обробку помилок** без жодного платного виклику. Окремо (рідко, вручну чи за розкладом) є «живий» тест
+проти справжньої моделі: його природу розбираємо в уроці про evals.
+
+### Контроль вартості
+
+- `max_tokens` завжди заданий і невеликий.
+- Скорочуй вхід (лише релевантний фрагмент логу).
+- Використовуй найменшу модель, якої вистачає для задачі (актуальний перелік у документації).
+- Кешуй відповіді для однакового вхідного (хеш входу, файл у `.cache/`) під час розробки.
+- Лог `usage` у кожному виклику: бачиш, куди йдуть токени.
+
+<Aside type="caution" title="Секрети">
+Ключ лише в `process.env.ANTHROPIC_API_KEY` або секретах CI. `.env` у `.gitignore`. Не логуй повний
+запит, якщо там можуть бути чутливі дані.
+</Aside>
+
+## Типові помилки
+
+1. **`JSON.parse` без обробки.** Один обірваний рядок валить увесь прогін. Правильно: `try/catch`, потім схема.
+2. **Довіра до JSON без схеми.** Поле є, але тип чи значення неправильні. Правильно: zod, `safeParse`, обробка `issues`.
+3. **Ігнорування `stop_reason`.** Обірвана відповідь виглядає як «дивний баг». Правильно: перевіряти й
+   збільшувати ліміт або скорочувати відповідь.
+4. **Безлімітні повтори.** Гроші горять, а модель повторює ту саму помилку. Правильно: 2-3 спроби,
+   далі явна відмова.
+5. **Ключ у коді або в коміті.** Витік. Правильно: `process.env`, `.gitignore`, секрети CI; якщо витік стався:
+   відкликати ключ.
+6. **Тести бʼють по справжньому API.** Дорого й нестабільно. Правильно: ін'єкція залежності `LlmCall` і заглушки.
+
+## Документація та ресурси
+
+1. [Документація Claude API](https://docs.claude.com/): розділи Quickstart, Messages API, обробка
+   відповіді, structured outputs (перевір актуальні назви на сайті).
+2. [Репозиторій SDK для TypeScript](https://github.com/anthropics/anthropic-sdk-typescript): README з прикладами
+   актуальної версії.
+3. [zod.dev](https://zod.dev/): розділи про `object`, `enum`, `safeParse`, `infer`.
+4. [TypeScript Handbook: Generics](https://www.typescriptlang.org/docs/handbook/2/generics.html): для
+   сигнатури `askStructured`.
+5. [MDN: JSON.parse](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/parse):
+   які винятки кидає.
+
+## Практика
+
+Усе в `tools/test-agent/` або `playground/ai/` портфоліо-репозиторію ([портфоліо](/track/portfolio/)).
+Для запусків потрібен ключ API: **мінімізуй вартість** (малий `max_tokens`, кілька запусків). Якщо ключа немає:
+виконуй частини з заглушками (`LlmCall`), вони безкоштовні.
+
+### 🟢 Розминка: перший виклик
+
+Налаштуй проєкт (`npm i @anthropic-ai/sdk zod`), додай `.env` до `.gitignore`, зроби мінімальний виклик і виведи
+текст, `stop_reason` і `usage`.
+
+**Критерій готовності:** `node` (або твій запускач TS) друкує відповідь і лічильник токенів; у
+`git status` немає `.env`; ключ ніде не в коді.
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки SDK бере ключ, якщо ти його не передаєш явно?
+2. Quickstart у документації Claude API.
+3. Перевірка змінної: `if (!process.env.ANTHROPIC_API_KEY) throw new Error('...')`.
+
+</details>
+
+### 🟡 Основне: схема й валідація без мережі
+
+Опиши zod-схему `TestIdea` (`title`, `kind: 'positive' | 'negative' | 'boundary'`, `priority: 1..3`).
+Напиши функцію `parseIdeas(text: string)`, яка витягає JSON, валідує й повертає масив. Покрий
+юніт-тестами (Vitest/Playwright Test: те, що в твоєму фреймворку): валідний вхід, JSON у Markdown-блоку, відсутнє
+поле, неправильний enum, не-JSON.
+
+**Критерій готовності:** щонайменше 5 тестів зелені; для кожного поганого вхідного очікується
+конкретна помилка, а не просто «кинуло».
+
+<details>
+<summary>Підказки</summary>
+
+1. Які п'ять різних способів зламатись має відповідь моделі?
+2. `safeParse` і `error.issues` у документації zod.
+3. Тест: `expect(() => parseIdeas('not json')).toThrow()` для не-JSON; для схеми перевір `issues`.
+
+</details>
+
+### 🟡 Основне: повтор із зворотним зв'язком
+
+Реалізуй `askStructured` з уроку (власними словами, не копіюй механічно) з ін'єкцією `LlmCall`. Заглушка
+має першою спробою повернути зламаний JSON, другою: валідний. Перевір, що в другий запит потрапила
+помилка валідації, і що після вичерпання спроб кидається зрозуміла помилка.
+
+**Критерій готовності:** тести: (а) успіх з першої спроби; (б) успіх з другої після помилки; (в) помилка
+після N невдалих; (г) у (б) промпт другої спроби містить текст помилки.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме має знати модель для виправлення?
+2. Як у заглушці зберегти список отриманих промптів, щоб їх перевірити?
+3. `const prompts: string[] = []; const llm: LlmCall = async (p) => { prompts.push(p); return answers.shift() ?? ''; };`
+
+</details>
+
+### 🟡 Основне: тріаж падіння
+
+Склади схему `Triage` (категорія, впевненість, причина, докази) і запусти на 3 реальних текстах падінь
+Playwright з твого проєкту (без секретів!). Подивись, чи докази справді цитують рядки логу.
+
+**Критерій готовності:** три JSON-результати у `playground/ai/triage.results.json`; у `README` відмітка,
+у скількох випадках категорія мала сенс, і чи були «докази», яких немає в логу (вигадані).
+
+<details>
+<summary>Підказки</summary>
+
+1. Як автоматично перевірити, що кожен `evidence` справді є підрядком логу?
+2. `String.prototype.includes` у MDN.
+3. `triage.evidence.every((e) => log.includes(e))`: додай це як другу перевірку поверх схеми.
+
+</details>
+
+### 🔴 Виклик: семантична валідація
+
+Додай до схеми правила, які zod не виразить «з коробки»: докази мають бути підрядками логу; якщо
+`confidence` > 0.8, `evidence` не порожній. Використай уточнення схеми (`refine`/`superRefine`: перевір
+синтаксис у документації zod для своєї версії) або окрему функцію-перевірку. Додай у повтор повідомлення
+про ці порушення.
+
+**Критерій готовності:** тести на обидва нові правила; повтор із зворотним зв'язком спрацьовує на семантичну
+помилку так само, як на структурну.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому схема форми не може сама знати про вміст логу?
+2. Розділ про уточнення (refinements) у документації zod.
+3. Альтернатива без складних API: функція `validateSemantics(triage, log): string[]` повертає список порушень.
+
+</details>
+
+### 🔴 Виклик: облік вартості
+
+Обгорни виклики лічильником: сума `usage` по запусках і оцінка вартості за цінами з сайту провайдера
+(з датою). Додай жорсткий бюджет: після перевищення порогу кидай помилку.
+
+**Критерій готовності:** тест із заглушкою, що імітує `usage`, показує спрацювання бюджету; поріг
+конфігурується через змінну середовища.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де найкраще розмістити лічильник, щоб його не можна було обійти?
+2. Поле `usage` у відповіді API (див. документацію).
+3. Клас `Budget` із методом `charge(tokens)`, що кидає помилку при `total > limit`.
+
+</details>
+
+### У портфоліо
+
+- `tools/test-agent/src/llm/structured.ts`: `askStructured` з повтором, лімітами й ін'єкцією `LlmCall`.
+- `tools/test-agent/src/llm/structured.test.ts`: тести без мережі.
+- `docs/ai/cost.md`: як ти контролюєш вартість (ліміти, кеш, бюджет).
+
+## Самоперевірка
+
+<details>
+<summary>Чому `response.content` це масив, а не рядок?</summary>
+
+Відповідь складається з блоків різних типів (текст, пізніше й запити на виклик інструментів). Тому
+перевіряємо `type` кожного блока.
+
+</details>
+
+<details>
+<summary>Для чого перевіряти `stop_reason`?</summary>
+
+Щоб помітити, що відповідь обірвалась через ліміт токенів: такий JSON невалідний.
+
+</details>
+
+<details>
+<summary>Чому `safeParse`, а не `parse`, для виходу LLM?</summary>
+
+`safeParse` повертає результат без винятку; невалідність очікувана, і ми хочемо обробити її як звичайний
+сценарій (повтор, відмова), а не як збій.
+
+</details>
+
+<details>
+<summary>Чим схема zod краща за окремо написаний інтерфейс TS?</summary>
+
+Інтерфейс зникає після компіляції й нічого не перевіряє в runtime. Схема перевіряє реальні дані й дає тип
+через `z.infer`: одне джерело правди.
+
+</details>
+
+<details>
+<summary>Чому повтори мають бути обмеженими?</summary>
+
+Кожен повтор коштує грошей, а модель може повторювати помилку. Після ліміту потрібна явна відмова.
+
+</details>
+
+<details>
+<summary>Як тестувати код із LLM без реальних викликів?</summary>
+
+Передавати виклик як залежність (`LlmCall`) і підставляти заглушки; перевіряти парсинг, валідацію, повтори.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чому вихід LLM треба валідувати?** Він імовірнісний: може бути не-JSON, неповним, з хибними
+   типами чи вигаданим змістом. Валідація перетворює «схоже, ок» на контракт.
+2. **Як отримати структурований вихід?** Інструкція у промпті з валідацією, примусовий tool use або вбудовані
+   structured outputs, якщо підтримуються. У будь-якому разі валідую на своєму боці.
+3. **Що робиш, якщо валідація провалилась?** Обмежений повтор із конкретною помилкою; далі явна відмова
+   або безпечний дефолт (наприклад, `unknown`) і сигнал людині.
+4. **Як тестуєш код, що викликає LLM?** Ін'єкція залежності, заглушки, юніт-тести парсингу й повторів;
+   окремо рідкі «живі» перевірки.
+5. **Як контролюєш вартість?** `max_tokens`, скорочення входу, найменша достатня модель, кеш, облік `usage`, бюджет.
+6. **Питання з пасткою: «Провайдер гарантує JSON за схемою: валідація не потрібна?»** Потрібна:
+   схема форми не покриває бізнес-правил (докази з логу), а контракт власного коду краще тримати в самому коді.
+7. **Питання з пасткою: «Додамо повтор, поки не вийде»**: чому це погано? Безмежні гроші й час, ризик
+   зациклення; потрібен ліміт спроб і явний фолбек.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Why validate LLM output?** It is probabilistic: it can be non-JSON, truncated, wrongly typed or
+   made up. Validation turns "looks fine" into a contract.
+2. **How do you get structured output?** Prompt instructions plus validation, forced tool use, or the
+   provider's built-in structured outputs where supported. I always validate on my side too.
+3. **What happens when validation fails?** A bounded retry that feeds back the concrete error, then an
+   explicit failure or a safe default (such as `unknown`) and a signal to a human.
+4. **How do you test code that calls an LLM?** Dependency injection, stubs, unit tests for parsing and
+   retries, plus rare live checks.
+5. **How do you control cost?** `max_tokens`, trimmed input, the smallest sufficient model, caching,
+   usage accounting and a budget cap.
+6. **Trap: "The provider guarantees schema-conformant JSON, so no validation."** Still needed: a shape
+   schema does not cover business rules (evidence must come from the log), and your own code should
+   own its contract.
+7. **Trap: "Just retry until it works."** Unbounded cost and time, and risk of loops. Cap attempts and
+   define a fallback.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Клієнт | SDK + ключ із env | `new Anthropic()` (перевір у документації) |
+| Виклик | `messages.create` | `model`, `max_tokens`, `messages` |
+| Текст відповіді | Блоки з `type === 'text'` | `response.content.filter(...)` |
+| Обрив | `stop_reason` | `'max_tokens'` → повтор/скорочення |
+| Схема | zod | `z.object(...)`, `z.infer` |
+| Безпечний парсинг | `safeParse` | `res.success ? res.data : res.error.issues` |
+| Повтор | 2-3 спроби + помилка в промпті | `askStructured` |
+| Тестування | ін'єкція `LlmCall` | `async () => '{"category":"flaky"}'` |
+
+**Золоті правила**
+
+1. Текст → JSON.parse → схема: кожен крок може впасти, і ти це обробляєш.
+2. Повтори обмежені, бюджет обмежений, `max_tokens` завжди заданий.
+3. Ключ тільки в `process.env`; сигнатури SDK звіряй із документацією.
+
+<LessonProgress module="t11-ai-testing" lesson="03-llm-api-structured" />

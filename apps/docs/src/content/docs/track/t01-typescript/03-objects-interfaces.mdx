@@ -1,0 +1,386 @@
+---
+title: "Об’єкти: interface і type, optional, readonly"
+description: "Після уроку ти описуватимеш форму об’єктів (відповідь API, тестові дані) через interface і type, позначатимеш необов’язкові й незмінні поля."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Типи, анотації та inference, union і literal types](/track/t01-typescript/02-basic-types/) · [Об'єкти](/modules/01-javascript/09-objects/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Майже все, з чим ти працюєш, — об'єкти: відповідь API, тестові дані, конфіг, рядок із бази.
+
+- API додав поле `rating` і зробив `description` необов'язковим. Якщо форма об'єкта описана **в одному
+  місці** як тип, компілятор покаже всі тести, які треба оновити. Без типів ти шукаєш їх запуском.
+- Тест будує голосування вручну: `{ movieId: 1, memberId: 2, valu: 5 }`. Друкарська помилка в `valu`
+  в JS нічого не скаже. У TS буде помилка: «такого поля немає».
+
+Опис об'єкта — це **контракт** у коді. Саме його ми будемо тримати для API-клієнтів і тестових даних.
+
+## Концепція
+
+### Форма об'єкта
+
+TS порівнює об'єкти за **формою** (shape): які поля й типи є. Опис форми:
+
+```ts
+const member: { id: number; name: string } = { id: 1, name: 'Оля' };
+```
+
+Писати так щоразу незручно, тому формі дають ім'я. Є два способи.
+
+### `interface`
+
+```ts
+interface Member {
+  id: number;
+  name: string;
+  email: string;
+}
+
+const m: Member = { id: 1, name: 'Оля', email: 'olya@example.test' };
+```
+
+### `type` (псевдонім типу)
+
+```ts
+type Movie = {
+  id: number;
+  title: string;
+  year: number;
+};
+```
+
+Обидва записи описують об'єкт; для більшості повсякденних задач вони взаємозамінні.
+
+### Що перевіряє компілятор
+
+```ts
+const bad: Member = { id: 1, name: 'Оля' };
+// помилка: бракує поля email
+
+const typo: Member = { id: 1, name: 'Оля', email: 'a@b.test', phone: '123' };
+// помилка: у літералі об'єкта є зайве поле phone (excess property check)
+```
+
+Дві перевірки: **не вистачає полів** і **зайві поля** (останнє — лише для свіжого літерала об'єкта).
+
+### Необов'язкові поля: `?`
+
+```ts
+interface Movie {
+  id: number;
+  title: string;
+  description?: string;   // може бути відсутнім
+}
+
+const a: Movie = { id: 1, title: 'Matrix' };   // ок
+a.description.length;                           // помилка: можливо undefined
+```
+
+Тип `description?: string` — це `string | undefined`. Спершу перевір:
+
+```ts
+const len = a.description?.length ?? 0;   // optional chaining + ??
+```
+
+Нагадування: **«поля немає»** (`undefined`) і **«поле є і порожнє»** (`null`) — різні відповіді API. Якщо
+контракт дозволяє `null`, пиши `description: string | null`; якщо поле може бути відсутнє — `description?: string`.
+Якщо обидва — `description?: string | null`.
+
+### `readonly`: заборона змінювати
+
+```ts
+interface Vote {
+  readonly id: number;
+  movieId: number;
+  value: number;
+}
+
+const v: Vote = { id: 1, movieId: 10, value: 5 };
+v.value = 4;   // ок
+v.id = 2;      // помилка: id тільки для читання
+```
+
+`readonly` захищає від випадкових змін під час компіляції (під час виконання поле не замерзає).
+Корисно для ідентифікаторів і відповідей API, які тест не повинен «псувати».
+
+Масиви: `readonly string[]` забороняє `push`, `pop` тощо.
+
+### Вкладені об'єкти й масиви об'єктів
+
+```ts
+interface ClubEvent {
+  id: number;
+  title: string;
+  movie: Movie;           // вкладений тип
+  attendees: Member[];    // масив
+  status: 'planned' | 'done';
+}
+```
+
+Типи складаються як цеглинки: `Movie` і `Member` описали один раз, а використовуємо скрізь.
+
+### Розширення: `extends` і `&`
+
+```ts
+interface Entity {
+  id: number;
+}
+
+interface Member extends Entity {
+  name: string;
+}
+
+type Movie = Entity & { title: string };   // intersection: «і те, і те»
+```
+
+`interface ... extends` — розширення; `&` (intersection) — з'єднання типів. Результат однаковий:
+об'єкт має поля обох.
+
+### Index signature: словники
+
+Коли ключі наперед невідомі, а значення одного типу:
+
+```ts
+interface HeaderMap {
+  [name: string]: string;
+}
+
+const h: HeaderMap = { 'content-type': 'application/json' };
+```
+
+Для цього зазвичай зручніший утилітний тип `Record<string, string>`, його ми розберемо в [окремому уроці](/track/t01-typescript/06-utility-types/).
+
+### `interface` чи `type`?
+
+| | `interface` | `type` |
+|---|---|---|
+| Описати форму об'єкта | так | так |
+| Розширення | `extends` | `&` |
+| Union (`A \| B`) | ні | так |
+| Літерали, кортежі, примітиви | ні | так |
+| Доповнення декларації (declaration merging) | так | ні |
+
+**Практичне правило курсу:** для форми об'єктів — `interface`; для всього іншого (union, літерали, кортежі,
+комбінації) — `type`. Головне — **будь послідовним у межах проєкту**; суперечка між ними часто більше про смак.
+
+### Типи для відповідей API
+
+Ключова практика SDET: описуй відповідь API типом і використовуй у тесті:
+
+```ts
+interface MemberDto {
+  id: number;
+  name: string;
+  role: 'admin' | 'member';
+  nickname?: string | null;
+}
+
+function isAdmin(member: MemberDto): boolean {
+  return member.role === 'admin';
+}
+```
+
+Слово DTO (data transfer object) — об'єкт для передачі даних між системами; цей термін часто вживають для
+відповідей і запитів API.
+
+<Aside type="caution" title="Тип не перевіряє реальну відповідь">
+Коли ти пишеш `const m: MemberDto = await res.json()`, TS просто **вірить тобі**. Якщо бекенд
+повернув інше, помилка вилізе пізніше й дивно. Справжню перевірку даних із мережі робить
+валідація в рантаймі, див. [урок про zod](/track/t01-typescript/11-runtime-validation/).
+</Aside>
+
+## Типові помилки
+
+1. **`any` замість опису форми.** `const data: any = ...` вимикає всі перевірки. Опиши інтерфейс.
+2. **Усі поля необов'язкові «про всяк випадок».** Тоді тип нічого не гарантує. Став `?` лише там,
+   де контракт справді дозволяє відсутність.
+3. **Плутають `?` і `| null`.** Відсутнє поле та `null` — різні речі; обери те, що в контракті.
+4. **Об'єкт-змінна замість літерала обходить перевірку зайвих полів.** Це нормально для TS, але якщо
+   хочеш строгості, передавай літерал напряму або описуй тип точніше.
+5. **Дублюють один і той самий тип у кількох файлах.** Опиши в одному місці й імпортуй: `export interface Member`.
+6. **Вірять `as MemberDto` на відповіді API.** Це не перевірка, а «обіцянка». Для реальних даних — валідація.
+
+## Документація та ресурси
+
+1. [TypeScript Handbook: Object Types](https://www.typescriptlang.org/docs/handbook/2/objects.html) — головне: optional, readonly, extends, intersection, index signatures.
+2. [TypeScript Handbook: Everyday Types](https://www.typescriptlang.org/docs/handbook/2/everyday-types.html) — розділ «Differences Between Type Aliases and Interfaces».
+3. [TypeScript Cheat Sheets](https://www.typescriptlang.org/cheatsheets) — картка про interface і type.
+4. [Full Stack Open, частина 9](https://fullstackopen.com/en/part9) — розділ про типізацію даних на прикладі застосунку.
+
+## Практика
+
+### 🟢 Розминка: опиши учасника
+
+У `playground/objects.ts` опиши `interface Member` (`id`, `name`, `email`, необов'язковий `nickname`) і створи два
+об'єкти. Спробуй свідомо зробити три помилки: пропустити `email`, додати зайве поле, записати `id` рядком.
+
+**Готово, коли:** `npm run typecheck` показує саме три помилки, і ти можеш пояснити кожну.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як компілятор зрозуміє, що поле необов'язкове?
+2. Handbook, Object Types → Optional Properties.
+3. `nickname?: string;`
+
+</details>
+
+### 🟡 Основне: модель клубу
+
+Опиши типи: `Movie`, `Member`, `Vote` (з `readonly id`), `ClubEvent` (вкладений `Movie`, масив `Member`, статус-літерали).
+Створи по одному об'єкту кожного типу та функцію `countVotes(votes: Vote[], movieId: number): number`.
+
+**Готово, коли:** функція повертає правильне число на твоєму наборі даних (перевір `console.log`),
+а присвоєння `vote.id = 5` дає помилку компілятора.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який метод масиву залишає лише елементи, що задовольняють умову?
+2. MDN: `Array.prototype.filter`; Handbook: readonly.
+3. `votes.filter((v) => v.movieId === movieId).length`
+
+</details>
+
+### 🟡 Основне: розширення
+
+Створи `interface Entity { readonly id: number }`, а `Member` і `Movie` побудуй через `extends`. Потім зроби те саме через
+`type` і `&`. Переконайся, що поведінка однакова.
+
+**Готово, коли:** обидва варіанти компілюються, а об'єкт без `id` — ні.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що спільного в `Member` і `Movie`, що можна винести?
+2. Handbook: Object Types → Extending Types / Intersection Types.
+3. `interface Member extends Entity { name: string }`
+
+</details>
+
+### 🔴 Виклик: тип для API-відповіді
+
+Візьми публічний API без ключа (наприклад, `https://jsonplaceholder.typicode.com/users/1`). Виклич `fetch`, виведи
+відповідь у консоль, **опиши за нею** `interface` (вкладені об'єкти теж). Типізуй результат і виведи
+`user.address.city` без `any`.
+
+**Готово, коли:** `npm run typecheck` чистий, у `interface` є всі поля, що ти використовуєш, а помилка в назві
+поля (`user.adress`) ловиться компілятором.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що повертає `response.json()` за типом? Чи знає TS форму даних?
+2. Документація MDN про `fetch`; у TS-типі `Response.json()` повертає `Promise<any>`.
+3. `const user: User = await res.json();` (пам'ятай, що це лише обіцянка компілятору).
+
+</details>
+
+### У портфоліо
+
+- `src/types/club.ts` з `Member`, `Movie`, `Vote`, `ClubEvent` (експортовані).
+- `playground/api-user.ts` або подібний файл із типізованою відповіддю публічного API.
+
+## Самоперевірка
+
+<details>
+<summary>Чим `description?: string` відрізняється від `description: string | null`?</summary>
+
+Перше: поле може бути **відсутнім** (значення `undefined`). Друге: поле **є**, але може дорівнювати `null`.
+Це різні контракти API.
+
+</details>
+
+<details>
+<summary>Що робить `readonly`, і чи діє воно під час виконання?</summary>
+
+Забороняє присвоєння полю в TS-коді. Під час виконання нічого не змінюється: це лише перевірка компілятора.
+
+</details>
+
+<details>
+<summary>Коли обрати `type`, а не `interface`?</summary>
+
+Коли потрібен union, літерал, кортеж чи комбінація типів. Для простої форми об'єкта підходять обидва.
+
+</details>
+
+<details>
+<summary>Що таке excess property check?</summary>
+
+Перевірка, що в **літералі** об'єкта немає полів, яких не описано в типі.
+
+</details>
+
+<details>
+<summary>Чи гарантує `const m: Member = await res.json()`, що відповідь має форму `Member`?</summary>
+
+Ні. TS довіряє твоїй анотації; перевірити дані можна лише валідацією під час виконання.
+
+</details>
+
+<details>
+<summary>Для чого `extends` і `&`?</summary>
+
+Для складання нового типу з уже описаних: спільні поля виносять у базовий тип.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **`interface` чи `type`?** Для об'єктів майже однаково; `type` вміє union/кортежі/примітиви, `interface` —
+   declaration merging та `extends`. Головне — послідовність у проєкті.
+2. **Що означає `?` у полі?** Поле може бути відсутнє: тип `T | undefined`.
+3. **Як описати відповідь API у тестах?** Окремий тип/інтерфейс у спільному файлі; для рантайм-гарантій — валідація схемою.
+4. **Що таке declaration merging?** Кілька `interface` з однаковим іменем зливаються в один.
+5. **Чим `readonly` відрізняється від `Object.freeze`?** `readonly` — лише на рівні типів; `freeze` реально
+   блокує зміни під час виконання (поверхнево).
+6. **З пасткою: «Чи ловить TS зайві поля в `const x: Member = obj`, якщо `obj` — змінна?»** Ні, перевірка
+   зайвих полів працює лише для свіжих літералів. Змінна з додатковими полями сумісна з типом.
+
+</TabItem>
+<TabItem label="English">
+
+1. **`interface` or `type`?** Nearly equivalent for objects. `type` also handles unions, tuples and primitives;
+   `interface` supports declaration merging. Be consistent in a codebase.
+2. **What does `?` on a property mean?** The property may be absent: type `T | undefined`.
+3. **How do you type an API response in tests?** A shared type or interface; for runtime guarantees, validate with a schema.
+4. **What is declaration merging?** Several `interface` declarations with the same name merge into one.
+5. **`readonly` vs `Object.freeze`?** `readonly` is compile-time only; `freeze` actually prevents mutation at
+   runtime (shallowly).
+6. **Trap: "Does TS catch extra properties in `const x: Member = obj` when `obj` is a variable?"** No. Excess
+   property checks apply only to fresh object literals; a variable with extra fields is still assignable.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Синтаксис |
+|---|---|
+| Форма об'єкта | `interface Member { id: number; name: string }` |
+| Необов'язкове поле | `nickname?: string` |
+| Може бути `null` | `nickname: string \| null` |
+| Лише читання | `readonly id: number` |
+| Розширити | `interface A extends B { ... }` |
+| З'єднати | `type C = A & B` |
+| Словник | `{ [key: string]: number }` |
+| Масив об'єктів | `Member[]` |
+
+**Золоті правила**
+
+1. Опис форми — в одному місці, імпортуй скрізь.
+2. `?` і `null` — різні контракти; пиши точно як у API.
+3. Анотація на відповіді API — обіцянка, а не перевірка.
+
+<LessonProgress module="t01-typescript" lesson="03-objects-interfaces" />

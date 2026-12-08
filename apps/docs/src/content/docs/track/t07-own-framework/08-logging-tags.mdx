@@ -1,0 +1,428 @@
+---
+title: "Логування, теги, анотації та конвенції"
+description: "Ти додаси безпечний логер, систему тегів для вибіркових запусків і анотації, а домовленості запишеш так, щоб їх дотримувалась уся команда."
+sidebar:
+  order: 8
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Звіти Allure](/track/t07-own-framework/07-allure-reporting/) · [Паралельність і конфіг](/track/t06-playwright-architecture/07-parallel-config/) · [Конфіги під середовища](/track/t07-own-framework/02-config-environments/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- У PR потрібен швидкий прогін на 3 хвилини, а повний набір іде 40. Без тегів ти не вмієш сказати «запусти лише критичне».
+- Тест упав у CI, а в логах лише «Error: expected 200». Ти не знаєш, який користувач, яка подія, який запит.
+- Три колеги називають тести по-різному: `test1`, `should work`, `vote_ok`. У звіті неможливо зрозуміти, що перевірено.
+
+Це дрібниці, поки тестів десять. На двохстах вони визначають, чи користується командою фреймворком, чи обходить його.
+
+## Концепція
+
+### Частина 1. Логування
+
+#### Навіщо логер, коли є `console.log`
+
+`console.log` не має рівнів, не вимикається, не вміє приховувати секрети й забруднює вивід. Для тестового фреймворку потрібне мінімальне:
+
+- **рівні** (`debug`, `info`, `warn`, `error`) із порогом, що задається конфігом;
+- **контекст** (який шар, який тест);
+- **маскування** секретів;
+- вивід, що не ламає звіти.
+
+Бібліотеки (наприклад, `pino`) це вміють, але для фреймворку на старті вистачить 30 рядків. Головне — інтерфейс, який потім можна підмінити.
+
+#### Просте втілення
+
+Спершу додай у схему конфіга `LOG_LEVEL` ([урок 2](/track/t07-own-framework/02-config-environments/)):
+
+```ts
+LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+```
+
+Далі сам логер:
+
+```ts
+// src/core/logger.ts
+const order = { debug: 10, info: 20, warn: 30, error: 40 } as const;
+export type LogLevel = keyof typeof order;
+
+const SENSITIVE = /pass(word)?|token|secret|authorization|cookie/i;
+
+export function redact(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redact);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, v]) => [key, SENSITIVE.test(key) ? '[REDACTED]' : redact(v)]),
+    );
+  }
+  return value;
+}
+
+export interface Logger {
+  debug(message: string, context?: object): void;
+  info(message: string, context?: object): void;
+  warn(message: string, context?: object): void;
+  error(message: string, context?: object): void;
+}
+
+export function createLogger(scope: string, threshold: LogLevel = 'info'): Logger {
+  const write = (level: LogLevel, message: string, context?: object): void => {
+    if (order[level] < order[threshold]) return;
+    const ctx = context ? ` ${JSON.stringify(redact(context))}` : '';
+    const line = `${new Date().toISOString()} ${level.toUpperCase()} [${scope}] ${message}${ctx}\n`;
+    (level === 'error' ? process.stderr : process.stdout).write(line);
+  };
+  return {
+    debug: (m, c) => write('debug', m, c),
+    info: (m, c) => write('info', m, c),
+    warn: (m, c) => write('warn', m, c),
+    error: (m, c) => write('error', m, c),
+  };
+}
+```
+
+Що відбувається:
+
+- `order` — таблиця «вага рівня»; якщо рівень повідомлення нижчий за поріг, воно відкидається.
+- `redact` проходить по об'єкту й замінює значення полів із «чутливими» назвами. Важливо: це **захист за назвою ключа**, а не гарантія. Не покладайся на нього замість «не логуй секрети взагалі».
+- Запис через `process.stdout.write`, а не `console.log`: ESLint-правило `no-console` ([урок про lint](/track/t07-own-framework/09-lint-hooks/)) тоді лишається увімкненим для випадкових `console.log`.
+
+Використання в шарі API (фрагмент `HttpClient`):
+
+```ts
+this.log.debug('request', { method, path, data });
+// ...
+this.log.info('response', { method, path, status: result.status });
+```
+
+На `info` у консолі видно лише відповіді, на `debug` — ще й тіла запитів (але без секретів). Рівень перемикається змінною `LOG_LEVEL=debug npm test` — **без змін коду**.
+
+#### Логи, вкладення чи кроки?
+
+| Що | Куди |
+|---|---|
+| Хронологія дій тесту для людини | кроки (`test.step`) |
+| Докази падіння (запити, SQL, скріншот) | вкладення |
+| Діагностика фреймворку (повтори, таймінги, налаштування) | логер |
+
+Не дублюй: якщо інформація потрібна **кожному, хто читає звіт**, її місце — крок чи вкладення. Лог — для того, хто розбирається у фреймворку.
+
+### Частина 2. Теги
+
+#### Навіщо
+
+Тег — мітка, за якою ти **вибираєш**, що запускати. У Playwright теги задаються в описі тесту:
+
+```ts
+test('member can vote once per event', { tag: ['@smoke', '@api'] }, async ({ api }) => {
+  // ...
+});
+
+test.describe('Voting', { tag: '@regression' }, () => {
+  test('closed event rejects votes', async () => { /* ... */ });
+});
+```
+
+Запуск:
+
+```sh
+npx playwright test --grep @smoke              # лише smoke
+npx playwright test --grep-invert @slow        # усе, крім повільних
+npx playwright test --grep "@api.*@smoke"      # регулярний вираз
+```
+
+(Опція `tag` в описі тесту є в новіших версіях Playwright; у старих теги писали прямо в назві тесту — `'... @smoke'`. Перевір свою версію.)
+
+Теги також можна прив'язати до **проєктів** у конфігу, щоб `smoke` був окремою командою:
+
+```ts
+// playwright.config.ts (фрагмент)
+projects: [
+  { name: 'smoke', grep: /@smoke/ },
+  { name: 'regression', grep: /@regression/ },
+],
+```
+
+```sh
+npx playwright test --project=smoke
+```
+
+#### Система тегів: невелика й суворо визначена
+
+Погана практика — вигадувати теги «на ходу». Зроби **словник**:
+
+| Вісь | Теги | Сенс |
+|---|---|---|
+| Складність прогону | `@smoke`, `@regression` | smoke — 5–10 критичних сценаріїв, мають бути швидкими |
+| Шар | `@api`, `@ui`, `@e2e` | з чого складається тест |
+| Властивості | `@slow`, `@flaky` | позначки для виключення або моніторингу |
+
+Закріпи словник у коді, щоб не було друкарських помилок:
+
+```ts
+// src/core/tags.ts
+export const Tag = {
+  smoke: '@smoke',
+  regression: '@regression',
+  api: '@api',
+  ui: '@ui',
+  e2e: '@e2e',
+  slow: '@slow',
+} as const;
+
+export type TagName = (typeof Tag)[keyof typeof Tag];
+```
+
+```ts
+test('...', { tag: [Tag.smoke, Tag.api] }, async () => { /* ... */ });
+```
+
+Тепер `Tag.smok` не скомпілюється, і пошук за використанням працює.
+
+<Aside type="tip" title="Smoke — це контракт">
+Тест із тегом `@smoke` обіцяє: швидкий, стабільний, перевіряє критичний шлях. Нестабільний або повільний тест не може бути smoke. Якщо smoke-набір росте понад кількадесят хвилин — він перестає виконувати роль.
+</Aside>
+
+### Частина 3. Анотації
+
+Анотація — це **метадані тесту**, які бачить звіт, але які не впливають на вибір запуску.
+
+```ts
+test(
+  'vote count updates immediately',
+  {
+    tag: [Tag.ui],
+    annotation: [
+      { type: 'issue', description: 'CLUB-123' },
+      { type: 'owner', description: 'quality-team' },
+    ],
+  },
+  async () => { /* ... */ },
+);
+```
+
+(Поле `annotation` в описі тесту — у новіших версіях; перевір для своєї.)
+
+Типові корисні типи анотацій: `issue` (посилання на дефект чи історію), `owner`, `link`. Домовся про невеликий набір і не вигадуй нових.
+
+Також є **умовні модифікатори** виконання:
+
+| Виклик | Що робить |
+|---|---|
+| `test.skip(condition, 'причина')` | пропускає тест при умові |
+| `test.fixme(...)` | пропускає, бо «зламано, треба полагодити» |
+| `test.slow()` | утроює таймаут |
+| `test.fail()` | очікуємо падіння (відомий баг) |
+
+Правило: **кожен skip/fixme має причину й посилання на задачу**. Пропущений тест без причини — це забутий борг. Про «пропущені тести — не успіх» нагадує навіть правило цього проєкту: пропуск — це не зелений результат, його має бути видно.
+
+### Частина 4. Конвенції (домовленості)
+
+Конвенція — це правило, яке **записано** й **перевіряється**. Мінімум для фреймворку:
+
+**Іменування тестів.** Назва — поведінка в одному реченні: `member can vote once per event`, `API rejects an event without a title`. Антипатерни: `test1`, `vote works`, `should work`.
+
+**Файли й теки.**
+
+```text
+tests/
+├─ api/       events.spec.ts, votes.spec.ts   # одна фіча = один файл
+├─ ui/        voting.spec.ts
+└─ e2e/       vote-persisted.spec.ts
+```
+
+Суфікс `.spec.ts` для тестів, `kebab-case` для файлів, один `describe` на фічу.
+
+**Структура тесту.** Arrange → Act → Assert, відокремлені порожніми рядками; в одному тесті — одна перевірювана ідея (можна кілька `expect`, якщо вони про одне).
+
+**Мова.** Для портфоліо: назви тестів, код і документація фреймворку — англійською; пояснення для себе — де зручно.
+
+**Заборони в CI.** `forbidOnly` у конфігу — щоб випадково залишений `test.only` не «виключив» решту тестів:
+
+```ts
+export default defineConfig({
+  forbidOnly: !!process.env.CI,
+});
+```
+
+**Де це записано.** Зроби `docs/conventions.md` (або розділ у README) на одну сторінку: теги, імена, структура, правила skip. Конвенції, яких немає на папері, — лише чутки.
+
+## Типові помилки
+
+1. **Теги «на ходу».** `@important`, `@main`, `@critical-flow` — і ніхто не знає різниці. Рішення: словник у коді (`Tag`) і документ.
+2. **`console.log` по всьому фреймворку.** Шум і секрети в CI. Рішення: логер із рівнями й `no-console`.
+3. **Логування токенів і паролів.** Вони потрапляють у CI-логи, що бачать усі. Рішення: не логувати секрети; `redact` — запасна страховка.
+4. **`@smoke` на кожному тесті.** Smoke стає повним набором. Рішення: ліміт за часом і кількістю, ревʼю додавання тегів.
+5. **Пропущені тести без причини.** `test.skip()` без коментаря живе роками. Рішення: обовʼязкова причина й посилання на задачу; періодичний огляд.
+6. **Назви-«шифри».** `test1`, `check`. У звіті немає змісту. Рішення: назва = поведінка, що перевіряється.
+7. **Залишений `test.only`.** CI зелений, бо виконано один тест. Рішення: `forbidOnly`.
+
+## Документація та ресурси
+
+- [Playwright: Annotations](https://playwright.dev/docs/test-annotations) — теги, анотації, `skip`, `fixme`, `slow`, `fail`; актуальний синтаксис для твоєї версії.
+- [Playwright: Command line](https://playwright.dev/docs/test-cli) — `--grep`, `--grep-invert`, `--project`, `--list`.
+- [Playwright: Test configuration](https://playwright.dev/docs/test-configuration) — `forbidOnly`, `grep` у проєктах.
+- [Node.js: process.stdout](https://nodejs.org/api/process.html#processstdout) — що таке потоки виводу й чому `write` не додає перенос рядка.
+- [Conventional Commits](https://www.conventionalcommits.org/) — домовленість про повідомлення комітів, яка теж частина «конвенцій».
+
+## Практика
+
+### 🟢 Розминка: словник тегів
+
+**Що зробити.** Створи `src/core/tags.ts` зі словником і розстав теги на всі наявні тести (мінімум `@api`/`@ui`/`@e2e` за шаром і `@smoke` на 3–5 критичних).
+
+**Критерій готовності.** `npx playwright test --grep @smoke --list` виводить лише тести, які ти позначив; `--grep-invert @slow` не ламається, навіть якщо `@slow` ще немає.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які осі різних тегів ти хочеш розрізняти: складність, шар, властивості?
+2. Playwright: «Annotations» → «Tag tests»; CLI: `--list`.
+3. `test('...', { tag: [Tag.smoke, Tag.api] }, async ({ api }) => { ... });`
+
+</details>
+
+### 🟡 Основне: логер
+
+**Що зробити.** Реалізуй `createLogger` із рівнями та `redact`, додай `LOG_LEVEL` у конфіг, використай у `HttpClient` (запит/відповідь) і в репозиторіях (час запиту).
+
+**Критерій готовності.**
+- `LOG_LEVEL=debug npm test` показує запити, а за замовчуванням — лише важливе.
+- Unit-тест: `redact({ password: 'x', user: { token: 'y', name: 'z' } })` повертає `[REDACTED]` для `password` і `token`, а `name` лишає.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як порівняти «важливість» двох рівнів, якщо вони рядки?
+2. MDN: `Object.entries` і `Object.fromEntries`.
+3. Рекурсія для вкладених об'єктів: `value && typeof value === 'object'` → мапа по ключах.
+
+</details>
+
+### 🟡 Основне: проєкти smoke і regression
+
+**Що зробити.** Додай у `playwright.config.ts` проєкти `smoke` і `regression` на основі `grep`, плюс `forbidOnly` для CI; додай npm-скрипти `test:smoke` і `test:regression`.
+
+**Критерій готовності.** `npm run test:smoke` виконує лише smoke і закінчується за короткий час; тимчасово додай `test.only` і запусти з `CI=true` — прогін має впасти.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому `forbidOnly` залежить від змінної CI, а не вимкнений завжди?
+2. Playwright: опція `grep` для `projects`, `--project`.
+3. `{ name: 'smoke', grep: /@smoke/ }`
+
+</details>
+
+### 🔴 Виклик: перевірка конвенцій автоматично
+
+**Що зробити.** Напиши скрипт `scripts/check-conventions.ts`, який викликає `playwright test --list --reporter=json`, читає результат і падає, якщо будь-який тест не має **рівно одного** тега шару (`@api`/`@ui`/`@e2e`) або має назву з одного слова.
+
+**Критерій готовності.** Скрипт повертає код 1 і виводить назви порушників; після виправлення — код 0. Підключений як `npm run check:conventions`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який вбудований модуль Node запускає зовнішню команду й читає її вивід? Згадай [процеси й CLI](/track/t02-nodejs/08-child-process-cli/).
+2. Playwright: JSON reporter; перевір структуру результату (`suites`, `specs`, `tags`) для своєї версії.
+3. Каркас: `execFileSync('npx', ['playwright', 'test', '--list', '--reporter=json'], { encoding: 'utf8' })` → `JSON.parse`; на Windows може знадобитись `shell: true`.
+
+</details>
+
+### У портфоліо
+
+- `src/core/logger.ts`, `src/core/tags.ts`; `LOG_LEVEL` у `.env.example`.
+- `docs/conventions.md`: словник тегів, іменування, правила skip, мова.
+- npm-скрипти `test:smoke`, `test:regression`.
+
+## Самоперевірка
+
+<details>
+<summary>Чим тег відрізняється від анотації?</summary>
+
+Тег використовується для **вибору** запуску (`--grep`, `projects`). Анотація — метадані (issue, owner), які показує звіт, але на вибір вони не впливають.
+
+</details>
+
+<details>
+<summary>Чому не варто використовувати `console.log` у фреймворку?</summary>
+
+Немає рівнів, не вимикається, шумить, не маскує секрети. Логер із порогом і `redact` керований через `LOG_LEVEL`.
+
+</details>
+
+<details>
+<summary>Що таке smoke-набір і яка вимога до його тестів?</summary>
+
+Невеликий швидкий набір критичних сценаріїв; кожен тест у ньому має бути швидким і стабільним.
+
+</details>
+
+<details>
+<summary>Навіщо `forbidOnly`?</summary>
+
+Щоб забутий `test.only` не змусив CI виконати єдиний тест і показати зелений результат.
+
+</details>
+
+<details>
+<summary>Що має містити `test.skip` у хорошому проєкті?</summary>
+
+Причину й посилання на задачу, інакше це забутий борг.
+
+</details>
+
+<details>
+<summary>Чому `redact` — не гарантія безпеки?</summary>
+
+Він працює за назвами ключів: секрет у полі з несподіваною назвою або всередині рядка пройде. Головне правило — не передавати секрети в логер взагалі.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як ти розділяєш швидкі й повні прогони?** Теги `@smoke`/`@regression`, проєкти Playwright з `grep`, окремі npm-скрипти й різні тригери в CI.
+2. **Що логуєш у тестовому фреймворку?** Діагностику фреймворку з рівнями; докази падіння — вкладення; хід сценарію — кроки.
+3. **Як гарантуєш, що секрети не потраплять у логи?** Не логую їх, маскую за назвами ключів, перевіряю унітестом, обмежую `debug` у CI.
+4. **Як зберегти єдиний стиль у команді?** Документ конвенцій, словник тегів у коді, lint і скрипти-перевірки, review.
+5. **Що робиш із нестабільним тестом?** Позначаю (`@flaky`/анотація із задачею), виключаю з блокувальних перевірок, фіксую причину; не залишаю мовчки пропущеним.
+6. **Пастка: «Чи можна позначити `@smoke` усе, щоб було безпечніше?»** Тоді smoke втрачає сенс: він має бути швидким і давати негайний сигнал про зламаний критичний шлях.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you separate fast and full runs?** Tags such as `@smoke` and `@regression`, Playwright projects with `grep`, separate npm scripts and different triggers in CI.
+2. **What do you log in a test framework?** Framework diagnostics with levels; failure evidence goes into attachments; scenario progress goes into steps.
+3. **How do you keep secrets out of logs?** I never log them, mask by key name as a safety net, cover it with a unit test and limit debug output in CI.
+4. **How do you keep a consistent style across a team?** A conventions document, a tag vocabulary in code, lint rules, check scripts and code review.
+5. **What do you do with a flaky test?** Mark it with a tag or annotation linked to a ticket, keep it out of blocking checks, find the root cause; never leave it silently skipped.
+6. **Trap: "Why not tag everything as `@smoke` to be safe?"** Then smoke loses its purpose. It must stay fast and give an immediate signal that a critical path is broken.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Позначити тест | `tag` | `test('...', { tag: [Tag.smoke] }, ...)` |
+| Запустити за тегом | `--grep` | `npx playwright test --grep @smoke` |
+| Виключити | `--grep-invert` | `--grep-invert @slow` |
+| Проєкт за тегом | `grep` у `projects` | `{ name: 'smoke', grep: /@smoke/ }` |
+| Анотація | `annotation` | `{ type: 'issue', description: 'CLUB-1' }` |
+| Рівень логів | змінна | `LOG_LEVEL=debug npm test` |
+| Заборонити `only` у CI | конфіг | `forbidOnly: !!process.env.CI` |
+
+**Золоті правила**
+
+1. Теги — це закритий словник у коді, а не вільний текст.
+2. Секрети не потрапляють у логи, кроки й вкладення.
+3. Правило, що не записане й не перевіряється, — не правило.
+
+<LessonProgress module="t07-own-framework" lesson="08-logging-tags" />

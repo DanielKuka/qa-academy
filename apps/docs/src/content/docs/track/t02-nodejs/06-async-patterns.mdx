@@ -1,0 +1,425 @@
+---
+title: "Async у Node: таймери, AbortController, пулі завдань"
+description: "Ти скасовуєш довгі операції через AbortController, обмежуєш паралельність пулом, пишеш retry і waitFor без sleep."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Файли й шляхи](/track/t02-nodejs/05-fs-path-streams/) · [async/await у TS](/track/t01-typescript/08-async-ts/) · [Таймери і polling без sleep](/modules/02-async/) · [Runtime і event loop](/track/t02-nodejs/01-runtime-event-loop/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+**Паралельний прогін з лімітом.** Тобі треба створити 500 тестових користувачів через API. Послідовно — 10 хвилин.
+`Promise.all` на всіх одразу — сервіс відповідає `429 Too Many Requests` або падає. Потрібен **пул**: 10 запитів
+одночасно.
+
+**Нестабільний сервіс.** Після деплою API 20 секунд «прокидається»: перші запити таймаутяться. Тест, що
+чекає фіксовану паузу, флейкає. Потрібні **retry з backoff** і **waitFor** з таймаутом.
+
+**Підвислий запит.** Один запит не отримує відповіді, і весь прогін висить до глобального таймаута CI на 60 хвилин.
+`AbortSignal.timeout` скасовує його через 5 секунд з ясною помилкою.
+
+## Концепція
+
+### Таймери як проміси: `node:timers/promises`
+
+Класичний `setTimeout` приймає колбек. Для `async/await` є промісна версія:
+
+```ts
+import { setTimeout as sleep } from 'node:timers/promises';
+
+console.log('до');
+await sleep(500);          // пауза 0,5 с
+console.log('після');
+```
+
+Це корисно для **затримок між спробами** або імітації повільності в моках. Але `sleep` як спосіб «почекати,
+поки щось станеться» — антипатерн (курс, урок про polling). Нижче — правильні альтернативи.
+
+### AbortController: стандартний спосіб скасувати
+
+**Проблема.** Проміс не можна «вбити» ззовні: запит, що вже полетів, продовжить працювати. Для скасування в
+сучасному JS/Node є пара **`AbortController` / `AbortSignal`**:
+
+- `AbortController` — «пульт» з методом `abort()`;
+- `AbortSignal` (`controller.signal`) — «лампочка», яку передають в операцію; операція слухає сигнал і зупиняється.
+
+```ts
+const controller = new AbortController();
+
+setTimeout(() => controller.abort(), 100);   // через 100 мс натискаємо «скасувати»
+
+try {
+  await fetch('https://example.test/slow', { signal: controller.signal });
+} catch (err) {
+  if (err instanceof Error && err.name === 'AbortError') {
+    console.log('скасовано');
+  } else {
+    throw err;
+  }
+}
+```
+
+Сигнал приймають `fetch`, `timers/promises`, `fs/promises` (читання/запис), `child_process`, `events.once`,
+`node:test` та багато бібліотек (зокрема Playwright). Власні функції теж можуть його підтримувати.
+
+### Таймаут одним рядком: `AbortSignal.timeout`
+
+```ts
+const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+```
+
+Якщо за 5 с відповіді немає, `fetch` відхиляється помилкою. Для таймаута це дає чітку причину падіння
+замість зависання. Назва помилки в такому разі — `TimeoutError`, а при ручному `abort()` — `AbortError`.
+Перевір точні назви на власній версії Node (див. практику).
+
+### Об'єднання сигналів: `AbortSignal.any`
+
+Операція має зупинитись і при таймауті, і при ручному скасуванні (наприклад, тест завершено):
+
+```ts
+const manual = new AbortController();
+const signal = AbortSignal.any([manual.signal, AbortSignal.timeout(5000)]);
+await fetch(url, { signal });
+```
+
+### Власна функція з підтримкою скасування
+
+```ts
+import { setTimeout as sleep } from 'node:timers/promises';
+
+export async function waitFor<T>(
+  check: () => Promise<T | undefined>,
+  { timeoutMs = 5000, intervalMs = 200 } = {},
+): Promise<T> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  while (!signal.aborted) {
+    const value = await check();
+    if (value !== undefined) return value;
+    try {
+      await sleep(intervalMs, undefined, { signal });   // перерветься, коли спливе таймаут
+    } catch {
+      break;
+    }
+  }
+  throw new Error(`waitFor: умова не виконалась за ${timeoutMs} мс`);
+}
+```
+
+Використання:
+
+```ts
+const event = await waitFor(async () => {
+  const res = await fetch(`${baseUrl}/events/42`);
+  return res.ok ? await res.json() : undefined;   // undefined = «ще ні», пробуємо знову
+});
+```
+
+**Чому це краще за `sleep(5000)`:** тест чекає рівно стільки, скільки треба (інколи 200 мс, інколи 4 с),
+а в разі неуспіху падає з ясним повідомленням. Така ж ідея лежить в основі авто-очікувань Playwright.
+
+### Retry з експоненційним backoff
+
+Тимчасові збої (мережа, 503) варто повторювати, **з наростаючими паузами**:
+
+```ts
+import { setTimeout as sleep } from 'node:timers/promises';
+
+export async function retry<T>(
+  fn: (attempt: number) => Promise<T>,
+  { retries = 3, baseDelayMs = 200, signal }: { retries?: number; baseDelayMs?: number; signal?: AbortSignal } = {},
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= retries + 1; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastError = err;
+      if (attempt > retries) break;
+      await sleep(baseDelayMs * 2 ** (attempt - 1), undefined, { signal });   // 200, 400, 800 мс…
+    }
+  }
+  throw lastError;
+}
+```
+
+<Aside type="caution" title="Що можна повторювати">
+Повторюй **ідемпотентні** операції (GET, PUT) і тимчасові помилки (мережа, 502/503/504). Повтор POST, що
+створює замовлення, може створити дубль. Помилки бізнес-логіки (400, 404) повторювати безглуздо.
+Додатково до експоненційної паузи часто додають **jitter** (випадкову добавку), щоб клієнти не «били»
+сервіс хвилями.
+</Aside>
+
+### Обмеження паралельності: пул завдань
+
+`Promise.all(items.map(task))` запускає **усе одразу**. Для 500 запитів це може покласти і сервіс, і твій
+клієнт. **Пул** (concurrency limit) тримає в роботі не більше N завдань:
+
+```ts
+export async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+
+  async function run(): Promise<void> {
+    while (next < items.length) {
+      const index = next++;                      // синхронно «забираємо» наступне завдання
+      results[index] = await worker(items[index]!, index);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  return results;
+}
+```
+
+Як це працює: запускаємо `limit` «воркерів». Кожен у циклі бере наступний індекс і чекає на виконання.
+Щойно воркер звільнився — бере наступне. Тому одночасно виконується не більше `limit` завдань, а
+порядок **результатів** збережено за індексом.
+
+Чому `next++` безпечний: JS однопотоковий (урок 1), між `next < items.length` і `next++` не може
+втрутитись інший код.
+
+```ts
+const users = await mapLimit(userNames, 10, (name) => createUser(name));
+```
+
+Готові бібліотеки: `p-limit`, `p-map`. Спершу напиши свій пул, щоб розуміти механіку, а в роботі
+користуйся перевіреною бібліотекою.
+
+### `Promise.all`, `allSettled`, `race` — коли що
+
+| Метод | Поведінка | Для чого |
+|---|---|---|
+| `Promise.all` | падає на першій помилці | усе обов'язкове |
+| `Promise.allSettled` | чекає всіх, дає статуси | зібрати всі результати/помилки |
+| `Promise.race` | перший завершений (успіх чи помилка) | таймаут-«перегони» |
+| `Promise.any` | перший **успішний** | кілька дзеркал/джерел |
+
+Пам'ятай: коли `Promise.all` відхилився, **інші проміси не скасовуються** — вони продовжують виконуватись.
+Для справжнього скасування передавай їм спільний `AbortSignal`.
+
+### Graceful shutdown: завершення без обривів
+
+Довгий процес (мок-сервер, воркер) має коректно зупинятись на `Ctrl+C` / сигнал від CI:
+
+```ts
+const controller = new AbortController();
+
+process.on('SIGINT', () => controller.abort());
+process.on('SIGTERM', () => controller.abort());
+
+await runWorker(controller.signal);   // воркер перевіряє signal і виходить
+```
+
+Далі (урок про процеси) повернемось до exit codes і сигналів.
+
+### Необроблені відхилення: `unhandledRejection`
+
+Проміс, що відхилився й ніким не оброблений, у сучасному Node **завершує процес** помилкою. Це добре: хибки
+не губляться. У CLI/скриптах ловлять усе на верхньому рівні й виходять з ненульовим кодом:
+
+```ts
+main().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});
+```
+
+## Типові помилки
+
+1. **`await` у циклі там, де потрібна паралельність.** 100 незалежних запитів по черзі — повільно. Використай
+   `Promise.all` або пул.
+2. **`Promise.all` на сотні запитів.** Перевантаження; потрібен ліміт (`mapLimit`).
+3. **Фіксований `sleep` замість очікування умови.** Флейк або зайві хвилини; `waitFor` з таймаутом.
+4. **Retry усього підряд.** Дублі через POST, марні спроби на 400. Повторюй тільки доречне.
+5. **Нескасовані «хвости».** Після таймаута тест іде далі, а запит і далі працює й змінює дані. Передавай
+   `signal`.
+6. **Порожній `catch {}`.** Гасить `AbortError` разом з реальними помилками. Розрізняй за `err.name`.
+7. **Забутий `await`.** Проміс «плаває» без обробки, помилка прилітає пізніше й губиться у випадковому тесті.
+
+## Документація та ресурси
+
+1. [MDN: AbortController](https://developer.mozilla.org/en-US/docs/Web/API/AbortController) — API та приклади.
+2. [MDN: AbortSignal](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) — `timeout()`, `any()`, `aborted`.
+3. [Node.js API: Timers Promises](https://nodejs.org/docs/latest/api/timers.html) — розділ «Timers Promises API».
+4. [MDN: Promise](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise) —
+   `all`, `allSettled`, `race`, `any`.
+5. [Node.js API: Globals (fetch, AbortController)](https://nodejs.org/docs/latest/api/globals.html) —
+   які глобальні об'єкти доступні.
+
+## Практика
+
+Усе в `src/utils/async.ts` портфоліо (потім використаємо у фреймворку).
+
+### 🟢 Розминка: різні помилки скасування
+
+Скасуй `sleep(1000)` двома способами: через `controller.abort()` та через `AbortSignal.timeout(50)`. Виведи
+`err.name` і `err.message` в обох випадках.
+**Критерій:** у `NOTES.md` записано, якими назвами помилок відрізняються ручне скасування й таймаут на твоїй
+версії Node.
+
+<details>
+<summary>Підказки</summary>
+
+1. Куди передається signal у `sleep`?
+2. Третій аргумент `timers/promises.setTimeout` — опції.
+3. `await sleep(1000, undefined, { signal })`
+
+</details>
+
+### 🟡 Основне: `mapLimit`
+
+Реалізуй `mapLimit` (без підглядання у тексті уроку, лише за описом ідеї). Доведи, що ліміт працює.
+**Критерій:** при `limit = 3` і 10 завданнях лічильник «одночасно активних» ніколи не перевищує 3; результати
+повертаються в порядку вхідного масиву; 10 завдань по 100 мс займають ≈ 400 мс, а не 1000.
+
+<details>
+<summary>Підказки</summary>
+
+1. Скільки «воркерів» треба запустити і що кожен робить у циклі?
+2. Як воркери діляться спільним індексом, не наступаючи один на одного?
+3. Лічильник: збільшуй перед завданням, зменшуй у `finally`; пік зберігай окремо.
+
+</details>
+
+### 🟡 Основне: `waitFor` і `retry`
+
+Реалізуй `waitFor(check, { timeoutMs, intervalMs })` і `retry(fn, { retries, baseDelayMs })`. Перевір на «нестабільній»
+функції, що падає перші 2 рази.
+**Критерій:** `retry` успішно повертає значення з 3-ї спроби; `waitFor` падає з читабельним повідомленням,
+якщо умова ніколи не виконується; час очікування між спробами зростає (виведи його в лог).
+
+<details>
+<summary>Підказки</summary>
+
+1. Як зробити, щоб пауза між спробами не пережила таймаут?
+2. Подивись, як `AbortSignal.timeout` поєднується з `sleep` через опцію `signal`.
+3. Пауза: `baseDelayMs * 2 ** (attempt - 1)`.
+
+</details>
+
+### 🔴 Виклик: масове створення даних
+
+Підніми простий локальний мок-сервер на `node:http` (з 20 % випадкових відповідей `503` та затримкою 50–200 мс).
+Створи через `mapLimit` + `retry` + `AbortSignal.timeout` 100 «учасників» (`POST /members`).
+**Критерій:** усі 100 успішно створені; одночасно ніколи більше 10 запитів; у виводі — кількість retry; при
+вимкненому сервері скрипт завершується за скінченний час з ненульовим `exitCode`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які з помилок варто повторювати, а які — ні?
+2. Міні-HTTP-сервер: урок 7 цього модуля; поки зроби заглушку-функцію з випадковою помилкою замість мережі.
+3. Не повторюй POST без ідентифікатора запиту, якщо сервер може створити дубль (для мока — перевір по `id`).
+
+</details>
+
+### У портфоліо
+
+- `src/utils/async.ts` із `mapLimit`, `retry`, `waitFor` (експорти named).
+- `NOTES.md` із відповіддю «`Promise.all` vs пул vs `allSettled`: коли що».
+
+## Самоперевірка
+
+<details>
+<summary>Навіщо `AbortSignal.timeout(ms)`?</summary>
+
+Задає таймаут для `fetch` та інших операцій, що підтримують signal: без нього запит може висіти необмежено.
+
+</details>
+
+<details>
+<summary>Чому `Promise.all` не скасовує решту промісів при помилці?</summary>
+
+Проміс не має механізму скасування; `Promise.all` лише перестає чекати. Скасування — через спільний `AbortSignal`.
+
+</details>
+
+<details>
+<summary>Як працює пул на `limit` воркерах?</summary>
+
+`limit` циклів беруть наступний індекс завдання, виконують його, беруть наступне — доки завдання не закінчаться.
+
+</details>
+
+<details>
+<summary>Що можна безпечно повторювати?</summary>
+
+Ідемпотентні операції й тимчасові помилки (мережа, 502/503/504); не бізнес-помилки й не POST без захисту від дублів.
+
+</details>
+
+<details>
+<summary>Чим `waitFor` краще за `sleep`?</summary>
+
+Чекає рівно потрібний час, завершується одразу після виконання умови й має ясну помилку за таймаутом.
+
+</details>
+
+<details>
+<summary>Що станеться з відхиленим промісом, який ніхто не обробив?</summary>
+
+У сучасному Node це `unhandledRejection`: процес завершується з помилкою.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як скасувати `fetch`?** `AbortController`/`AbortSignal`; `AbortSignal.timeout` для таймаута.
+2. **Як обмежити кількість одночасних запитів?** Пул/семафор: `p-limit` або власний `mapLimit`.
+3. **`Promise.all` vs `allSettled`?** Перший падає на першій помилці, другий збирає всі результати.
+4. **Що таке exponential backoff і jitter?** Зростання паузи між спробами й випадкове зміщення проти хвиль навантаження.
+5. **Чому `sleep(5000)` у тесті — погано?** Нестабільно й повільно; чекай на умову.
+6. **Як зупинити довгий процес коректно?** Обробка `SIGINT`/`SIGTERM`, `AbortController`, закриття ресурсів.
+7. **Пастка:** «`Promise.race` з таймером скасує повільний запит». Ні: запит триватиме; скасовує лише `signal`.
+8. **Пастка:** «`async`-функція в `forEach` виконається по черзі». Ні, запуститься одразу вся, і `forEach` на неї не чекає.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you cancel a `fetch`?** Pass an `AbortSignal`; `AbortSignal.timeout()` gives a timeout.
+2. **How do you cap concurrent requests?** A pool or semaphore: `p-limit` or a hand-written `mapLimit`.
+3. **`Promise.all` vs `allSettled`?** `all` rejects on the first failure; `allSettled` waits and reports every outcome.
+4. **What are exponential backoff and jitter?** Growing delays between retries plus randomness to avoid thundering herds.
+5. **Why is a fixed `sleep(5000)` in a test bad?** Slow and flaky; wait for a condition with a timeout instead.
+6. **How do you stop a long-running process gracefully?** Handle `SIGINT`/`SIGTERM`, abort in-flight work, close resources.
+7. **Trap: "`Promise.race` with a timer cancels the slow request."** It does not; the request keeps running. Only an
+   `AbortSignal` cancels it.
+8. **Trap: "An `async` callback in `forEach` runs sequentially."** All callbacks start at once and `forEach`
+   does not await them.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Пауза | `timers/promises` | `await sleep(200)` |
+| Таймаут запиту | `AbortSignal.timeout` | `fetch(url, { signal: AbortSignal.timeout(5000) })` |
+| Ручне скасування | `AbortController` | `const c = new AbortController(); c.abort()` |
+| Таймаут + ручне | `AbortSignal.any` | `AbortSignal.any([c.signal, AbortSignal.timeout(5000)])` |
+| Паралельно все | `Promise.all` | `await Promise.all(tasks)` |
+| Усі статуси | `Promise.allSettled` | `await Promise.allSettled(tasks)` |
+| З лімітом | пул | `await mapLimit(items, 10, worker)` |
+| Нестабільне | retry + backoff | `await retry(() => call(), { retries: 3 })` |
+| Чекати умову | `waitFor` | `await waitFor(check, { timeoutMs: 5000 })` |
+
+**Золоті правила:**
+
+1. Кожна мережева операція — з таймаутом.
+2. Паралельність має ліміт; повторюй лише безпечне.
+3. Чекай на умову, а не на час.
+
+<LessonProgress module="t02-nodejs" lesson="06-async-patterns" />

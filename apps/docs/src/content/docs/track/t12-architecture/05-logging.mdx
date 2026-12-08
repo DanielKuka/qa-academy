@@ -1,0 +1,417 @@
+---
+title: "Логування: структуровані логи, кореляція"
+description: "Ти додаєш структуровані логи з correlation id, що проходить через HTTP і чергу, і вмієш шукати причину збою за ними."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Кешування](/track/t12-architecture/04-caching-redis/) · [Node.js](/track/t02-nodejs/) · [Асинхронність](/modules/02-async/).
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Тест на CI впав: `POST /votes` повернув `500`. У логах 40 тисяч рядків за хвилину, і серед них:
+
+```text
+Error: connect ECONNREFUSED 10.0.0.5:6379
+Vote saved
+Error: connect ECONNREFUSED 10.0.0.5:6379
+```
+
+Який із цих рядків стосується **твого** запиту? Невідомо. Це логи, написані для людини, що читає їх очима,
+а не для пошуку. Кращий варіант: кожен рядок — JSON із полем `correlationId`, і за одним id ти показуєш увесь шлях
+запиту: API, кеш, черга, воркер.
+
+Для QA логи — головний інструмент розбору збоїв, особливо тих, що не відтворюються. Другий бонус: тести
+можуть **перевіряти логи** (наприклад, що чутливі дані не потрапили в журнал).
+
+## Концепція
+
+### Лог для людини проти лога для машини
+
+Було:
+
+```text
+[2026-03-01 12:00:01] Vote saved for user 42 on movie 7
+```
+
+Стало (**структурований лог**, structured log):
+
+```json
+{"level":"info","time":"2026-03-01T12:00:01.123Z","service":"api","correlationId":"b7f1c9d0","msg":"vote saved","memberId":"42","movieId":"7","durationMs":18}
+```
+
+Різниця: кожне значення — окреме поле. Систему логів (Loki, Elasticsearch, CloudWatch та ін.) можна
+запитати: «покажи всі `level=error` для `correlationId=b7f1c9d0`». З рядком тексту довелося б писати регулярки.
+
+Правила структурованого логування:
+
+- **один рядок — один JSON-об'єкт**; повідомлення (`msg`) коротке й стале, змінні дані — у полях;
+- мова повідомлень — стабільна (англійська чи українська, але одна), без вкрапленого id: `"vote saved"`, а не `"vote 123 saved"`;
+- час у форматі ISO, рівень — словом.
+
+### Рівні логування
+
+| Рівень | Для чого | Приклад |
+|---|---|---|
+| `error` | Операція не вдалась, потрібна увага | Не вдалось записати голос |
+| `warn` | Підозріло, але система впоралась | Кеш недоступний, йдемо в БД |
+| `info` | Важливі бізнес-події | `vote saved` |
+| `debug` | Деталі для розробки | Параметри запиту до БД |
+
+У проді зазвичай `info`; `debug` вмикають тимчасово. Рівень задає конфіг: `LOG_LEVEL=debug`.
+
+Типова помилка: логувати `error` для того, що не є помилкою (користувач ввів неправильний пароль — це `info`/`warn`).
+Тоді алерти по `error` шумлять, і справжні проблеми тонуть.
+
+### Бібліотека pino
+
+`pino` — швидкий JSON-логер для Node.js (`npm install pino`).
+
+```ts
+import pino from 'pino';
+
+export const logger = pino({
+  level: process.env.LOG_LEVEL ?? 'info',
+  base: { service: 'api' },                       // додається до кожного рядка
+  timestamp: pino.stdTimeFunctions.isoTime,
+  formatters: { level: (label) => ({ level: label }) },
+});
+
+logger.info({ memberId: '42', movieId: '7' }, 'vote saved');
+logger.error({ err: new Error('boom') }, 'vote failed');   // pino вміє серіалізувати поле err
+```
+
+Перший аргумент — об'єкт із полями, другий — повідомлення. Для NestJS існує інтеграція (`nestjs-pino`) — перевір
+її документацію для своєї версії; ідеї нижче не залежать від неї.
+
+### Correlation id: нитка через систему
+
+**Correlation id** (він же request id) — унікальний ідентифікатор запиту, який додається до **кожного** логу,
+що стосується цього запиту, і передається далі між сервісами.
+
+Правила:
+
+1. Якщо клієнт надіслав `x-correlation-id` — використати його; інакше згенерувати новий.
+2. Додати його до кожного рядка логу.
+3. Повернути у заголовку відповіді (тоді QA, побачивши помилку, бере id і шукає логи).
+4. Передавати в усі вихідні виклики (HTTP-заголовок, поле в задачі черги).
+
+### Як не передавати id вручну в кожну функцію: AsyncLocalStorage
+
+У Node.js `AsyncLocalStorage` (модуль `node:async_hooks`) зберігає дані «поточного запиту» так, що вони
+доступні в усьому ланцюжку асинхронних викликів без передачі аргументом.
+
+```ts
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import type { Request, Response, NextFunction } from 'express';
+
+type RequestContext = { correlationId: string };
+export const requestContext = new AsyncLocalStorage<RequestContext>();
+
+export function correlationMiddleware(req: Request, res: Response, next: NextFunction) {
+  const incoming = req.header('x-correlation-id');
+  const correlationId = incoming ?? randomUUID();
+  res.setHeader('x-correlation-id', correlationId);
+  requestContext.run({ correlationId }, () => next());   // увесь подальший код бачить цей контекст
+}
+
+export function currentCorrelationId(): string | undefined {
+  return requestContext.getStore()?.correlationId;
+}
+```
+
+Тепер логер може автоматично додавати id:
+
+```ts
+export function log() {
+  const id = currentCorrelationId();
+  return id ? logger.child({ correlationId: id }) : logger;
+}
+
+// будь-де в коді:
+log().info({ memberId }, 'vote saved');   // у рядку буде correlationId
+```
+
+Що відбувається: `run` «відкриває» контекст для функції `next` і всіх асинхронних продовжень усередині.
+Паралельні запити не плутаються: кожен має власний контекст.
+
+### Передача id у чергу та між сервісами
+
+Контекст `AsyncLocalStorage` **не перетинає процеси**. Через Redis воркер у іншому процесі нічого не знає про
+запит. Тому id кладемо в дані задачі та відновлюємо у воркері:
+
+```ts
+// продюсер (в API)
+await notificationsQueue.add('vote-cast', { ...payload, correlationId: currentCorrelationId() });
+
+// воркер
+const worker = new Worker('notifications', async (job) => {
+  await requestContext.run({ correlationId: job.data.correlationId ?? randomUUID() }, async () => {
+    log().info({ jobId: job.id }, 'notification started');
+    await send(job.data);
+    log().info({ jobId: job.id }, 'notification sent');
+  });
+}, { connection });
+```
+
+І для вихідних HTTP-запитів: `headers: { 'x-correlation-id': currentCorrelationId() ?? '' }`.
+Тоді за одним id видно весь шлях: API -> черга -> воркер -> зовнішній сервіс.
+
+### Що не можна логувати
+
+- паролі, токени, повні номери карток, персональні дані;
+- тіла запитів «про всяк випадок»;
+- секрети з env.
+
+`pino` вміє **редагувати (redact)** вказані поля:
+
+```ts
+const logger = pino({
+  redact: { paths: ['password', 'req.headers.authorization', '*.token'], censor: '[REDACTED]' },
+});
+logger.info({ password: 'secret', user: 'a' }, 'login');  // password -> "[REDACTED]"
+```
+
+(Перевір актуальний синтаксис шляхів у документації pino для своєї версії.)
+
+### Читання логів під час розбору збою
+
+Алгоритм:
+
+1. Знайди **correlation id** (із заголовка відповіді, зі звіту тесту або з першої помилки).
+2. Відфільтруй логи за ним, відсортуй за часом.
+3. Знайди **перший** рядок із помилкою (подальші — наслідки).
+4. Порівняй з ланцюжком у щасливому сценарії: де гілки розійшлись?
+
+Локально без системи логів допоможе `jq`:
+
+```sh
+docker compose logs api --no-log-prefix | jq -c 'select(.correlationId=="b7f1c9d0")'
+```
+
+### Тестування логів
+
+Логи можна перевіряти: підміни стрім, у який пише `pino`.
+
+```ts
+import { test, expect } from '@playwright/test';
+import pino from 'pino';
+
+test('логер не пише пароль', () => {
+  const lines: string[] = [];
+  const testLogger = pino(
+    { redact: { paths: ['password'], censor: '[REDACTED]' } },
+    { write: (chunk: string) => { lines.push(chunk); } },   // свій "потік": зберігаємо рядки
+  );
+
+  testLogger.info({ password: 'hunter2', user: 'anna' }, 'login');
+
+  const record = JSON.parse(lines[0]) as Record<string, unknown>;
+  expect(record.password, 'пароль не повинен потрапляти в лог').toBe('[REDACTED]');
+  expect(JSON.stringify(record)).not.toContain('hunter2');
+});
+
+test('correlation id з запиту потрапляє у відповідь', async ({ request }) => {
+  const res = await request.get('/events', { headers: { 'x-correlation-id': 'test-123' } });
+  expect(res.headers()['x-correlation-id']).toBe('test-123');
+});
+```
+
+Значення `censor` задаємо явно й перевіряємо те саме значення. Для великих систем додають й «лог-асерції» в e2e: після тесту дістають логи за
+correlation id й перевіряють, що немає неочікуваних `error`.
+
+## Типові помилки
+
+1. **Логи рядками з вкрапленими id.** Не знайти й не згрупувати. Правильно: повідомлення стале, дані — в полях.
+2. **Немає correlation id.** Паралельні запити в логах перемішані. Правильно: middleware + `AsyncLocalStorage`.
+3. **Id не передається в чергу чи в сусідній сервіс.** Нитка рветься на межі процесів. Правильно: у payload
+   задачі й у заголовку.
+4. **Логувати чутливі дані.** Витік у системі логів, до якої має доступ багато людей. Правильно: `redact`,
+   список заборонених полів, перевірка тестом.
+5. **Усе на `error` або усе на `info`.** Шум знецінює алерти. Правильно: рівні за призначенням.
+6. **Логувати в циклі на `debug` у проді.** Забиває диск і сповільнює систему. Правильно: рівень із конфігу,
+   `debug` увімкнено лише тимчасово.
+7. **`console.log` у проді.** Немає рівнів, структури й контексту. Правильно: єдиний логер.
+
+## Документація та ресурси
+
+- [pino (GitHub)](https://github.com/pinojs/pino) — README: базове використання, child loggers, redaction; докладніші сторінки — у папці docs репозиторію.
+- [Node.js: AsyncLocalStorage](https://nodejs.org/api/async_context.html) — сторінка «Asynchronous context tracking».
+- [The Twelve-Factor App: Logs](https://12factor.net/logs) — чому логи — це потік подій, а не файли.
+- [jq: Manual](https://jqlang.github.io/jq/manual/) — для фільтрації JSON-логів у терміналі (потрібні `select` і `-c`).
+- [OWASP: Logging Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html) — що логувати й чого не логувати.
+
+## Практика
+
+### 🟢 Розминка: перший JSON-лог
+
+Підключи `pino` у `apps/api`, заміни `console.log` у одному модулі на `logger.info` з полями.
+
+**Критерій готовності:** у консолі API кожен лог — валідний JSON із `level`, `time`, `service`, `msg` і полями
+події; `LOG_LEVEL=debug` показує додаткові рядки, а `warn` — приховує `info`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чим відрізняється перший аргумент `logger.info` від другого?
+2. Подивись у README pino розділ про рівні.
+3. `logger.info({ memberId, movieId }, 'vote saved')`.
+
+</details>
+
+### 🟡 Основне 1: correlation id наскрізно
+
+Додай middleware з `AsyncLocalStorage`: id береться із заголовка або генерується, повертається у відповіді
+й автоматично потрапляє в кожен лог. Передай id у задачу BullMQ і відновлюй у воркері.
+
+**Критерій готовності:** надішли `POST /votes` із заголовком `x-correlation-id: demo-1`; у логах API **і воркера**
+є рядки з `"correlationId":"demo-1"`; `jq 'select(.correlationId=="demo-1")'` показує повний шлях.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи бачить воркер (інший процес) `AsyncLocalStorage` API?
+2. Подивись у документації Node метод `run` й різницю з `enterWith`.
+3. `requestContext.run({ correlationId }, () => next())` — каркас із уроку.
+
+</details>
+
+### 🟡 Основне 2: тести логів
+
+Напиши тести: (а) відповідь повертає `x-correlation-id` (вхідний або згенерований); (б) логер не пише `password`
+і `authorization`; (в) воркер логує `correlationId` із задачі.
+
+**Критерій готовності:** три тести зелені; (б) падає, якщо прибрати `redact`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як перехопити вивід логера в тесті, не читаючи stdout?
+2. Подивись документацію pino про destination streams.
+3. `pino(opts, { write: (s: string) => lines.push(s) })`.
+
+</details>
+
+### 🔴 Виклик: розслідування збою
+
+Додай у код збій (наприклад, воркер кидає помилку на 30 % задач). Згенеруй 50 голосів, обери одне невдале
+сповіщення й **лише за логами** відтвори хронологію: коли надійшов запит, коли поставлено задачу, скільки було
+спроб, чим закінчилось. Запиши це як «postmortem» на пів сторінки.
+
+**Критерій готовності:** у `docs/` — нотатка з correlation id, хронологією з часом і висновком про причину;
+нотатка відтворюється командою `jq`, наведеною в тексті.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який рядок логу перший показує збій?
+2. Додай у воркері лог зі `job.attemptsMade` на кожну спробу.
+3. `jq -c 'select(.correlationId=="...") | {time, msg, jobId}'`.
+
+</details>
+
+### У портфоліо
+
+- Єдиний логер (`src/logging/`) з `redact` і middleware кореляції.
+- Тести логування й кореляції (у тому числі воркера).
+- У `docs/architecture.md` — розділ «Спостережуваність: логи» з прикладом розслідування за correlation id.
+
+## Самоперевірка
+
+<details>
+<summary>Чому структуровані логи кращі за текстові?</summary>
+
+Їх можна фільтрувати й агрегувати за полями, а не регулярками; машинам зручно, людині теж (через `jq` чи UI).
+
+</details>
+
+<details>
+<summary>Що таке correlation id і де його треба передавати?</summary>
+
+Ідентифікатор запиту, що ставиться в усі логи. Передається в заголовку HTTP-викликів і в payload задач черги.
+
+</details>
+
+<details>
+<summary>Навіщо AsyncLocalStorage?</summary>
+
+Щоб мати контекст запиту доступним без передачі аргументами; паралельні запити не змішуються.
+
+</details>
+
+<details>
+<summary>Чому контекст не доходить до воркера автоматично?</summary>
+
+Воркер — інший процес/контекст; ALS не перетинає межі процесів, тому id кладуть у дані задачі.
+
+</details>
+
+<details>
+<summary>Що не можна логувати?</summary>
+
+Паролі, токени, секрети, повні платіжні та персональні дані.
+
+</details>
+
+<details>
+<summary>З чого починати розслідування збою за логами?</summary>
+
+З correlation id; фільтр, сортування за часом, пошук першої помилки, порівняння з нормальним шляхом.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке структуровані логи й навіщо вони?** JSON-рядки з полями; їх легко шукати, агрегувати й будувати
+   алерти.
+2. **Що таке correlation id?** Ідентифікатор, який проходить через усі логи й виклики одного запиту, дозволяючи
+   зібрати його історію.
+3. **Як передати correlation id через чергу?** Включити в payload і відновити контекст у воркері.
+4. **Як із логів зрозуміти, що саме зламалось?** Знайти перший рядок помилки за correlation id, порівняти з успішним
+   ланцюжком.
+5. **Які дані заборонено логувати?** Секрети, паролі, токени, персональні дані; використовувати redact і тести.
+6. **З пасткою: «Давайте логувати все на `debug`, у проді його ввімкнемо, коли треба».** Ризик: у момент інциденту
+   перезапуск із новим рівнем може змінити поведінку чи втратити стан; потрібен механізм динамічної зміни рівня й
+   достатня інформація на `info`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What are structured logs and why use them?** JSON lines with fields; easy to search, aggregate and alert on.
+2. **What is a correlation id?** An identifier carried through every log line and call of one request so you can
+   reconstruct its story.
+3. **How do you carry it through a queue?** Put it into the job payload and restore the context in the worker.
+4. **How do you find the root cause in logs?** Filter by correlation id, find the first error, compare with the happy-path sequence.
+5. **What must never be logged?** Secrets, passwords, tokens and personal data; use redaction and test for it.
+6. **Trap: "Log everything at debug and enable it in prod when needed."** Restarting with a new level at
+   incident time can change behaviour or lose state; you need runtime level changes and enough useful `info` logs up front.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| JSON-лог | `pino` | `logger.info({ a: 1 }, 'msg')` |
+| Контекст запиту | `AsyncLocalStorage` | `requestContext.run({ correlationId }, next)` |
+| Логер із контекстом | `child` | `logger.child({ correlationId })` |
+| Сховати поле | `redact` | `redact: ['password']` |
+| Знайти запит | `jq` | `jq 'select(.correlationId=="x")'` |
+| Передати в чергу | у payload | `{ ...data, correlationId }` |
+
+Золоті правила:
+
+1. Один рядок — один JSON; сталий `msg`, змінне в полях.
+2. Кожен лог має correlation id; він перетинає всі межі.
+3. Секрети в лог не потрапляють: це перевіряє тест.
+
+<LessonProgress module="t12-architecture" lesson="05-logging" />

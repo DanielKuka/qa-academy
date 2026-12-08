@@ -1,0 +1,448 @@
+---
+title: "Класи, модулі, enum проти union, satisfies"
+description: "Після уроку ти типізуватимеш класи (модифікатори доступу, abstract), організуватимеш код у модулі, обиратимеш між enum і union та використовуватимеш satisfies."
+sidebar:
+  order: 10
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Generics](/track/t01-typescript/05-generics/) · [Обробка помилок](/track/t01-typescript/09-errors/) · [Класи в JS](/modules/01-javascript/14-classes/) · [Модулі в JS](/modules/01-javascript/13-modules/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Page Object, API-клієнт, репозиторій тестових даних — усе це **класи**. TypeScript додає до них доступ
+  (`private`), типи полів і гарантію, що поле ініціалізоване.
+- Тест-фреймворк із 200 файлів без дисципліни модулів перетворюється на кашу: циклічні імпорти, «все в `utils.ts`».
+- Набір значень («дії», «ролі», «статуси») можна описати `enum` чи union. Від вибору залежить, чи буде код
+  тихо поводитись дивно під час виконання.
+
+## Концепція
+
+### Клас із типами
+
+```ts
+class Member {
+  id: number;
+  name: string;
+
+  constructor(id: number, name: string) {
+    this.id = id;
+    this.name = name;
+  }
+
+  greet(): string {
+    return `Привіт, ${this.name}`;
+  }
+}
+
+const m = new Member(1, 'Оля');
+```
+
+Усі поля **описуємо** в класі й ініціалізуємо в конструкторі. З `strict` (`strictPropertyInitialization`) поле, якому
+не дали значення, дає помилку: компілятор не дозволяє лишити його `undefined` за спиною типу `string`.
+
+### Скорочений запис через параметри конструктора
+
+```ts
+class Member {
+  constructor(
+    public readonly id: number,
+    public name: string,
+  ) {}
+}
+```
+
+Модифікатор перед параметром створює однойменне поле й присвоює його. Менше шаблонного коду.
+
+<Aside type="note" title="Синтаксис і інструменти">
+Скорочений запис (parameter properties) — це TS-можливість, а не JS. Деякі інструменти, що лише «стирають
+типи» (наприклад, вбудована підтримка TS у Node без трансформацій), її не підтримують. З `tsx` усе працює; перевір
+налаштування, якщо використовуєш інший запуск.
+</Aside>
+
+### Модифікатори доступу
+
+| Модифікатор | Хто бачить |
+|---|---|
+| `public` (за замовчуванням) | усі |
+| `protected` | клас і його нащадки |
+| `private` | лише сам клас |
+| `readonly` | можна задати лише в конструкторі |
+
+```ts
+class ApiClient {
+  private token: string | undefined;
+
+  constructor(private readonly baseUrl: string) {}
+
+  setToken(token: string): void {
+    this.token = token;
+  }
+
+  async get<T>(path: string): Promise<T> {
+    const res = await fetch(`${this.baseUrl}${path}`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+    return (await res.json()) as T;
+  }
+}
+
+const api = new ApiClient('https://api.example.test');
+api.token;   // помилка: private
+```
+
+`private` у TS працює **лише на етапі компіляції**. Справжню приватність у JS дають `#`-поля
+(`#token`); їх варто використовувати, коли доступ ззовні неприпустимий і під час виконання.
+
+### Наслідування й `abstract`
+
+```ts
+abstract class BasePage {
+  constructor(protected readonly baseUrl: string) {}
+
+  abstract readonly path: string;
+
+  get url(): string {
+    return `${this.baseUrl}${this.path}`;
+  }
+}
+
+class LoginPage extends BasePage {
+  readonly path = '/login';
+}
+
+const page = new LoginPage('https://club.example.test');
+page.url;                          // 'https://club.example.test/login'
+new BasePage('https://x');         // помилка: abstract не можна створити
+```
+
+`abstract`-клас — «заготовка»: задає спільне й вимагає від нащадків реалізувати обов'язкове. Так виглядає
+основа Page Object. Але пам'ятай: **композиція зазвичай краща за глибоке наслідування**. Не будуй ланцюжок із чотирьох рівнів.
+
+### `implements`: контракт для класу
+
+```ts
+interface Logger {
+  info(message: string): void;
+  error(message: string, cause?: unknown): void;
+}
+
+class ConsoleLogger implements Logger {
+  info(message: string): void { console.log(message); }
+  error(message: string, cause?: unknown): void { console.error(message, cause); }
+}
+```
+
+`implements` змушує клас відповідати інтерфейсу. Тестову заміну (fake logger) легко підставити за тим самим
+інтерфейсом: зручно для тестів фреймворку.
+
+### Модулі: `import` / `export`
+
+Кожен файл із `import`/`export` — **модуль** з власною областю видимості.
+
+```ts
+// src/utils/math.ts
+export function sum(a: number, b: number): number { return a + b; }
+export const PI = 3.14;
+export default function main() {}   // default: один на файл
+
+// src/index.ts
+import main, { sum, PI } from './utils/math.js';
+import { sum as add } from './utils/math.js';    // перейменування
+import * as math from './utils/math.js';          // усе під одним ім'ям
+```
+
+Правила для чистого проєкту:
+
+- Віддавай перевагу **іменованим** експортам: їх легше шукати й перейменовувати.
+- Розширення `.js` в імпортах (див. [перший урок](/track/t01-typescript/01-setup-tsconfig/)).
+- Один модуль — одна відповідальність; «все в `utils.ts`» — запах.
+- Уникай циклічних імпортів (A імпортує B, а B — A): вони породжують `undefined` під час виконання.
+
+### `import type`: імпорт лише типів
+
+```ts
+import type { Member } from './types/club.js';
+import { createMember, type MemberPatch } from './members.js';
+```
+
+`import type` гарантує, що імпорт зникне після компіляції (не потрапить у JS). Корисно для типів і зі
+вмиканням опції `verbatimModuleSyntax`. Якщо імпортуєш лише тип, пиши `import type`.
+
+### Barrel-файли
+
+```ts
+// src/types/index.ts
+export * from './club.js';
+export * from './api.js';
+```
+
+Один `index.ts` збирає експорти теки. Зручно, але в великих проєктах може приводити до циклів і довгих збірок:
+використовуй помірно.
+
+### `enum` і чому багато хто віддає перевагу union
+
+`enum` — це спосіб оголосити набір іменованих констант:
+
+```ts
+enum VoteStatus {
+  Open = 'open',
+  Closed = 'closed',
+}
+
+const s: VoteStatus = VoteStatus.Open;
+```
+
+Недоліки: `enum` — це **реальний об'єкт** під час виконання (генерує код), не існує в «чистому» JS, а числові enum
+(`enum A { X, Y }`) пропускають довільні числа. Альтернатива — union літералів:
+
+```ts
+type VoteStatus = 'open' | 'closed';
+const s: VoteStatus = 'open';
+```
+
+| | `enum` | union літералів |
+|---|---|---|
+| Код у рантаймі | є (об'єкт) | немає |
+| Значення в JSON/API | треба слідкувати | природні рядки |
+| Перебір усіх значень | є (`Object.values`) | немає, якщо не `as const` |
+| Підказки в редакторі | є | є |
+
+Якщо потрібен і перебір, і тип — комбінація «`as const` + union»:
+
+```ts
+const VOTE_STATUSES = ['open', 'closed', 'cancelled'] as const;
+type VoteStatus = (typeof VOTE_STATUSES)[number];
+
+function isVoteStatus(value: string): value is VoteStatus {
+  return (VOTE_STATUSES as readonly string[]).includes(value);
+}
+```
+
+**Правило курсу:** за замовчуванням — union літералів (+ `as const` для списку значень). `enum` вживай, лише
+коли цього вимагає існуючий код.
+
+### `satisfies`: перевірити форму, не втративши точність
+
+Задача: описати конфіг так, щоб компілятор перевірив його форму, але зберіг точні типи значень.
+
+```ts
+type Env = 'local' | 'staging';
+
+const config = {
+  local: { baseUrl: 'http://localhost:3000', retries: 0 },
+  staging: { baseUrl: 'https://staging.example.test', retries: 2 },
+} satisfies Record<Env, { baseUrl: string; retries: number }>;
+
+config.local.baseUrl;   // string (і TS знає ключі local/staging точно)
+config.prod;            // помилка: такого ключа нема
+```
+
+Зіставимо з анотацією:
+
+```ts
+const config2: Record<Env, { baseUrl: string; retries: number }> = { ... };
+config2.local.retries;   // number: так само, але для ключів безпечніше
+```
+
+Різниця виявляється, коли тип має «вільні» місця (union, необов'язкові поля): `satisfies` **перевіряє**, але лишає
+виведений точніший тип, тоді як анотація **розширює** значення до оголошеного типу. Ще приклад:
+
+```ts
+const palette = {
+  red: [255, 0, 0],
+  green: '#00ff00',
+} satisfies Record<string, string | number[]>;
+
+palette.red.map((n) => n * 2);       // ок: TS знає, що red — number[]
+palette.green.toUpperCase();         // ок: green — string
+```
+
+З анотацією `Record<string, string | number[]>` обидва рядки зламались би (тип лишився б `string | number[]`).
+
+Коли використовувати: конфіги, таблиці очікувань, словники даних, де хочеш і перевірку, і точні типи.
+
+## Типові помилки
+
+1. **Поле класу без ініціалізації.** `strictPropertyInitialization` не пропустить. Ініціалізуй у конструкторі
+   або зроби поле необов'язковим/`T | undefined`.
+2. **Спадкування замість композиції.** Глибокі ланцюжки важко змінювати. Передавай залежності як поля.
+3. **Покладаються на `private` як на захист.** Це лише перевірка компілятора; для реальної приватності — `#`.
+4. **Усе в одному `utils.ts`.** Розбивай за відповідальністю: `time.ts`, `retry.ts`, `assert.ts`.
+5. **Числовий `enum`.** Пропускає будь-яке число й ускладнює відлагодження. Бери union рядків.
+6. **Анотація там, де потрібен `satisfies`.** Втрачаєш точні типи значень і змушений робити звужування чи `as`.
+
+## Документація та ресурси
+
+1. [TypeScript Handbook: Classes](https://www.typescriptlang.org/docs/handbook/2/classes.html) — поля, конструктори, модифікатори, `abstract`, `implements`.
+2. [TypeScript Handbook: Modules](https://www.typescriptlang.org/docs/handbook/2/modules.html) — `import`/`export`, `import type`.
+3. [TypeScript Handbook: Enums](https://www.typescriptlang.org/docs/handbook/enums.html) — що це й які в них нюанси.
+4. [TypeScript 4.9 release notes (satisfies)](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-9.html) — опис оператора `satisfies`.
+5. [MDN: Classes](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Classes) — JS-основа, зокрема `#private`.
+
+## Практика
+
+### 🟢 Розминка: клас із типами
+
+Напиши `class Counter` з приватним полем `count`, методами `increment()`, `value()`. Спробуй з коду ззовні прочитати `count`.
+
+**Готово, коли:** звернення до `counter.count` не компілюється, методи працюють.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який модифікатор закриває поле від зовнішнього світу?
+2. Handbook, Classes → Member Visibility.
+3. `private count = 0;`
+
+</details>
+
+### 🟡 Основне: Page Object-«заготовка» і `implements`
+
+Створи `abstract class BasePage` (з `baseUrl`, абстрактним `path` і геттером `url`) та два нащадки. Опиши `interface Logger` і два
+класи (`ConsoleLogger`, `SilentLogger`); передай `Logger` у конструктор базової сторінки.
+
+**Готово, коли:** нащадок без `path` не компілюється; сторінка працює з будь-яким `Logger`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чим абстрактний клас відрізняється від звичайного?
+2. Handbook, Classes → Abstract Classes, `implements`.
+3. `constructor(protected readonly logger: Logger) {}`
+
+</details>
+
+### 🟡 Основне: `satisfies` для конфігу
+
+Створи конфіг середовищ (`local`, `staging`) через `satisfies Record<Env, ...>`. Додай до одного середовища
+необов'язкове поле. Перевір: помилка в назві ключа ловиться, а `config.local.baseUrl` має тип `string`.
+
+**Готово, коли:** зайвий ключ чи неправильний тип поля не компілюється; наведення курсора показує точні типи.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який варіант перевіряє форму, але не «розширює» тип значень?
+2. Release notes TypeScript 4.9: `satisfies`.
+3. `const config = { ... } satisfies Record<Env, EnvConfig>;`
+
+</details>
+
+### 🔴 Виклик: `enum` → union, і назад
+
+Для набору ролей (`admin`, `member`, `guest`) напиши: (1) `enum Role`, (2) `as const`-масив + union + type guard `isRole`.
+Порівняй, що з кожного потрапляє у згенерований JS (відкрий TypeScript Playground і подивись вкладку «.JS» праворуч). Опиши висновок у коментарі в коді.
+
+**Готово, коли:** ти бачиш, що `enum` породжує код, а union — ні; `isRole('admin')` повертає `true`, `isRole('x')` — `false`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який із варіантів лишає слід у JS після компіляції?
+2. TypeScript Playground, права панель «.JS».
+3. Для type guard використай масив-значення + `includes`.
+
+</details>
+
+### У портфоліо
+
+- `src/utils/logger.ts` (`Logger`, `ConsoleLogger`).
+- `src/config/envs.ts` із `satisfies`.
+- Приклад `abstract class BasePage` у `playground/` (він знадобиться в Playwright-модулі).
+
+## Самоперевірка
+
+<details>
+<summary>Чим `private` відрізняється від `#field`?</summary>
+
+`private` лише TS-перевірка під час компіляції; `#field` — справжня приватність у JS під час виконання.
+
+</details>
+
+<details>
+<summary>Для чого `abstract`-клас?</summary>
+
+Задає спільну реалізацію й вимагає від нащадків реалізувати обов'язкові члени; сам не створюється.
+
+</details>
+
+<details>
+<summary>Що робить `implements`?</summary>
+
+Змушує клас відповідати інтерфейсу; зручно для взаємозамінних реалізацій (наприклад, fake для тестів).
+
+</details>
+
+<details>
+<summary>Чому часто обирають union замість `enum`?</summary>
+
+Union не генерує код, природно збігається з рядками в API, простіший у використанні. `enum` має нюанси
+під час виконання.
+
+</details>
+
+<details>
+<summary>Чим `satisfies` відрізняється від анотації `: T`?</summary>
+
+Анотація розширює значення до `T`; `satisfies` лише перевіряє сумісність, лишаючи виведений точніший тип.
+
+</details>
+
+<details>
+<summary>Навіщо `import type`?</summary>
+
+Показує, що імпортуються лише типи; такий імпорт зникає після компіляції й уникає зайвих залежностей.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Які модифікатори доступу є в TS?** `public`, `protected`, `private`, плюс `readonly`.
+2. **`private` проти `#`?** TS-приватність лише в компіляції; `#` — приватність у рантаймі.
+3. **Композиція чи наслідування?** Зазвичай композиція; наслідування — для чітких «є різновидом» із неглибокою ієрархією.
+4. **`enum` чи union?** Зазвичай union літералів: без рантайм-коду й сумісний з JSON; `enum` — лише за потреби.
+5. **Що робить `satisfies`?** Перевіряє значення на відповідність типу, не розширюючи його виведений тип.
+6. **З пасткою: чи гарантує `private`, що зовнішній код не прочитає поле?** Ні: під час виконання це звичайне
+   поле JS; захищає лише компілятор. Справжня приватність — `#`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Which access modifiers does TS have?** `public`, `protected`, `private`, plus `readonly`.
+2. **`private` vs `#`?** TS `private` is compile-time only; `#` is runtime privacy.
+3. **Composition or inheritance?** Usually composition; inheritance for clear "is-a" relations with a shallow hierarchy.
+4. **`enum` or union?** Usually a union of literals: no runtime code and JSON-friendly; `enum` only when needed.
+5. **What does `satisfies` do?** It checks a value against a type without widening its inferred type.
+6. **Trap: does `private` guarantee outside code can't read the field?** No: at runtime it's a normal JS property;
+   only the compiler protects it. Real privacy needs `#`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Запис |
+|---|---|
+| Поле + ініціалізація | `constructor(public readonly id: number) {}` |
+| Закрите поле | `private x` або `#x` |
+| Контракт класу | `class A implements B` |
+| Абстрактний клас | `abstract class A { abstract m(): void }` |
+| Іменований експорт | `export function f() {}` |
+| Лише тип | `import type { T } from './x.js'` |
+| Значення + тип | `const A = [...] as const; type T = (typeof A)[number]` |
+| Перевірка без розширення | `value satisfies Type` |
+
+**Золоті правила**
+
+1. Union літералів замість `enum`; `satisfies` для конфігів.
+2. Композиція краще за глибоке наслідування.
+3. Іменовані експорти, розширення `.js`, жодних циклів.
+
+<LessonProgress module="t01-typescript" lesson="10-classes-modules" />

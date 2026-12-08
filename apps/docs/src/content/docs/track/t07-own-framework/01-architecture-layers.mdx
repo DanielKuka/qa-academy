@@ -1,0 +1,395 @@
+---
+title: "Архітектура: шари, залежності, структура репозиторію"
+description: "Ти спроєктуєш шари фреймворку api / ui / db, правила імпортів між ними й створиш каркас packages/framework."
+sidebar:
+  order: 1
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Шпаргалка Playwright-модуля](/track/t06-playwright-architecture/11-cheatsheet/) · [NestJS: модулі](/track/t05-nestjs/04-modules/) (там ти вже бачив, що таке «кордони»).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Типова історія: тестів стало двісті, і «просто тести» перетворились на плутанину.
+
+- Змінили назву поля `title` на `name` у відповіді API — і довелось правити 40 файлів, бо кожен тест сам ліз у JSON.
+- Тест на UI напряму виконує `INSERT` у базу, а інший — читає `localStorage` і ходить у API. Коли змінюється схема БД, падає «усе», і незрозуміло, де чинити.
+- Новий колега не знає, куди покласти новий хелпер, тож кладе в перший-ліпший файл. Через пів року є три різні `sleep()` і два `login()`.
+
+Фреймворк — це **домовленість про те, де що живе і хто кого може викликати**. Без неї кодова база тестів гниє швидше за продуктову. Саме це демонструє портфоліо: не «я вмію писати тести», а «я будую систему якості».
+
+## Концепція
+
+### Тест, фреймворк і що між ними
+
+Є три рівні, і їх легко сплутати:
+
+| Рівень | Що це | Приклад |
+|---|---|---|
+| **Runner** | Запускає й звітує | Playwright Test |
+| **Фреймворк** | Код, який ти пишеш один раз і використовуєш у всіх тестах | клієнти API, Page Objects, builders, конфіг |
+| **Тести** | Сценарії, що описують поведінку | «учасник голосує за фільм» |
+
+Тест має читатися як сценарій, а не як інструкція «як клікати й парсити JSON». Усе «як» — у фреймворку.
+
+### Шари (layers)
+
+Шар — це група модулів з однією відповідальністю. У нашому фреймворку:
+
+```text
+tests/              ← сценарії: "що перевіряємо"
+fixtures/           ← збирання: хто кому що видає
+flows/ (ui)         ← бізнес-дії поверх сторінок
+pages, components   ← як взаємодіяти з екраном
+api/ clients        ← як говорити з сервером
+db/ repositories    ← як читати/готувати дані в БД
+data/ builders      ← як будувати тестові дані
+config, core        ← середовища, логер, утиліти
+```
+
+Три «вертикальні» шари — **api**, **ui**, **db**. Кожен знає лише свою технологію:
+
+- **api** — HTTP, статуси, заголовки, схеми відповідей. Не знає, що таке браузер.
+- **ui** — локатори, кліки, очікування. Не знає SQL і не знає, як формується JSON.
+- **db** — SQL і `pg`. Не знає ні про HTTP, ні про сторінки.
+
+Поруч — «горизонтальні» шари, які можуть використовувати всі: **config**, **core** (логер, retry, утиліти), **data** (builders).
+
+### Правило залежностей
+
+Головна ідея: **залежності йдуть в один бік**. Стрілка «A → B» означає «A імпортує B».
+
+```mermaid
+flowchart TD
+  tests --> fixtures
+  fixtures --> flows
+  fixtures --> clients[api clients]
+  fixtures --> repos[db repositories]
+  flows --> pages
+  pages --> components
+  clients --> core
+  repos --> core
+  pages --> core
+  core --> config
+```
+
+Таблиця «хто кого може імпортувати» (✅ можна, ❌ не можна):
+
+| Імпортує ↓ / Що → | config | core | data | api | ui | db | fixtures |
+|---|---|---|---|---|---|---|---|
+| **config** | — | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **core** | ✅ | — | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **data** | ✅ | ✅ | — | ❌ | ❌ | ❌ | ❌ |
+| **api** | ✅ | ✅ | ✅ | — | ❌ | ❌ | ❌ |
+| **ui** | ✅ | ✅ | ✅ | ❌ | — | ❌ | ❌ |
+| **db** | ✅ | ✅ | ✅ | ❌ | ❌ | — | ❌ |
+| **fixtures** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| **tests** | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ | ✅ |
+
+⚠️ означає: тести краще беруть api/ui/db **через fixtures** (їм видають готові об'єкти), а не імпортують класи напряму. Це робить тест коротшим і дозволяє змінювати спосіб створення в одному місці.
+
+**Чому саме так?** Якщо `ui` імпортує `db`, то зміна схеми БД ламає Page Object. Якщо `api` імпортує `ui`, то клієнт неможливо запустити без браузера. Заборонивши ці зв'язки, ти гарантуєш, що шар можна **замінити або запустити окремо**. Приклад: API-тести працюють у CI без встановлених браузерів, бо шар api не тягне Playwright `Page`.
+
+<Aside type="tip" title="Оркестрація — тільки зверху">
+Сценарій «створити подію через API, перевірити її в UI, звіритись з БД» поєднує три шари. Поєднувати їх можуть лише **fixtures** і **tests**. Шари між собою про це не знають.
+</Aside>
+
+### Структура репозиторію
+
+Портфоліо — один репозиторій, де фреймворк лежить у `packages/framework`, а об'єкт тестування — в `apps/api` (див. [портфоліо-проєкт](/track/portfolio/)). Фреймворк — окремий **npm workspace**: у нього свій `package.json` і `tsconfig.json`.
+
+```text
+packages/framework/
+├─ src/
+│  ├─ config/        # читання env, опис середовищ
+│  ├─ core/          # logger, retry, утиліти
+│  ├─ data/          # builders і фабрики
+│  ├─ api/
+│  │  ├─ clients/    # MembersClient, EventsClient…
+│  │  └─ schemas/    # zod-схеми відповідей
+│  ├─ ui/
+│  │  ├─ components/
+│  │  ├─ pages/
+│  │  └─ flows/
+│  ├─ db/
+│  │  └─ repositories/
+│  └─ fixtures/      # test.extend: збирання шарів
+├─ tests/
+│  ├─ api/
+│  ├─ ui/
+│  └─ e2e/           # комбіновані сценарії UI+API+DB
+├─ playwright.config.ts
+├─ package.json
+└─ tsconfig.json
+```
+
+Дві теки з тестами — **осмислено окремо від `src/`**: `src/` — це бібліотека (її можна було б опублікувати), `tests/` — її споживач.
+
+### Публічна поверхня: barrel-файли
+
+Кожен шар віддає назовні лише те, що треба, через `index.ts`:
+
+```ts
+// src/api/index.ts
+export { MembersClient } from './clients/members.client';
+export { EventsClient } from './clients/events.client';
+export type { EventDto } from './schemas/event.schema';
+// схеми й допоміжні файли, які тут не перелічені, "приватні"
+```
+
+Правило: зовні шару імпортуємо **тільки з його `index.ts`** (`from '../api'`), а не з глибоких шляхів (`from '../api/clients/members.client'`). Тоді ти можеш реорганізувати нутрощі шару, не ламаючи решту.
+
+<Aside type="caution">
+Не перестарайся з barrel-файлами: в одному шарі між сусідніми файлами імпортуй напряму, інакше легко отримати циклічні залежності.
+</Aside>
+
+### Каркас workspace
+
+Кореневий `package.json` оголошує workspaces (докладно — [npm workspaces у Node-модулі](/track/t02-nodejs/03-npm-scripts/)):
+
+```json
+{
+  "private": true,
+  "workspaces": ["apps/*", "packages/*"]
+}
+```
+
+А `packages/framework/package.json`:
+
+```json
+{
+  "name": "@club/framework",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.50.0",
+    "typescript": "^5.6.0"
+  }
+}
+```
+
+Версії умовні — візьми актуальні з `npm install -D @playwright/test typescript`.
+
+`tsconfig.json` фреймворку наслідує суворі налаштування, які ти робив у [T01](/track/t01-typescript/01-setup-tsconfig/):
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["src", "tests", "playwright.config.ts"]
+}
+```
+
+### Принципи, які ми дотримуватимемось у модулі
+
+1. **Тест не знає деталей.** Жодних CSS-селекторів, URL-ів ендпоінтів чи SQL у файлі `*.spec.ts`.
+2. **Одне місце для змін.** Змінився ендпоінт — правиш один клієнт.
+3. **Явні залежності.** Усе, що потрібно тесту, приходить через fixtures, а не з глобальних змінних.
+4. **Дані — відповідальність тесту.** Тест сам створює те, що йому треба, і прибирає за собою (урок про БД і builders).
+5. **Не плодити абстракцій наперед.** Спершу пиши конкретно, виділяй шар, коли бачиш повтор тричі.
+
+## Типові помилки
+
+1. **Один гігантський `helpers.ts`.** Туди летить усе: логін, SQL, форматування дат. Через місяць його боїться чіпати кожен. Рішення: хелпер має «прописку» в шарі; якщо не підходить жоден — це сигнал, що бракує шару (або це `core`).
+2. **UI-шар лізе в БД «бо так швидше».** Page Object перевіряє, що запис з'явився в таблиці. Тепер UI-тести не запускаються без БД, а зміни схеми ламають сторінки. Рішення: звірку з БД робить тест через fixture `db`.
+3. **Абстракції «на виріст».** Створити `BaseClient<T, U, V>` з десятьма параметрами, поки є два ендпоінти. Рішення: спершу копіюй, потім виділяй спільне.
+4. **Тести імпортують усе напряму.** `import { MembersClient } from '../../src/api/clients/members.client'` у кожному файлі. Зміна структури стає болем. Рішення: fixtures і barrel-файли.
+5. **Правила є тільки в голові.** Через місяць хтось порушить межу, і ніхто не помітить. Рішення: закріпи правило автоматично (ESLint `no-restricted-imports` — урок про якість коду) і запиши в README.
+6. **Фреймворк без точки запуску.** Структуру намалював, а жоден тест не працює. Рішення: після кожного кроку є хоч один зелений тест (`npm test`).
+
+## Документація та ресурси
+
+- [Playwright: Test configuration](https://playwright.dev/docs/test-configuration) — розділ про `testDir`, `projects`, `use`: ти спиратимешся на нього весь модуль.
+- [Playwright: Fixtures](https://playwright.dev/docs/test-fixtures) — як fixtures збирають шари докупи (повтори з T06).
+- [npm: workspaces](https://docs.npmjs.com/cli/using-npm/workspaces) — як працює монорепо на npm.
+- [TypeScript: tsconfig reference](https://www.typescriptlang.org/tsconfig/) — довідник опцій, коли треба згадати, що робить кожна.
+- [Architecture Decision Records](https://adr.github.io/) — формат запису рішень; перше рішення («чому три шари») ти запишеш уже зараз.
+
+## Практика
+
+Усе робиш у портфоліо-репозиторії.
+
+### 🟢 Розминка: карта залежностей
+
+**Що зробити.** У `docs/architecture-notes.md` (чернетка, англійською перепишеш пізніше) намалюй mermaid-діаграму шарів і таблицю «хто кого імпортує» для **твого** репозиторію. Для кожної ❌ в таблиці напиши одне речення «що зламається, якщо дозволити».
+
+**Критерій готовності.** Діаграма відображається на GitHub (відкрий файл у браузері); для кожної заборони є пояснення «чому».
+
+<details>
+<summary>Підказки</summary>
+
+1. Подумай: що має статись зі шаром `api`, якщо його імпортуватиме `ui`? Чи зможеш ти запустити API-тести без браузера?
+2. Mermaid: документація [mermaid.js.org](https://mermaid.js.org/) — розділ про flowchart.
+3. Початок діаграми:
+
+```text
+flowchart TD
+  tests --> fixtures
+```
+
+</details>
+
+### 🟡 Основне: каркас `packages/framework`
+
+**Що зробити.**
+1. Додай workspace: корінь із `workspaces`, пакет `@club/framework`.
+2. Створи теку `src/` з підтеками шарів із схеми вище; у кожній — `index.ts` (поки порожній `export {};`).
+3. Налаштуй `tsconfig.json` зі `strict`.
+4. Встанови `@playwright/test`, створи мінімальний `playwright.config.ts` з `testDir: './tests'` і `baseURL` твого API.
+5. Напиши `tests/api/smoke.spec.ts`, який робить GET до будь-якого існуючого ендпоінта твого API (наприклад, Swagger JSON або health, якщо додав) і перевіряє статус 200.
+
+**Критерій готовності.** З кореня: `npm install`, потім `npm test -w @club/framework` — один зелений тест; `npm run typecheck -w @club/framework` — без помилок.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де npm шукає пакети робочого простору і що вказати в полі `workspaces`, щоб підхопились обидві теки `apps` та `packages`?
+2. Playwright: `request` fixture і `baseURL` у `use` — див. «API testing» у документації.
+3. Скелет тесту:
+
+```ts
+import { test, expect } from '@playwright/test';
+
+test('API is reachable', async ({ request }) => {
+  const response = await request.get('/');
+  expect(response.status()).toBeLessThan(500);
+});
+```
+
+Підстав шлях, який справді існує.
+
+</details>
+
+### 🔴 Виклик: автоматична перевірка меж
+
+**Що зробити.** Напиши скрипт `scripts/check-layers.ts`, який читає всі `.ts`-файли в `packages/framework/src`, знаходить рядки `import ... from '...'` з відносними шляхами та падає з exit code 1, якщо файл у шарі `ui` імпортує щось із `db` або `api` (і навпаки за твоєю таблицею). Додай npm-скрипт `check:layers`.
+
+**Критерій готовності.** Навмисно додай заборонений імпорт — скрипт виводить файл і рядок та завершується з кодом 1; приберіть його — код 0.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який вбудований модуль Node дасть змогу обійти теку рекурсивно? Згадай [Файли й шляхи](/track/t02-nodejs/05-fs-path-streams/).
+2. `fs.readdir` має опцію `recursive` в сучасних версіях Node (перевір для своєї); для визначення шару — перший сегмент шляху після `src/`.
+3. Каркас:
+
+```ts
+const importRe = /from\s+['"](\.[^'"]+)['"]/g;
+for (const match of source.matchAll(importRe)) {
+  const target = path.resolve(path.dirname(file), match[1]!);
+  // визнач шар файлу й шар цілі, звір з таблицею
+}
+```
+
+</details>
+
+Пізніше цю перевірку можна замінити правилом ESLint (урок про lint), але зробити її руками — найкращий спосіб зрозуміти правило.
+
+### У портфоліо
+
+- `packages/framework/` із каркасом, `tsconfig` зі `strict` і одним зеленим `smoke`-тестом.
+- `docs/adr/0001-layered-framework.md` — короткий ADR англійською: контекст («тести розрослись»), рішення («шари api/ui/db + правило залежностей»), наслідки.
+- `docs/architecture-notes.md` із діаграмою та таблицею залежностей.
+
+## Самоперевірка
+
+<details>
+<summary>Чим фреймворк відрізняється від набору тестів?</summary>
+
+Фреймворк — повторно вживаний код (клієнти, сторінки, дані, конфіг), який тести використовують. Тести описують сценарії й не містять деталей «як» (селекторів, URL-ів, SQL).
+
+</details>
+
+<details>
+<summary>Чому шар ui не має імпортувати db?</summary>
+
+Бо тоді UI-тести залежать від БД і її схеми, а зміна таблиці ламає Page Objects. Шар має бути замінюваним і запускатись окремо. Звірку з БД робить тест або fixture.
+
+</details>
+
+<details>
+<summary>Хто має право поєднувати api, ui і db в одному сценарії?</summary>
+
+Fixtures і самі тести (зверху). Шари між собою про один одного не знають.
+
+</details>
+
+<details>
+<summary>Навіщо `index.ts` у кожному шарі?</summary>
+
+Це публічна поверхня шару: зовні імпортують лише з неї, тож нутрощі можна переробляти без каскаду змін.
+
+</details>
+
+<details>
+<summary>У чому ризик абстракцій «на виріст»?</summary>
+
+Передчасна абстракція часто не збігається з реальними потребами, її важко змінити й важко читати. Краще виділяти спільне, коли повтор уже видно.
+
+</details>
+
+<details>
+<summary>Чому `src/` і `tests/` розділені?</summary>
+
+`src/` — бібліотека, що не залежить від конкретних сценаріїв; `tests/` — її споживач. Так фреймворк можна було б винести в окремий пакет без змін.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як ти структуруєш тестовий фреймворк?** Очікується: шари api/ui/db, спільні config/core, fixtures як точка збирання, тести зверху; правило односпрямованих залежностей.
+2. **Що таке Page Object і де його місце?** У шарі ui; він ховає локатори й дії, не знає ні про API, ні про БД.
+3. **Як не дати фреймворку перетворитись на смітник?** Прописка для кожного коду, правила імпортів, автоматична перевірка (lint), code review, ADR для рішень.
+4. **Чому тести краще отримують залежності через fixtures?** Явні залежності, менше шаблонного коду, одне місце для зміни, автоматичне прибирання.
+5. **Коли виділяти абстракцію?** Коли повтор з'явився кілька разів і ти розумієш спільну форму; перша реалізація — конкретна.
+6. **Пастка: «Чи не простіше все покласти в `utils`?»** Ні: `utils` без меж росте нескінченно й стає залежністю для всього. Утиліти, які не мають доменного змісту, — у `core` з чіткою відповідальністю; решта — у свої шари.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you structure a test framework?** Layers for api, ui and db; shared config and core; fixtures as the composition point; tests on top; dependencies flow one way only.
+2. **What is a Page Object and where does it live?** In the ui layer. It hides locators and interactions and knows nothing about the API or the database.
+3. **How do you keep a framework from turning into a dumping ground?** Every piece of code has a home, import rules are enforced by lint, changes go through review, and notable decisions get an ADR.
+4. **Why do tests get their dependencies from fixtures?** Dependencies are explicit, there is less boilerplate, changes happen in one place, and teardown is automatic.
+5. **When do you extract an abstraction?** After you have seen the duplication a few times and understand the shared shape. The first version is concrete.
+6. **Trap: "Isn't it simpler to put everything in a `utils` folder?"** It is simpler on day one, but an unbounded `utils` becomes a dependency of everything and nobody owns it. Keep generic helpers in a small `core` and give domain code a proper layer.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Питання | Відповідь |
+|---|---|
+| Які шари? | `config`, `core`, `data`, `api`, `ui`, `db`, `fixtures`, `tests` |
+| Куди дивляться залежності? | Від `tests` вниз до `config`; ніколи горизонтально між `api`/`ui`/`db` |
+| Хто поєднує шари? | `fixtures` та `tests` |
+| Звідки імпортувати шар? | Лише з його `index.ts` |
+| Запустити тести фреймворку | `npm test -w @club/framework` |
+| Перевірити типи | `npm run typecheck -w @club/framework` |
+
+**Золоті правила**
+
+1. Залежності йдуть в один бік; горизонтальні зв'язки між api, ui, db заборонені.
+2. У тесті немає селекторів, URL-ів ендпоінтів і SQL.
+3. Правило, яке не перевіряється автоматично, зникне.
+
+<LessonProgress module="t07-own-framework" lesson="01-architecture-layers" />

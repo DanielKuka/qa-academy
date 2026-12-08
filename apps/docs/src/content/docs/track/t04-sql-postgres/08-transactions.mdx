@@ -1,0 +1,373 @@
+---
+title: "Транзакції, ACID, рівні ізоляції та блокування"
+description: "Групуєш зміни в транзакції, розумієш ACID і рівні ізоляції, відтворюєш гонку за останнє місце й лікуєш її блокуванням."
+sidebar:
+  order: 8
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Індекси та EXPLAIN](/track/t04-sql-postgres/07-indexes-explain/) (також знадобляться `rsvps` з [уроку 06](/track/t04-sql-postgres/06-schema-design/)).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Флейковий тест: двоє учасників одночасно записуються на останнє місце — іноді обидва успішно, і подія стає «переповненою». Ця
+  помилка не відтворюється послідовним тестом, і ти маєш вміти її відтворити навмисно.
+- «Гроші списались, а замовлення не створилось»: операція мала бути атомарною (все або нічого), але вона була двома окремими запитами.
+- Тест раптово падає з `deadlock detected` або `could not serialize access`. Ти розумієш, що це не «глюк БД», а наслідок
+  конкурентного доступу й правильна реакція — повторити транзакцію.
+
+## Концепція
+
+### Що таке транзакція
+
+**Транзакція** (transaction) — група операцій, яка виконується як одне ціле: або застосовуються **всі**, або **жодна**.
+
+```sql
+BEGIN;
+INSERT INTO members (name, email) VALUES ('Grace', 'grace@example.test');
+INSERT INTO rsvps (event_id, member_id)
+  SELECT 4, id FROM members WHERE email = 'grace@example.test';
+COMMIT;      -- зафіксувати; або ROLLBACK; -- скасувати все
+```
+
+Без `BEGIN` кожен окремий запит — це **власна** маленька транзакція (autocommit): виконався — і відразу зафіксований.
+Усередині `BEGIN … COMMIT` зміни бачиш лише ти, доки не зробиш `COMMIT`. `ROLLBACK` скасовує все від `BEGIN`.
+
+Перевір: у `psql` виконай `BEGIN; DELETE FROM rsvps; SELECT count(*) FROM rsvps; ROLLBACK; SELECT count(*) FROM rsvps;`. Усередині — `0`, після відкату — усе на місці.
+
+Якщо всередині транзакції один із запитів завершується помилкою, вся транзакція переходить у стан **aborted**: наступні запити
+повертають `current transaction is aborted, commands ignored until end of transaction block`. Лишається тільки `ROLLBACK`.
+
+### ACID
+
+| Властивість | Значення | Приклад |
+|---|---|---|
+| **A**tomicity (атомарність) | все або нічого | учасник і його реєстрація створюються разом |
+| **C**onsistency (узгодженість) | після транзакції всі обмеження (PK, FK, CHECK) виконані | не з'явиться голос із оцінкою 9 |
+| **I**solation (ізольованість) | паралельні транзакції не заважають одна одній «некоректно» | рівнів ізоляції — нижче |
+| **D**urability (довговічність) | зафіксоване (`COMMIT`) не втрачається навіть після збою | після `COMMIT` дані пережили перезапуск |
+
+### Проблеми конкурентного доступу
+
+Коли кілька транзакцій працюють одночасно, можливі «аномалії»:
+
+| Аномалія | Що відбувається |
+|---|---|
+| **Dirty read** (брудне читання) | читаєш зміни іншої транзакції, яка ще не зафіксована (і може відкотитись) |
+| **Non-repeatable read** (неповторюване читання) | двічі читаєш один рядок у межах транзакції й отримуєш різні значення, бо хтось зафіксував зміну |
+| **Phantom read** (фантомне читання) | двічі виконуєш той самий запит із умовою й отримуєш різні **набори** рядків (хтось додав/видалив) |
+| **Lost update** (втрачене оновлення) | двоє читають значення, обидва рахують нове й записують: оновлення одного затирає інше |
+
+### Рівні ізоляції
+
+Рівень ізоляції (isolation level) — це компроміс між строгістю й швидкістю. Стандарт SQL визначає чотири; у PostgreSQL це поводиться так:
+
+| Рівень | Dirty read | Non-repeatable | Phantom | Примітка PostgreSQL |
+|---|---|---|---|---|
+| `READ UNCOMMITTED` | ні | так | так | у PostgreSQL працює як `READ COMMITTED` |
+| `READ COMMITTED` (**за замовчуванням**) | ні | так | так | кожен запит бачить зафіксоване на момент **його** старту |
+| `REPEATABLE READ` | ні | ні | ні* | усі запити бачать знімок на момент першого запиту транзакції |
+| `SERIALIZABLE` | ні | ні | ні | ніби транзакції йшли по черзі; можливі помилки серіалізації |
+
+*У PostgreSQL `REPEATABLE READ` реалізовано знімками (snapshot isolation), тому й фантомів немає. Стандарт SQL це допускає, але в інших СУБД
+поведінка може відрізнятись.
+
+Вибір рівня: `BEGIN ISOLATION LEVEL REPEATABLE READ;` або `SET TRANSACTION ISOLATION LEVEL …` першою командою транзакції.
+
+### Дослід 1: non-repeatable read (двоє вікон `psql`)
+
+Відкрий **два** термінали з `psql -d movieclub`: сесії **A** і **B**.
+
+1. **A:** `BEGIN;` потім `SELECT capacity FROM events WHERE id = 4;` → `12`.
+2. **B:** `UPDATE events SET capacity = 20 WHERE id = 4;` (autocommit, зафіксовано одразу).
+3. **A:** знову `SELECT capacity FROM events WHERE id = 4;` → **`20`**. Це non-repeatable read (рівень `READ COMMITTED`).
+4. **A:** `COMMIT;`. **B:** поверни `UPDATE events SET capacity = 12 WHERE id = 4;`
+
+Повтори, але в A почни з `BEGIN ISOLATION LEVEL REPEATABLE READ;`. Тепер крок 3 покаже **`12`**: A бачить знімок і не помічає змін B до кінця транзакції.
+
+### Дослід 2: гонка за останнє місце
+
+Створи подію на 3 місця й дві реєстрації (залишилось одне місце):
+
+```sql
+INSERT INTO events (movie_id, starts_at, venue, capacity)
+VALUES (5, '2025-05-09 19:00+00', 'Room A', 3) RETURNING id;     -- запам'ятай id, нижче: 5
+
+INSERT INTO rsvps (event_id, member_id) VALUES (5, 1), (5, 2);
+```
+
+Наївний алгоритм реєстрації — «перевір, потім запиши»:
+
+```sql
+-- крок 1: скільки вже зайнято?
+SELECT count(*) FROM rsvps WHERE event_id = 5;      -- 2 із 3, отже місце є
+-- крок 2: записати
+INSERT INTO rsvps (event_id, member_id) VALUES (5, 3);
+```
+
+Тепер зроби це в двох сесіях **впритул у часі**:
+
+1. **A:** `BEGIN;` і `SELECT count(*) …` → 2.
+2. **B:** `BEGIN;` і `SELECT count(*) …` → 2 (A ще нічого не записала).
+3. **A:** `INSERT … VALUES (5, 3);` `COMMIT;`
+4. **B:** `INSERT … VALUES (5, 4);` `COMMIT;`
+
+Результат: 4 реєстрації на 3 місця. Жодна сесія не порушила жодного обмеження: це **логічна гонка** (race condition) на рівні застосунку. `UNIQUE`/PK тут
+не рятують, бо рядки різні. Саме такий дефект ловиться лише паралельним тестом.
+
+### Лікування: блокування (locks)
+
+**Блокування** змушує сесії чекати одна одну. Для нашого випадку заблокуємо **рядок події** на час перевірки та запису:
+
+```sql
+BEGIN;
+SELECT capacity FROM events WHERE id = 5 FOR UPDATE;     -- блокує рядок події; інша сесія з FOR UPDATE чекатиме
+SELECT count(*) FROM rsvps WHERE event_id = 5;
+-- якщо count < capacity:
+INSERT INTO rsvps (event_id, member_id) VALUES (5, 3);
+COMMIT;
+```
+
+Повтори дослід у двох сесіях: **B** на кроці `SELECT … FOR UPDATE` зависне, доки **A** не зробить `COMMIT`. Потім B побачить уже оновлений
+`count` і чесно відмовить. Блокування серіалізує критичну секцію.
+
+| Блокування | Що робить |
+|---|---|
+| `SELECT … FOR UPDATE` | блокує вибрані рядки: інші `UPDATE`/`DELETE`/`FOR UPDATE` чекають |
+| `… FOR UPDATE NOWAIT` | не чекає, а одразу видає помилку, якщо рядок зайнятий |
+| `… FOR UPDATE SKIP LOCKED` | пропускає зайняті рядки (корисно для черг завдань) |
+| `UPDATE`, `DELETE` | неявно блокують змінені рядки до кінця транзакції |
+
+Звичайні `SELECT` у PostgreSQL **не блокують** і їх не блокують (MVCC — багатоверсійність: читачі й письменники не заважають одне одному).
+
+Альтернативи блокуванню: вищий рівень ізоляції (`SERIALIZABLE` і повтор при помилці), або **атомарна** зміна в одному запиті (якби в
+`events` був лічильник `seats_left`, то `UPDATE events SET seats_left = seats_left - 1 WHERE id = 5 AND seats_left > 0` і перевірка кількості змінених рядків).
+
+### Lost update і атомарні оновлення
+
+Антипатерн у застосунку: прочитати значення, обчислити нове, записати.
+
+```sql
+-- погано (у коді): x = SELECT seats_left …; UPDATE events SET seats_left = x - 1 …
+-- добре: одна атомарна операція в БД
+UPDATE events SET seats_left = seats_left - 1 WHERE id = 5 AND seats_left > 0;
+```
+
+`seats_left = seats_left - 1` читає й пише рядок під блокуванням: два паралельні запити виконаються по черзі й обидва врахуються.
+
+### Deadlock: взаємне блокування
+
+Сесія A тримає блокування рядка X і чекає Y, а сесія B тримає Y і чекає X. Ніхто не просунеться; PostgreSQL помічає це й **скасовує одну** з
+транзакцій з помилкою `deadlock detected` (SQLSTATE `40P01`). Як уникати: блокуй рядки **в одному й тому самому порядку**
+(наприклад, за зростанням `id`), тримай транзакції короткими. Правильна реакція застосунку на `40P01` та `40001` (помилка серіалізації) —
+**повторити** транзакцію ціликом.
+
+### Savepoint
+
+`SAVEPOINT` — точка відкату всередині транзакції: можна скасувати частину, не втрачаючи решту.
+
+```sql
+BEGIN;
+INSERT INTO rsvps (event_id, member_id) VALUES (5, 3);
+SAVEPOINT try_second;
+INSERT INTO rsvps (event_id, member_id) VALUES (5, 3);    -- помилка: дублікат
+ROLLBACK TO SAVEPOINT try_second;                         -- транзакція знову жива
+COMMIT;
+```
+
+### Короткі транзакції
+
+Довга відкрита транзакція тримає блокування й заважає іншим. Правила: відкривай транзакцію пізно, закривай рано, не роби в ній
+викликів зовнішніх сервісів і очікування людини.
+
+## Типові помилки
+
+1. **«Перевір, потім запиши» без блокування чи обмеження.** Класична гонка. Використай `FOR UPDATE`, атомарний `UPDATE … WHERE`, `UNIQUE`/`ON CONFLICT` або `SERIALIZABLE`.
+2. **Забутий `COMMIT`/`ROLLBACK`.** Сесія висить у відкритій транзакції, тримає блокування; наступні тести «зависають». Закривай у `finally`.
+3. **Продовжувати після помилки в транзакції.** Вона aborted: усі наступні запити відхиляються. `ROLLBACK` (або `ROLLBACK TO SAVEPOINT`).
+4. **Не повторювати після `40001`/`40P01`.** Це очікувані реакції БД на конкуренцію; застосунок має ретраїти.
+5. **Різний порядок блокувань у різних місцях коду.** Джерело deadlock. Блокуй у фіксованому порядку.
+6. **Думати, що `SELECT` читає «найсвіжіше» всередині `REPEATABLE READ`.** Ти бачиш знімок початку транзакції.
+7. **Тести без реальної конкурентності.** Послідовний тест ніколи не відтворить гонку; запускай паралельні запити (`Promise.all` на кількох з'єднаннях — урок 09).
+
+## Документація та ресурси
+
+1. [PostgreSQL: Transactions (tutorial)](https://www.postgresql.org/docs/current/tutorial-transactions.html) — перше знайомство з `BEGIN`/`COMMIT`.
+2. [PostgreSQL: Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html) — рівні ізоляції й таблиця аномалій для PostgreSQL.
+3. [PostgreSQL: Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html) — `FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`, deadlock.
+4. [PostgreSQL: Error Codes](https://www.postgresql.org/docs/current/errcodes-appendix.html) — знайди `40001` і `40P01`.
+5. [PostgreSQL: Concurrency Control (MVCC)](https://www.postgresql.org/docs/current/mvcc-intro.html) — чому читачі не блокують письменників.
+
+## Практика
+
+Потрібно два термінали `psql`. Нотатки пиши в `docs/db-transactions.md`.
+
+### 🟢 Розминка
+
+Виконай `BEGIN`, видали всі рядки з `rsvps`, перевір `count(*)`, зроби `ROLLBACK` і перевір ще раз.
+
+**Готово, коли:** у транзакції `0`, після відкату — початкова кількість рядків.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що робить `ROLLBACK` з усім, що було після `BEGIN`?
+2. Розділ «Що таке транзакція».
+3. `BEGIN; DELETE FROM rsvps; SELECT count(*) FROM rsvps; ROLLBACK;`
+
+</details>
+
+### 🟡 Основне: рівні ізоляції
+
+Відтвори «Дослід 1» двічі: на `READ COMMITTED` і на `REPEATABLE READ`. Запиши в нотатки, що бачила сесія A на кожному кроці.
+
+**Готово, коли:** на `READ COMMITTED` A бачить нове значення, на `REPEATABLE READ` — старе до кінця транзакції; у нотатках названа аномалія.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме змінюється між першим і другим `SELECT` в A?
+2. «Рівні ізоляції».
+3. `BEGIN ISOLATION LEVEL REPEATABLE READ;`
+
+</details>
+
+### 🟡 Основне: відтвори гонку
+
+Створи подію на 3 місця з двома реєстраціями. Відтвори «Дослід 2» і отримай переповнену подію. Запиши запит, що це доводить (`count(*)` більше за `capacity`).
+
+**Готово, коли:** `SELECT e.capacity, count(r.member_id) FROM events e JOIN rsvps r ON r.event_id = e.id WHERE e.id = 5 GROUP BY e.id` показує більше реєстрацій, ніж місць.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи бачить сесія B запис сесії A до її `COMMIT`?
+2. «Дослід 2: гонка за останнє місце».
+3. Виконуй кроки в порядку: A читає, B читає, A пише й комітить, B пише й комітить.
+
+</details>
+
+### 🟡 Основне: виліков гонку
+
+Повтори дослід, але з `SELECT … FOR UPDATE` на рядку події. Переконайся, що B чекає. Додай до критичного коду перевірку «місця лишились?» і покажи, що друга реєстрація відхилена.
+
+**Готово, коли:** B зависає на `FOR UPDATE` до `COMMIT` у A; наприкінці реєстрацій не більше, ніж місць.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який ресурс спільний для обох сесій?
+2. «Лікування: блокування».
+3. `SELECT capacity FROM events WHERE id = 5 FOR UPDATE;` перед `count(*)`.
+
+</details>
+
+### 🔴 Виклик: deadlock
+
+Умисно створи deadlock: сесія A оновлює подію 1 і потім подію 2, сесія B — подію 2 і потім подію 1 (кожну пару кроків роби по черзі між вікнами). Зафіксуй текст помилки, SQLSTATE і поясни, як запобігти порядком блокувань.
+
+**Готово, коли:** одна зі сесій отримала `deadlock detected` (`40P01`), а в нотатках описано фіксований порядок `id` як рішення.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що тримає кожна сесія й чого чекає?
+2. «Deadlock: взаємне блокування».
+3. Крок за кроком: A `BEGIN; UPDATE … id=1;` B `BEGIN; UPDATE … id=2;` A `UPDATE … id=2;` B `UPDATE … id=1;`
+
+</details>
+
+### У портфоліо
+
+- `docs/db-transactions.md`: таблиця «аномалія → як відтворив → який рівень/блокування допомагає».
+- `db/concurrency.sql`: скрипт-покроковий сценарій гонки за місце (коментарі «Сесія A / Сесія B»). У уроці 09 ти автоматизуєш його TS-тестом.
+
+## Самоперевірка
+
+<details>
+<summary>Що означає кожна літера ACID?</summary>
+
+Atomicity — все або нічого; Consistency — обмеження виконані після транзакції; Isolation — паралельні транзакції не псують одна одну; Durability — зафіксоване не втрачається.
+
+</details>
+
+<details>
+<summary>Який рівень ізоляції в PostgreSQL за замовчуванням?</summary>
+
+`READ COMMITTED`.
+
+</details>
+
+<details>
+<summary>Що таке non-repeatable read і як його прибрати?</summary>
+
+Повторне читання того самого рядка дає інший результат через зафіксовану чужу зміну. Рівень `REPEATABLE READ` (знімок) це усуває.
+
+</details>
+
+<details>
+<summary>Чи можливий dirty read у PostgreSQL?</summary>
+
+Ні: навіть `READ UNCOMMITTED` працює як `READ COMMITTED`.
+
+</details>
+
+<details>
+<summary>Що робить `SELECT … FOR UPDATE`?</summary>
+
+Блокує вибрані рядки: інші транзакції, що намагаються їх змінити чи заблокувати, чекають кінця вашої транзакції.
+
+</details>
+
+<details>
+<summary>Як реагувати на `deadlock detected` або `could not serialize access`?</summary>
+
+Повторити всю транзакцію (retry). Для deadlock — ще й унормувати порядок блокувань.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+  <TabItem label="Українською">
+
+1. **Що таке ACID?** Див. самоперевірку; додай, що кожну властивість можна пояснити прикладом.
+2. **Які рівні ізоляції і які проблеми вони розв'язують?** Таблиця вище; у PostgreSQL за замовчуванням `READ COMMITTED`.
+3. **Що таке dirty/non-repeatable/phantom read?** Читання не зафіксованого / різні значення одного рядка / різні набори рядків.
+4. **Як запобігти гонці «перевір і запиши»?** Блокування `FOR UPDATE`, атомарний `UPDATE … WHERE`, унікальне обмеження, `SERIALIZABLE` + retry.
+5. **Що таке deadlock і як його уникати?** Циклічне очікування; фіксований порядок блокувань і короткі транзакції; retry.
+6. **Пастка: «`SELECT` у PostgreSQL блокує рядки?»** Ні, звичайний `SELECT` не блокує (MVCC); блокує `FOR UPDATE`.
+7. **Пастка: тест на гонку пройшов 10 разів зеленим. Чи є баги?** Ні, це не доводить відсутності: гонка залежить від таймінгу; потрібен навмисно паралельний тест із багатьма повторами.
+
+  </TabItem>
+  <TabItem label="English">
+
+1. **What is ACID?** Atomicity, consistency, isolation, durability; be ready to give an example for each.
+2. **Which isolation levels exist and what do they prevent?** See the table above; PostgreSQL defaults to READ COMMITTED.
+3. **Explain dirty, non-repeatable and phantom reads.** Reading uncommitted data / seeing a row change between reads / seeing a different set of rows between queries.
+4. **How do you prevent a check-then-act race?** `SELECT … FOR UPDATE`, an atomic conditional `UPDATE`, a unique constraint, or SERIALIZABLE with retry.
+5. **What is a deadlock and how do you avoid it?** A circular wait; acquire locks in a fixed order, keep transactions short, and retry.
+6. **Trap: does a plain SELECT lock rows in PostgreSQL?** No, thanks to MVCC readers do not block writers; only `FOR UPDATE`/`FOR SHARE` lock.
+7. **Trap: the race test passed ten times, so there is no bug?** Not proven; races depend on timing, so you need deliberately parallel tests with many iterations.
+
+  </TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Почати / зафіксувати / скасувати | `BEGIN` / `COMMIT` / `ROLLBACK` | `BEGIN; …; COMMIT;` |
+| Вищий рівень ізоляції | `BEGIN ISOLATION LEVEL …` | `BEGIN ISOLATION LEVEL REPEATABLE READ;` |
+| Заблокувати рядок | `FOR UPDATE` | `SELECT … FROM events WHERE id = 5 FOR UPDATE;` |
+| Не чекати | `NOWAIT` / `SKIP LOCKED` | `… FOR UPDATE SKIP LOCKED` |
+| Атомарне зменшення | умова в `UPDATE` | `UPDATE events SET seats_left = seats_left - 1 WHERE id = 5 AND seats_left > 0;` (гіпотетичний стовпець) |
+| Часткове скасування | `SAVEPOINT` | `SAVEPOINT s; … ROLLBACK TO SAVEPOINT s;` |
+| Коди для retry | SQLSTATE | `40001` серіалізація, `40P01` deadlock |
+
+**Золоті правила:** (1) «перевір, потім запиши» без блокування — баг; (2) на `40001`/`40P01` повторюй транзакцію; (3) блокуй у стабільному порядку й тримай транзакції короткими.
+
+<LessonProgress module="t04-sql-postgres" lesson="08-transactions" />

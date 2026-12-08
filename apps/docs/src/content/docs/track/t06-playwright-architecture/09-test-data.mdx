@@ -1,0 +1,332 @@
+---
+title: "Тестові дані: фабрики, ізоляція, очищення"
+description: "Ти проєктуєш тестові дані: фабрики з унікальними значеннями, ізоляцію між тестами й гарантоване очищення через фікстури."
+sidebar:
+  order: 9
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Ретраї й флейки](/track/t06-playwright-architecture/08-retries-flakiness/) · [Фікстури](/track/t06-playwright-architecture/03-fixtures/) · [API-тести з request](/track/t06-playwright-architecture/04-api-testing/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Ось що найчастіше стоїть за «тест падає через раз»: тест А створює учасника `test@example.test`, тест Б теж, і
+БД відповідає `409 Conflict`. Або тест рахує події на сторінці й очікує п'ять, а ще вчора хтось «прогнав
+руками» й залишив дев'ять. Або навпаки: після кожного прогону БД роздувається, і через місяць сторінка
+подій вантажиться 10 секунд.
+
+Дані це половина тестової системи. Принципи цього уроку прості, але їх треба дотримуватися
+послідовно: **кожен тест готує власні дані, ніколи не залежить від чужих і прибирає за собою**.
+
+## Концепція
+
+### Три способи отримати дані
+
+| Спосіб | Приклад | Коли |
+|---|---|---|
+| **Спільний seed** (читання) | довідник ролей, кілька «ефемерних» користувачів, створених заздалегідь | дані **лише для читання**, які ніхто не змінює |
+| **Створити в тесті** (API) | `event`-фікстура | усе, що тест змінює або чого очікує |
+| **Через UI** | форма «Створити подію» | лише коли саме UI-форма є предметом тесту |
+
+Золотий порядок: **створювати через API, перевіряти через UI**. Швидко, стабільно й без зайвих кроків.
+
+### Ізоляція: унікальність
+
+Паралельні тести не повинні перетинатися за ключами. Найпростіше: унікальне значення в кожного.
+
+```ts
+import { randomUUID } from 'node:crypto';
+
+export function uniq(prefix: string): string {
+  return `${prefix}-${randomUUID().slice(0, 8)}`;
+}
+```
+
+`randomUUID` це вбудований API Node, що не потребує пакетів. Префікс (`e2e-`) корисний ще й для очищення
+«сміття»: усе, що починається з `e2e-`, можна безпечно видалити.
+
+### Фабрика: функція, що будує дані за замовчуванням
+
+Фабрика (factory) повертає **валідний об'єкт** з розумними значеннями й дозволяє перевизначити лише те, що
+важливе для тесту:
+
+```ts
+// tests/e2e/data/factories.ts
+import { uniq } from './uniq';
+
+export type NewEvent = { title: string; startsAt: string };
+export type NewMember = { email: string; password: string; displayName: string };
+
+export function buildEvent(overrides: Partial<NewEvent> = {}): NewEvent {
+  return {
+    title: uniq('e2e-event'),
+    startsAt: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+    ...overrides,
+  };
+}
+
+export function buildMember(overrides: Partial<NewMember> = {}): NewMember {
+  const id = uniq('e2e');
+  return {
+    email: `${id}@example.test`,
+    password: 'Passw0rd!-e2e',
+    displayName: id,
+    ...overrides,
+  };
+}
+```
+
+`Partial<NewEvent>` дає змогу передати лише потрібні поля: `buildEvent({ title: 'Ніч Нолана' })`. У тесті видно
+**тільки суть**: усі «нецікаві» поля фабрика бере на себе.
+
+Було: у кожному тесті літерал `{ title: 'Test', startsAt: '2030-01-01' }`, і двадцять тестів змагаються за
+назву «Test».
+Стало: `buildEvent()` і гарантована унікальність.
+
+<Aside type="note" title="Пароль у фабриці">
+`'Passw0rd!-e2e'` це явна тестова заглушка для одноразових користувачів тестового середовища, а не
+справжній пароль. Реальні секрети беремо з `process.env`.
+</Aside>
+
+Імена, адреси й інші «реалістичні» значення можна генерувати бібліотекою `@faker-js/faker`. Вона зручна, але
+додає залежність; почни з простого `uniq`. Побудову складних об'єктів через builders розкриємо в
+[Т07](/track/t07-own-framework/).
+
+### Створення та очищення в одному місці: фікстури
+
+З уроку 3 ти знаєш схему «setup → `use` → teardown». Тепер узагальнимо до фабрики фікстури, що **створює
+скільки треба й прибирає все**:
+
+```ts
+type Fixtures = {
+  makeEvent: (overrides?: Partial<NewEvent>) => Promise<EventDto>;
+  makeMember: (overrides?: Partial<NewMember>) => Promise<NewMember>;
+};
+
+export const test = base.extend<Fixtures>({
+  makeEvent: async ({ adminApi }, use) => {
+    const created: EventDto[] = [];
+    await use(async (overrides) => {
+      const res = await adminApi.post('/events', { data: buildEvent(overrides) });
+      if (!res.ok()) throw new Error(`makeEvent failed: ${res.status()}`);
+      const event = (await res.json()) as EventDto;
+      created.push(event);
+      return event;
+    });
+    for (const e of created.reverse()) {
+      await adminApi.delete(`/events/${e.id}`); // у зворотному порядку: залежні спершу
+    }
+  },
+});
+```
+
+Тест:
+
+```ts
+test('two events are listed independently', async ({ makeEvent, eventsPage }) => {
+  const a = await makeEvent({ title: uniq('e2e-A') });
+  const b = await makeEvent({ title: uniq('e2e-B') });
+  await eventsPage.goto();
+  await expect(eventsPage.card(a.title).title).toBeVisible();
+  await expect(eventsPage.card(b.title).title).toBeVisible();
+});
+```
+
+Фікстура збирає все створене в масив і прибирає в teardown, навіть якщо тест упав (після `use`). Зверни
+увагу: тест не знає, як видаляти, і не «забуде» про це.
+
+### Очищення: порядок і запасний варіант
+
+1. **Зворотний порядок видалення.** Спершу дочірні сутності (голоси), потім батьківські (події), інакше
+   зовнішній ключ у БД не дозволить видалити. Деякі API роблять каскад; перевір свій.
+2. **Очищення має бути стійким.** Якщо видалення падає (подія вже видалена тестом), це не повинно
+   ховати справжню помилку тесту. Обгорни в `try/catch` і залогуй, не кидай.
+3. **Запасна «підмітальна машина».** Якщо процес убили, teardown не виконається. Додай одноразове очищення
+   всього з префіксом `e2e-` на старті або в завершальному проєкті:
+
+```ts
+// у конфігу: проєкт-teardown, що запускається після всіх, які залежать від setup
+{ name: 'setup', testMatch: /auth\.setup\.ts/, teardown: 'cleanup' },
+{ name: 'cleanup', testMatch: /cleanup\.teardown\.ts/ },
+```
+
+Перевір актуальний синтаксис `teardown` для проєктів у документації Global setup and teardown. Сам `cleanup`
+обирає через API всі події з префіксом `e2e-` і видаляє їх.
+
+### Ізоляція шарів тестового середовища
+
+| Рівень | Ізоляція | Ціна |
+|---|---|---|
+| **Унікальні дані у спільній БД** | префікси, UUID | дешево, працює майже завжди |
+| **Окремий користувач на воркер** | `testInfo.workerIndex` у email | середньо, для даних «власника» |
+| **Окрема БД/схема на прогін** | контейнер із БД | дорого, найнадійніше; розглянемо в модулі про Docker |
+
+Почни з першого рівня й переходь до наступного, лише коли доведеш, що потрібно.
+
+### Дані, залежні від часу
+
+Не пиши `startsAt: '2024-05-01'`: колись «майбутня подія» стане минулою, і тест зламається. Рахуй від
+`Date.now()` (як у фабриці). Для часових нюансів UI є `page.clock` (перевір у документації Clock для версії).
+
+## Типові помилки
+
+1. **Захардкоджені назви/email** (`'Test'`, `test@example.test`). Колізії в паралелі й між прогонами. Використовуй `uniq`.
+2. **Залежність від наявних даних** («у списку 5 подій»). Шукай свій елемент за унікальною назвою.
+3. **Очищення в кінці тесту (`delete` останнім рядком).** Якщо тест упав раніше, до видалення не дійде. Teardown у фікстурі.
+4. **Тести створюють дані через UI, коли це не предмет тесту.** Повільно й крихко: API.
+5. **Спільна мутована сутність у worker-фікстурі.** Тести змагаються за неї.
+6. **Немає запасного очищення.** Після аварійної зупинки лишається сміття: потрібен префікс і «підмітання».
+
+## Документація та ресурси
+
+1. [Playwright: Best Practices (Test isolation)](https://playwright.dev/docs/best-practices): розділ про ізоляцію й незалежні тести.
+2. [Playwright: Fixtures](https://playwright.dev/docs/test-fixtures): teardown після `use`.
+3. [Playwright: Global setup and teardown](https://playwright.dev/docs/test-global-setup-teardown): проєкти-залежності й teardown.
+4. [Node.js: crypto.randomUUID](https://nodejs.org/api/crypto.html): вбудована генерація UUID.
+5. [Faker.js](https://fakerjs.dev/): генерація реалістичних даних, якщо знадобиться.
+
+## Практика
+
+### 🟢 1. Унікальність і фабрика
+Створи `uniq` і `buildEvent`/`buildMember`. Заміни літерали у двох своїх тестах.
+**Готово, коли:** `grep -rn "title: '" tests/` не показує захардкоджених назв подій у тестах.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що буде, якщо два тести створять подію з однаковою назвою?
+2. Тип `Partial<T>` у TypeScript Handbook (Utility Types).
+3. `{ ...defaults, ...overrides }`
+
+</details>
+
+### 🟡 2. Фікстура `makeEvent` з очищенням
+Зроби фікстуру-фабрику. Напиши тест, що створює 3 події, перевіряє їх у UI, і після прогону в БД не лишається
+подій із префіксом `e2e-`.
+**Готово, коли:** `GET /events` після 3 запусків не містить `e2e-` подій; результат перевіряє окремий скрипт чи ручний запит.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що буде, якщо тест кине помилку до кінця: виконається teardown?
+2. Фікстура-функція: `use(async (overrides) => ...)`.
+3. Збирай створене в масив і видаляй у зворотному порядку.
+
+</details>
+
+### 🟡 3. Паралельна безпека
+Запусти набір `--fully-parallel --workers=4 --repeat-each=5`. Знайди й виправ усі тести, що залежать від
+чужих даних чи від кількості записів.
+**Готово, коли:** жодного падіння за 5 повторів, у списку проблем (`docs/data-audit.md`) кожне виправлення має причину.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які асерти рахують усі записи, а не свої?
+2. `toHaveCount` на загальному списку це підозра.
+3. Заміни на пошук картки за унікальною назвою.
+
+</details>
+
+### 🔴 4. Підмітальна машина
+Додай проєкт-teardown (або скрипт `npm run e2e:cleanup`), що видаляє через API всі події/користувачів із префіксом
+`e2e-`. Перевір, штучно «убивши» тест (`process.exit` у тесті) і запустивши очищення.
+**Готово, коли:** після аварійної зупинки очищення прибирає залишки, а ти можеш пояснити, чому саме префікс робить його безпечним.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому не можна видаляти «усе підряд» у спільному середовищі?
+2. Розділ про teardown у Global setup and teardown.
+3. Фільтр: `events.filter((e) => e.title.startsWith('e2e-'))`.
+
+</details>
+
+### У портфоліо
+
+- `tests/e2e/data/uniq.ts`, `factories.ts` (події й учасники).
+- Фікстури `makeEvent`/`makeMember` з гарантованим очищенням.
+- `docs/test-data-policy.md`: 6–8 правил (унікальність, префікс `e2e-`, API замість UI, очищення).
+
+## Самоперевірка
+
+<details>
+<summary>Чому дані краще створювати через API, а перевіряти через UI?</summary>
+
+API швидший і стабільніший; UI-форма стає предметом тесту лише тоді, коли ти тестуєш саме її.
+
+</details>
+
+<details>
+<summary>Навіщо префікс `e2e-` у даних?</summary>
+
+Щоб безпечно відрізняти тестове сміття від чужих даних і мати змогу масово прибирати.
+
+</details>
+
+<details>
+<summary>Чому очищення в teardown фікстури краще за `delete` у кінці тесту?</summary>
+
+Teardown виконується навіть при падінні тесту; кінцевий рядок до виконання може не дійти.
+
+</details>
+
+<details>
+<summary>Що таке фабрика даних і чим вона корисна?</summary>
+
+Функція, що повертає валідний об'єкт із розумними значеннями й унікальними полями; тест перевизначає лише суттєве.
+
+</details>
+
+<details>
+<summary>Чому тест не має розраховувати на «в списку рівно N подій»?</summary>
+
+Дані спільні: інші тести чи люди змінюють їх. Шукай власні записи за унікальним ключем.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Які принципи ізоляції тестових даних ти застосовуєш?
+2. Створювати дані через API чи UI? Коли що?
+3. Як гарантувати очищення, навіть коли тест упав?
+4. Що таке фабрика тестових даних і де межа між нею та builder?
+5. Як уникати колізій у паралельних тестах?
+6. Що робити, якщо в спільній БД лишається «сміття» від минулих прогонів?
+7. **З пасткою:** «Ми тримаємо одного тестового користувача й усі тести працюють під ним». Які ризики? (Підказка: зміна стану, паралельність, ролі.)
+
+</TabItem>
+<TabItem label="English">
+
+1. Which test-data isolation principles do you apply?
+2. Create data through the API or the UI? When each?
+3. How do you guarantee cleanup even when a test fails?
+4. What is a test data factory and where is the line between it and a builder?
+5. How do you avoid collisions in parallel tests?
+6. What do you do when leftover data from earlier runs piles up in a shared DB?
+7. **Trap:** "We keep one test user and all tests run as that user." What are the risks?
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Унікальне значення | `randomUUID` | `uniq('e2e-event')` |
+| Дані за замовчуванням | фабрика | `buildEvent({ title: 'X' })` |
+| Створити й прибрати | фікстура | `use(...)`, потім видалення |
+| Потім видаляти | зворотний порядок | `created.reverse()` |
+| Аварійне сміття | префікс + teardown | `startsWith('e2e-')` |
+| Час | відносний | `Date.now() + 24 * 3600 * 1000` |
+
+**Золоті правила:** (1) кожен тест має свої унікальні дані; (2) створюй API, перевіряй UI; (3) прибирає
+фікстура, а не «останній рядок тесту».
+
+<LessonProgress module="t06-playwright-architecture" lesson="09-test-data" />

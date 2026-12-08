@@ -1,0 +1,426 @@
+---
+title: "Обробка помилок: власні Error, unknown у catch, Result-патерн"
+description: "Після уроку ти безпечно ловитимеш помилки (unknown у catch), створюватимеш власні класи помилок і повертатимеш очікувані збої через Result-патерн."
+sidebar:
+  order: 9
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Звуження типів](/track/t01-typescript/07-narrowing/) · [async/await у TS](/track/t01-typescript/08-async-ts/) · [Помилки в JS](/modules/01-javascript/12-errors/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Тест падає з повідомленням `Error: Request failed`. Який запит? Який статус? Що в тілі? Без контексту
+  розбір 20 хвилин. З власною помилкою `HttpError` (метод, URL, статус, тіло) відповідь видно одразу.
+- У `catch (e)` пишуть `e.message`. Але хтось кинув рядок `throw 'oops'`, і `e.message` — `undefined`. Тест
+  показує «undefined» замість причини.
+- Очікувана «помилка» (користувач ввів некоректний email) — це не виняток, а нормальний результат. Кидати
+  для неї `throw` — значить ускладнювати код. Для таких випадків є Result-патерн.
+
+## Концепція
+
+### Нагадування: `throw` і `catch`
+
+```ts
+function parseAge(input: string): number {
+  const n = Number(input);
+  if (Number.isNaN(n)) {
+    throw new Error(`Не число: ${input}`);
+  }
+  return n;
+}
+
+try {
+  parseAge('abc');
+} catch (error) {
+  console.log('Зловили');
+}
+```
+
+`throw` перериває виконання й передає керування найближчому `catch`.
+
+### Що саме можна кинути
+
+У JS можна кинути **будь-що**: рядок, число, об'єкт, `null`.
+
+```ts
+throw 'просто рядок';
+throw { code: 42 };
+```
+
+Тому у `catch` ти не знаєш, що прийшло. З `strict` (прапорець `useUnknownInCatchVariables`) змінна має тип `unknown`:
+
+```ts
+try {
+  doSomething();
+} catch (error) {
+  error.message;   // помилка: error — unknown
+}
+```
+
+### Безпечна обробка `unknown`
+
+Спершу звузь тип:
+
+```ts
+try {
+  doSomething();
+} catch (error) {
+  if (error instanceof Error) {
+    console.log(error.message);   // тут error: Error
+  } else {
+    console.log('Невідома помилка:', String(error));
+  }
+}
+```
+
+Щоб не повторювати це скрізь, зроби утиліту:
+
+```ts
+function toErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  return JSON.stringify(error);
+}
+```
+
+<Aside type="caution" title="Не типізуй catch як any">
+Можна написати `catch (error: any)`, але це повертає ту саму небезпеку, яку ми щойно прибрали.
+Тримай `unknown` і звужуй.
+</Aside>
+
+### Власні класи помилок
+
+Стандартний `Error` має лише `message`. Для тестів і API корисно **нести контекст**.
+
+```ts
+class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly url: string,
+    message?: string,
+  ) {
+    super(message ?? `HTTP ${status} для ${url}`);
+    this.name = 'HttpError';
+  }
+}
+```
+
+- `extends Error` — наш клас **є** помилкою, тож працює з `instanceof Error` і дає стек викликів.
+- `public readonly status` у параметрах конструктора — скорочений запис: автоматично створює поля.
+- `this.name` — ім'я, що з'явиться в логах.
+
+Використання:
+
+```ts
+async function getMember(id: number): Promise<Member> {
+  const url = `https://api.example.test/members/${id}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new HttpError(res.status, url);
+  return (await res.json()) as Member;
+}
+
+try {
+  await getMember(999);
+} catch (error) {
+  if (error instanceof HttpError && error.status === 404) {
+    console.log('Учасника не знайдено');
+  } else {
+    throw error;   // не наша помилка: пробрасуємо далі
+  }
+}
+```
+
+Зверни увагу на `else { throw error }`: **обробляй лише те, що вмієш обробити**, решту пробрось.
+
+### Ієрархія помилок
+
+```ts
+class AppError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = new.target.name;
+  }
+}
+
+class ValidationError extends AppError {}
+class NotFoundError extends AppError {}
+```
+
+- `cause` — стандартна можливість `Error`: збереження первинної помилки. Дуже корисно, коли
+  загортаєш низькорівневу помилку у зрозумілішу.
+- Базовий клас дозволяє ловити всі «наші» помилки одним `instanceof AppError`.
+
+```ts
+try {
+  await loadConfig();
+} catch (error) {
+  throw new AppError('Не вдалось завантажити конфіг', { cause: error });
+}
+```
+
+(Параметр `options` у `Error` доступний у сучасному Node; якщо компілятор його не знає, перевір, що
+`target`/`lib` не нижчі за ES2022.)
+
+### `instanceof` і пастка між пакетами
+
+`error instanceof HttpError` працює, коли клас один. Якщо помилка прийшла з іншого «світу» (інша копія
+пакета, інший iframe), `instanceof` може збрехати. Тому в бібліотеках іноді перевіряють `name` або мітку-поле.
+Для внутрішніх проєктів `instanceof` достатньо.
+
+### Result-патерн: помилка як значення
+
+Не кожна проблема — виняток. «Email не пройшов валідацію» — очікуваний випадок. Замість `throw` повертаємо
+**результат двох видів**. Це знайомий нам discriminated union:
+
+```ts
+type Result<T, E = Error> =
+  | { ok: true; value: T }
+  | { ok: false; error: E };
+
+function ok<T>(value: T): Result<T, never> {
+  return { ok: true, value };
+}
+
+function err<E>(error: E): Result<never, E> {
+  return { ok: false, error };
+}
+```
+
+Приклад:
+
+```ts
+function parseEmail(input: string): Result<string, string> {
+  return input.includes('@') ? ok(input) : err('Некоректний email');
+}
+
+const r = parseEmail('a@b.test');
+if (r.ok) {
+  console.log(r.value);   // string
+} else {
+  console.log(r.error);   // string
+}
+```
+
+Компілятор **змушує** перевірити `ok` перед доступом до `value`: забути про помилку не вийде.
+
+### Коли `throw`, а коли `Result`
+
+| Ситуація | Підхід |
+|---|---|
+| Баг, порушена умова, «такого не має бути» | `throw` |
+| Збій середовища (мережа лягла, файлу нема) | `throw`, ловимо на межі |
+| Очікуваний негативний результат (валідація, «не знайдено») | `Result` |
+| Тест має зафіксувати негативний сценарій | `Result` або перевірка `rejects` |
+| Бібліотечний API з багатьма викликачами | `Result` для очікуваного, `throw` для непередбаченого |
+
+Це не релігія, а вибір за ситуацією. Головне — **послідовність** у проєкті й явна документація, що саме
+функція повертає чи кидає.
+
+### Асинхронні помилки
+
+```ts
+async function safeGet(id: number): Promise<Result<Member, HttpError>> {
+  try {
+    return ok(await getMember(id));
+  } catch (error) {
+    if (error instanceof HttpError) return err(error);
+    throw error;   // непередбачене не ховаємо
+  }
+}
+```
+
+Така обгортка перетворює «очікувані» HTTP-помилки на значення, лишаючи справжні баги винятками.
+
+### `finally`: прибрання за будь-яких умов
+
+```ts
+const started = Date.now();
+try {
+  await runScenario();
+} finally {
+  console.log(`Тривалість: ${Date.now() - started} мс`);   // виконається завжди
+}
+```
+
+У тестах `finally` (або `afterEach`) використовують для видалення створених даних.
+
+## Типові помилки
+
+1. **`catch (e) { console.log(e.message) }` без перевірки.** Кинути можна не `Error`. Звужуй через `instanceof`.
+2. **«Ковтають» помилку.** `catch {}` порожній: тест зелений, а проблему сховано. Хоча б залогуй або пробрось.
+3. **`throw new Error('failed')` без контексту.** Додавай, що саме й де: URL, статус, вхідні дані (не секрети!).
+4. **Втрачають первинну помилку.** Загортаючи, передавай `{ cause: error }`.
+5. **`throw` для очікуваних негативних сценаріїв.** Ускладнює код; використай `Result`.
+6. **Ловлять усе й не пробрасують чуже.** Обробляй лише відомі помилки, решту — `throw error`.
+
+## Документація та ресурси
+
+1. [TypeScript Handbook: Narrowing](https://www.typescriptlang.org/docs/handbook/2/narrowing.html) — `instanceof` та звуження `unknown`.
+2. [MDN: Error](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Error) — поля `message`, `name`, `cause`, `stack`.
+3. [MDN: try...catch](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/try...catch) — довідка.
+4. [TSConfig: useUnknownInCatchVariables](https://www.typescriptlang.org/tsconfig/#useUnknownInCatchVariables) — що саме змінює прапорець.
+5. [Full Stack Open, частина 9](https://fullstackopen.com/en/part9) — обробка помилок у типізованому застосунку.
+
+## Практика
+
+### 🟢 Розминка: безпечне повідомлення
+
+Напиши `toErrorMessage(error: unknown): string`. Перевір на п'яти значеннях: `new Error('x')`, рядок, число, `null`, об'єкт.
+
+**Готово, коли:** жодне значення не дає `undefined`; усередині немає `any` і `as`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи завжди кинуте значення є екземпляром `Error`?
+2. Handbook, Narrowing → `instanceof`.
+3. `if (error instanceof Error) return error.message;`
+
+</details>
+
+### 🟡 Основне: `HttpError` і обгортка fetch
+
+Створи `HttpError` (статус, URL, тіло відповіді як необов'язкове поле). Напиши `getJson<T>(url)`, що кидає `HttpError` для статусів
+не 2xx. Перевір на `https://jsonplaceholder.typicode.com/users/1` (успіх) і `.../users/99999` (404).
+
+**Готово, коли:** у `catch` для 404 `error instanceof HttpError && error.status === 404` дає `true`, а повідомлення містить URL.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка властивість `Response` підказує, що статус успішний?
+2. MDN: `Response.ok`, `Response.status`.
+3. `if (!res.ok) throw new HttpError(res.status, url);`
+
+</details>
+
+### 🟡 Основне: Result для валідації
+
+Реалізуй `Result<T, E>`, `ok`, `err` і `parseAge(input: string): Result<number, string>` (правила: ціле число від 0 до 120).
+Перевір на семи вхідних значеннях і виведи результат, звузивши через `ok`.
+
+**Готово, коли:** доступ до `r.value` без попередньої перевірки `r.ok` не компілюється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яке поле розрізняє два варіанти `Result`?
+2. Матеріал цього уроку та [уроку про звуження](/track/t01-typescript/07-narrowing/): discriminated unions.
+3. `return { ok: false, error: 'Вік має бути цілим' };`
+
+</details>
+
+### 🔴 Виклик: ланцюжок причин
+
+Створи ієрархію `AppError` → `ConfigError`, `HttpError`. Напиши функцію `loadConfig()`, що читає (імітуй) неіснуючий файл,
+ловить низькорівневу помилку й кидає `ConfigError` з `cause`. На верхньому рівні виведи весь ланцюжок: повідомлення, а під ним `cause`.
+
+**Готово, коли:** у виводі видно і високорівневе повідомлення, і первинну причину; `error instanceof AppError` для обох типів дає `true`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яке поле `Error` зберігає «внутрішню» причину?
+2. MDN: `Error.cause`.
+3. `throw new ConfigError('Не вдалось завантажити конфіг', { cause: error });`
+
+</details>
+
+### У портфоліо
+
+- `src/utils/errors.ts`: `toErrorMessage`, `AppError`, `HttpError`.
+- `src/types/result.ts`: `Result`, `ok`, `err` (доповни файл з уроку про звуження).
+
+## Самоперевірка
+
+<details>
+<summary>Який тип має змінна в `catch` при `strict`?</summary>
+
+`unknown` (прапорець `useUnknownInCatchVariables`).
+
+</details>
+
+<details>
+<summary>Чому недостатньо писати `error.message`?</summary>
+
+Кинути можна що завгодно, не лише `Error`. Спершу перевір `instanceof Error`.
+
+</details>
+
+<details>
+<summary>Навіщо власні класи помилок?</summary>
+
+Щоб передавати контекст (статус, URL) і розрізняти помилки через `instanceof`.
+
+</details>
+
+<details>
+<summary>Що таке `cause` і навіщо воно?</summary>
+
+Поле, що зберігає первинну помилку при загортанні; дає змогу бачити весь ланцюжок причин.
+
+</details>
+
+<details>
+<summary>Коли `Result` краще за `throw`?</summary>
+
+Для очікуваних негативних результатів (валідація, «не знайдено»): тип змушує обробити обидва випадки.
+
+</details>
+
+<details>
+<summary>Чому не варто ловити все й мовчати?</summary>
+
+Це ховає баги: тест зелений, а проблема лишається. Обробляй відомі помилки, решту пробрось.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Який тип має `error` у `catch` і чому?** `unknown`, бо в JS можна кинути що завгодно.
+2. **Як створити власну помилку?** Клас, що `extends Error`; виставити `name`; передати контекстні поля.
+3. **Що таке Result-патерн?** Повернення помилки як значення (union `ok`/`error`) замість `throw`.
+4. **Коли `throw`, а коли `Result`?** `throw` — для багів і збоїв середовища; `Result` — для очікуваних негативних результатів.
+5. **Що таке `cause`?** Опція `Error`, що зберігає первинну причину.
+6. **З пасткою: `catch (e) { throw new Error(e.message) }` — що тут не так?** Втрачається стек і
+   тип первинної помилки; `e` має тип `unknown`. Правильно: `throw new Error('...', { cause: e })`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What type does `error` have in `catch`, and why?** `unknown`, because JS can throw anything.
+2. **How do you create a custom error?** A class extending `Error`; set `name`; carry context fields.
+3. **What is the Result pattern?** Returning errors as values (an `ok`/`error` union) instead of throwing.
+4. **When `throw` and when `Result`?** `throw` for bugs and environment failures; `Result` for expected negative outcomes.
+5. **What is `cause`?** An `Error` option that preserves the original reason.
+6. **Trap: what's wrong with `catch (e) { throw new Error(e.message) }`?** It loses the stack and original
+   error type, and `e` is `unknown`. Use `throw new Error('...', { cause: e })`.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Запис |
+|---|---|
+| Безпечно прочитати повідомлення | `error instanceof Error ? error.message : String(error)` |
+| Власна помилка | `class X extends Error { ... this.name = 'X' }` |
+| З причиною | `new Error('msg', { cause: e })` |
+| Пробросити чуже | `throw error` у `else` |
+| Очікуваний збій | `Result<T, E>`: `{ ok: true, value }` або `{ ok: false, error }` |
+| Прибирання | `try { ... } finally { ... }` |
+
+**Золоті правила**
+
+1. `catch` → `unknown` → звузити.
+2. Помилка несе контекст і причину (`cause`).
+3. Очікуване — `Result`, неочікуване — `throw`.
+
+<LessonProgress module="t01-typescript" lesson="09-errors" />

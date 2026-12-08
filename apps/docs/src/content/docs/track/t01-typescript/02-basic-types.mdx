@@ -1,0 +1,381 @@
+---
+title: "Типи, анотації та inference, union і literal types"
+description: "Після уроку ти типізуватимеш змінні й масиви, знатимеш, коли TS виводить тип сам, і описуватимеш обмежені набори значень через union і literal types."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Проєкт на TS: tsconfig, strict, запуск](/track/t01-typescript/01-setup-tsconfig/) · [Масиви](/modules/01-javascript/07-arrays/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Тест створює голосування зі статусом `'open'`. Хтось у іншому тесті написав `'opened'`. Обидва «працюють»,
+  але другий тестує неіснуючий стан. Якщо статус — не довільний `string`, а один із `'open' | 'closed'`,
+  компілятор помилку не пропустить.
+- Функція `calcAverage(ratings)` отримує `[5, 4, '3']`. У JS результат — безглуздий рядок. У TS — помилка в
+  редакторі, ще до запуску.
+
+Цей урок — алфавіт TypeScript. Решта модуля будується з цих цеглинок.
+
+## Концепція
+
+### Анотація типу: пишемо тип руками
+
+**Анотація типу** (type annotation) — це `: тип` після імені змінної:
+
+```ts
+const title: string = 'Matrix';
+let year: number = 1999;
+let watched: boolean = false;
+
+year = '2000';   // помилка: рядок не можна присвоїти числу
+```
+
+Базові типи ті самі, що в JS: `string`, `number`, `boolean`, `null`, `undefined`, `bigint`, `symbol`.
+Пишемо їх **з малої літери**. Типи `String`, `Number` з великої — це обгортки, їх не використовуємо.
+
+### Inference: компілятор здогадується сам
+
+Анотація не завжди потрібна. TS **виводить** (infers) тип з початкового значення:
+
+```ts
+const title = 'Matrix';   // тип: "Matrix" (про це нижче)
+let year = 1999;          // тип: number
+let watched = false;      // тип: boolean
+
+year = 'abc';             // помилка, хоч ми нічого не анотували
+```
+
+Наведи курсор на змінну в редакторі: він покаже виведений тип. Це головна навичка читання TS.
+
+**Практичне правило:**
+
+| Де | Що робимо |
+|---|---|
+| Локальні змінні з очевидним значенням | **Не анотуємо**, довіряємо inference |
+| Параметри функцій | **Анотуємо завжди** (TS не може вгадати) |
+| Публічні функції та експорти | Корисно анотувати й повертане значення |
+| `let x;` без значення | Анотуємо: інакше тип буде невідомий |
+
+### Масиви і кортежі
+
+```ts
+const ratings: number[] = [5, 4, 3];
+const titles: Array<string> = ['Matrix', 'Alien'];   // те саме, інший запис
+
+ratings.push('4');       // помилка
+```
+
+Записи `number[]` і `Array<number>` рівнозначні; у курсі пишемо коротший `number[]`.
+
+**Кортеж** (tuple) — масив фіксованої довжини, де кожна позиція має свій тип:
+
+```ts
+const result: [number, string] = [200, 'OK'];
+const [code, text] = result;   // code: number, text: string
+```
+
+Кортежі корисні для коротких «пар» значень. Для чогось складнішого краще об'єкт (наступний урок).
+
+### Union: «це або те»
+
+**Union type** (об'єднання) описує значення, яке може бути одним із кількох типів. Пишемо через `|`:
+
+```ts
+let id: number | string = 42;
+id = 'abc-42';     // ок
+id = true;         // помилка
+
+function show(value: string | null): string {
+  return value ?? 'порожньо';
+}
+```
+
+Найчастіше ти бачитимеш `T | null` та `T | undefined` — «значення або його відсутність».
+
+Є нюанс: з union можна робити лише те, що **спільне для всіх варіантів**:
+
+```ts
+function len(x: string | number) {
+  return x.length;   // помилка: у number немає length
+}
+```
+
+Щоб скористатись специфікою варіанту, треба **звузити** тип (narrowing). Мінімум зараз:
+
+```ts
+function len(x: string | number): number {
+  if (typeof x === 'string') {
+    return x.length;       // тут TS знає: x — string
+  }
+  return String(x).length; // тут x — number
+}
+```
+
+Глибоко звуження розберемо в [окремому уроці](/track/t01-typescript/07-narrowing/); поки достатньо `typeof`.
+
+### Literal types: конкретні значення як типи
+
+**Literal type** — тип, що дозволяє лише одне конкретне значення:
+
+```ts
+let status: 'open' = 'open';
+status = 'closed';   // помилка
+```
+
+Окремо це дивно, але разом з union це потужний інструмент: **обмежений набір значень**.
+
+```ts
+type VoteStatus = 'open' | 'closed' | 'cancelled';
+
+let status: VoteStatus = 'open';
+status = 'opened';   // помилка: такого значення немає в наборі
+```
+
+`type VoteStatus = ...` — це **псевдонім типу** (type alias): ми дали складному типу коротке ім'я.
+Редактор навіть підкаже допустимі значення при введенні, і це чудово для написання тестів.
+
+Літерали бувають рядкові, числові й булеві: `'GET' | 'POST'`, `200 | 404`, `true`.
+
+```ts
+type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+function request(method: HttpMethod, url: string): void {
+  console.log(method, url);
+}
+
+request('GET', '/members');
+request('FETCH', '/members');   // помилка
+```
+
+### `const` і `let`: чому тип різний
+
+```ts
+const a = 'open';   // тип "open" (літерал), бо const не змінюється
+let b = 'open';     // тип string, бо let можна переприсвоїти
+```
+
+Через це іноді виникає помилка: ти передаєш змінну в функцію, що чекає літерал, а TS розширив тип до `string`:
+
+```ts
+let method = 'GET';
+request(method, '/x');   // помилка: string не є HttpMethod
+```
+
+Виправлення: `const method = 'GET'` або анотація `let method: HttpMethod = 'GET'`.
+
+### `unknown` і `any` (знайомство)
+
+- `any` — «вимкнути перевірки». Уникаємо.
+- `unknown` — «тип невідомий, спершу перевір». Безпечний аналог. До нього повернемось у
+  [уроці про звуження](/track/t01-typescript/07-narrowing/).
+
+### `as const`: заморозити значення
+
+```ts
+const levels = ['basic', 'advanced'] as const;
+// тип: readonly ["basic", "advanced"]
+
+type Level = (typeof levels)[number];   // "basic" | "advanced"
+```
+
+`as const` робить значення тільки для читання й зберігає точні літерали. Тим самим одне джерело правди
+дає і масив для перебору, і тип. Запис `typeof levels` бере тип зі значення; `[number]` — «тип елемента».
+Це корисний трюк, його ми ще використаємо.
+
+### `void`, `never` (мінімум)
+
+- `void` — функція нічого не повертає: `function log(msg: string): void`.
+- `never` — «сюди ніколи не дійде» (функція, що завжди кидає помилку). Корисне в [уроці про звуження](/track/t01-typescript/07-narrowing/).
+
+## Типові помилки
+
+1. **Анотують усе підряд.** `const n: number = 5` — зайвий шум. Довіряй inference для локальних значень.
+2. **Не анотують параметри.** З `strict` це помилка `noImplicitAny`; без нього — тихий `any`.
+3. **Статус як `string`.** `status: string` дозволяє будь-яку чепуху. Використовуй union літералів.
+4. **Типи з великої: `String`, `Number`.** Це обгортки-об'єкти. Пиши `string`, `number`.
+5. **Звертаються до поля union без перевірки.** `x.length` на `string | number`. Спершу звузь тип.
+6. **Плутають `let` і `const` для літералів.** `let method = 'GET'` розширюється до `string`.
+
+## Документація та ресурси
+
+1. [TypeScript Handbook: Everyday Types](https://www.typescriptlang.org/docs/handbook/2/everyday-types.html) — головна сторінка уроку: примітиви, масиви, union, literal types.
+2. [TypeScript Handbook: Narrowing](https://www.typescriptlang.org/docs/handbook/2/narrowing.html) — прочитай лише початок про `typeof`.
+3. [TypeScript Cheat Sheets](https://www.typescriptlang.org/cheatsheets) — друкована шпаргалка: корисно тримати поруч.
+4. [TypeScript Playground](https://www.typescriptlang.org/play) — онлайн-пісочниця: наводь курсор на змінні й дивись виведені типи.
+
+## Практика
+
+### 🟢 Розминка: inference в дії
+
+У `playground/basic-types.ts` створи п'ять змінних різних типів **без анотацій**. Наведи курсор на кожну й
+запиши в коментарі, який тип вивів TS.
+
+**Готово, коли:** у коментарях є тип для кожної змінної, і ти можеш пояснити, чому `const` дав літерал, а `let` — розширений тип.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який тип у `const a = 'x'` і який у `let a = 'x'`?
+2. Handbook, «Everyday Types», розділ про literal types.
+3. Спробуй ще `const arr = [1, 2]` і `const t = [1, 'a']`: що виведе TS?
+
+</details>
+
+### 🟡 Основне: словник статусів
+
+1. Опиши `type VoteStatus = 'open' | 'closed' | 'cancelled'`.
+2. Напиши функцію `describeStatus(status: VoteStatus): string`, що повертає опис кожного статусу (через `switch`).
+3. Виклич її з коректним значенням і з помилковим `'opened'`; переконайся, що друге не компілюється.
+4. Опиши `type HttpMethod` і функцію `request(method: HttpMethod, url: string): void`.
+5. Створи масив `const methods = ['GET', 'POST'] as const` і виведи з нього тип `Method` через `typeof`.
+
+**Готово, коли:** `npm run typecheck` проходить для коректних викликів і падає на `'opened'`.
+Тип `Method` з кроку 5 показує `"GET" | "POST"` при наведенні курсора.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що станеться, якщо в `switch` по union забути один із варіантів і подивитись на тип змінної в `default`?
+2. Handbook: «Everyday Types» → «Literal Types»; «Narrowing».
+3. Тип елемента масиву: `(typeof methods)[number]`.
+
+</details>
+
+### 🟡 Основне: функція із union
+
+Напиши `formatId(id: number | string): string`, що для числа повертає `'#' + id`, а для рядка — його ж у верхньому регістрі.
+
+**Готово, коли:** обидві гілки типізуються без `as` та без `any`; виклик `formatId(true)` не компілюється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що тобі треба з'ясувати перед викликом `.toUpperCase()`?
+2. Handbook, Narrowing, `typeof` guards.
+3. `if (typeof id === 'number') { ... }`
+
+</details>
+
+### 🔴 Виклик: типи для «таблиці очікувань»
+
+Опиши таблицю очікуваних відповідей API як масив кортежів `[HttpMethod, string, number]`
+(метод, шлях, очікуваний код). Напиши цикл `for...of`, що друкує рядок для кожного запису
+(використай деструктуризацію). Додай у таблицю помилковий запис і переконайся, що компілятор його ловить.
+
+**Готово, коли:** цикл типізується без анотацій у циклі, а помилковий кортеж (наприклад, `['FETCH', '/x', 200]`) не компілюється.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який тип повинен мати масив, щоб кожен елемент був кортежем, а не масивом із union?
+2. Handbook, «Everyday Types» → Tuple Types.
+3. `const table: [HttpMethod, string, number][] = [ ... ];`
+
+</details>
+
+### У портфоліо
+
+- Файл `src/types/common.ts` із `HttpMethod`, `VoteStatus` (і можливо `Level`).
+- У README рядок «Типи домену — у `src/types`».
+
+## Самоперевірка
+
+<details>
+<summary>Коли треба анотувати тип, а коли ні?</summary>
+
+Параметри функцій — завжди; публічні API — бажано разом із поверненим значенням; змінні без
+початкового значення — теж. Локальні змінні з очевидним значенням — ні, TS виведе сам.
+
+</details>
+
+<details>
+<summary>Який тип матиме `const a = 'open'` і `let b = 'open'`?</summary>
+
+`a` — літерал `"open"`, `b` — розширений `string`.
+
+</details>
+
+<details>
+<summary>Що таке union і навіщо `T | null`?</summary>
+
+Значення, що може бути одним із кількох типів. `T | null` явно каже «значення може бути відсутнє», і компілятор змусить це перевірити.
+
+</details>
+
+<details>
+<summary>Чому `x.length` не компілюється для `string | number`?</summary>
+
+З union доступне лише спільне для всіх варіантів. У `number` немає `length`. Спершу звужуємо тип (`typeof`).
+
+</details>
+
+<details>
+<summary>Що робить `as const` на масиві?</summary>
+
+Робить його `readonly` і зберігає точні літерали замість розширення до `string[]`.
+
+</details>
+
+<details>
+<summary>Чим literal-union кращий за звичайний `string`?</summary>
+
+Дозволяє лише перелічені значення, дає підказки в редакторі й ловить друкарські помилки під час компіляції.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке type inference?** Виведення типу компілятором із коду без явної анотації.
+2. **Union проти literal type?** Literal — конкретне значення як тип; union поєднує кілька типів.
+   Разом дають обмежений набір значень.
+3. **Що таке кортеж?** Масив фіксованої довжини з окремим типом для кожної позиції.
+4. **Чому `let m = 'GET'` не передати в параметр типу `'GET' | 'POST'`?** Для `let` тип розширюється до `string`.
+   Рішення: `const` або анотація.
+5. **Навіщо `as const`?** Зберегти точні літерали й зробити значення readonly; дає змогу вивести тип із масиву чи об'єкта.
+6. **З пасткою: `typeof null` у JS — `'object'`. Як це відбивається при звуженні `string | null`?** Для
+   `null` перевіряй `=== null` явно; перевірка `typeof x === 'object'` не відрізнить `null` від об'єкта.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is type inference?** The compiler deducing a type from code without an explicit annotation.
+2. **Union vs literal type?** A literal type is one exact value; a union combines several types. Together they
+   describe a closed set of values.
+3. **What is a tuple?** A fixed-length array with a specific type at each position.
+4. **Why can't `let m = 'GET'` be passed where `'GET' | 'POST'` is expected?** `let` widens the type to `string`.
+   Use `const` or an annotation.
+5. **What is `as const` for?** It keeps exact literals and makes values readonly, so you can derive a type from an array or object.
+6. **Trap: `typeof null` is `'object'` in JS. How does that affect narrowing `string | null`?** Check `=== null`
+   explicitly; `typeof x === 'object'` can't tell `null` from an object.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Синтаксис | Приклад |
+|---|---|---|
+| Анотація | `name: type` | `let year: number = 1999` |
+| Масив | `T[]` | `const a: string[] = []` |
+| Кортеж | `[A, B]` | `const r: [number, string] = [200, 'OK']` |
+| Union | `A \| B` | `let id: number \| string` |
+| Літерал | значення як тип | `let s: 'open'` |
+| Псевдонім | `type X = ...` | `type Status = 'open' \| 'closed'` |
+| Тип з масиву | `(typeof arr)[number]` | після `as const` |
+| Заморозити | `as const` | `['a', 'b'] as const` |
+
+**Золоті правила**
+
+1. Анотуй параметри, довіряй inference для локальних змінних.
+2. Обмежений набір значень — це union літералів, а не `string`.
+3. З union працюй лише після звуження типу.
+
+<LessonProgress module="t01-typescript" lesson="02-basic-types" />

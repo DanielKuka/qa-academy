@@ -1,0 +1,389 @@
+---
+title: "API-тести з request: контекст, схеми, ланцюжки викликів"
+description: "Ти пишеш API-тести на Playwright: окремі контексти, перевірка схеми відповіді через zod, ланцюжки викликів і негативні сценарії."
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Фікстури: власні fixtures, scope, залежності](/track/t06-playwright-architecture/03-fixtures/) · [HTTP і REST](/track/t03-http-rest/) · [TypeScript](/track/t01-typescript/) (типи, `zod`).
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Три ситуації з практики:
+
+- UI-тест «створити подію й проголосувати» виконується 40 секунд, бо половину часу займає клікання форм для
+  підготовки даних. Те саме API-викликом займає 100 мс.
+- Бекенд тихо змінив поле `votesCount` на `votes_count`. UI-тести впали з незрозумілою помилкою «елемент не
+  знайдено», а API-тест із перевіркою схеми показав би причину за секунду.
+- Потрібно перевірити 403 для не-адміна. У UI цю кнопку може бути приховано, і *через UI* перевірка неможлива.
+
+Висновок: API-тести це швидка основа піраміди й інструмент підготовки стану для UI-тестів. Playwright дає все
+це без окремої бібліотеки, і той самий runner, звіти й фікстури.
+
+## Концепція
+
+### `request`: APIRequestContext
+
+Фікстура `request` це HTTP-клієнт без браузера. Усі запити йдуть на `baseURL` із конфіга:
+
+```ts
+import { test, expect } from '@playwright/test';
+
+test('GET /events returns list', async ({ request }) => {
+  const res = await request.get('/events');
+  expect(res.status()).toBe(200);
+  const body = await res.json();
+  expect(Array.isArray(body)).toBe(true);
+});
+```
+
+Основні методи: `get`, `post`, `put`, `patch`, `delete`, а також універсальний `fetch`. Тіло JSON передаємо
+через `data`, query-параметри через `params`, заголовки через `headers`:
+
+```ts
+const res = await request.post('/events', {
+  headers: { Authorization: `Bearer ${token}` },
+  data: { title: 'Ніч Нолана', startsAt: '2030-01-01T18:00:00.000Z' },
+});
+await expect(res).toBeOK(); // 2xx
+```
+
+Корисні члени відповіді: `status()`, `ok()`, `json()`, `text()`, `headers()`. Матчер `expect(res).toBeOK()`
+при падінні показує тіло відповіді, а це дуже допомагає в налагодженні.
+
+### Власний контекст: `playwright.request.newContext`
+
+Фікстура `request` одна, а іноді потрібні кілька «клієнтів» з різними правами: admin і member.
+Створюй контексти вручну, у фікстурі, і не забувай `dispose()`:
+
+```ts
+// tests/e2e/fixtures/api.fixtures.ts
+import { test as base, type APIRequestContext, type Playwright } from '@playwright/test';
+
+type Fixtures = {
+  adminApi: APIRequestContext;
+  memberApi: APIRequestContext;
+};
+
+const API_URL = process.env.API_URL ?? 'http://localhost:3000';
+
+async function authorized(
+  playwright: Playwright,
+  email: string,
+  password: string,
+): Promise<APIRequestContext> {
+  const anon = await playwright.request.newContext({ baseURL: API_URL });
+  const res = await anon.post('/auth/login', { data: { email, password } });
+  const { accessToken } = (await res.json()) as { accessToken: string };
+  await anon.dispose();
+  return playwright.request.newContext({
+    baseURL: API_URL,
+    extraHTTPHeaders: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+
+export const test = base.extend<Fixtures>({
+  adminApi: async ({ playwright }, use) => {
+    const ctx = await authorized(playwright, process.env.E2E_ADMIN_EMAIL ?? '', process.env.E2E_ADMIN_PASSWORD ?? '');
+    await use(ctx);
+    await ctx.dispose();
+  },
+  memberApi: async ({ playwright }, use) => {
+    const ctx = await authorized(playwright, process.env.E2E_MEMBER_EMAIL ?? '', process.env.E2E_MEMBER_PASSWORD ?? '');
+    await use(ctx);
+    await ctx.dispose();
+  },
+});
+```
+
+`extraHTTPHeaders` додає заголовок до **кожного** запиту контексту, тож токен не передаємо вручну. Це заготовка
+для шару API у [Т07](/track/t07-own-framework/).
+
+<Aside type="note" title="page.request проти request">
+`page.request` ділить cookie з браузерною сторінкою: корисно, коли UI-сесія й API-виклики мають бути «однією
+людиною». Окремий `request` (чи `newContext`) повністю незалежний.
+</Aside>
+
+### Схема відповіді: перевіряй форму, а не лише статус
+
+Статус `200` ще не означає, що відповідь правильна. Опиши очікувану форму схемою (`zod` вже знайомий із [Т01](/track/t01-typescript/))
+і виводь тип із неї:
+
+```ts
+import { z } from 'zod';
+
+export const EventSchema = z.object({
+  id: z.number().int(),
+  title: z.string().min(1),
+  startsAt: z.string(),
+  votesCount: z.number().int().nonnegative(),
+});
+export type EventDto = z.infer<typeof EventSchema>;
+export const EventListSchema = z.array(EventSchema);
+```
+
+Якщо в тебе `id` це uuid, пиши `z.string().uuid()`. У тесті:
+
+```ts
+test('GET /events matches schema', async ({ request }) => {
+  const res = await request.get('/events');
+  await expect(res).toBeOK();
+  const parsed = EventListSchema.safeParse(await res.json());
+  expect(parsed.success, parsed.success ? '' : parsed.error.message).toBe(true);
+});
+```
+
+Повідомлення з `zod` вкаже, **яке саме поле** і як не збіглося. Нижче хелпер, щоб не повторювати:
+
+```ts
+export async function parseJson<T>(res: APIResponse, schema: z.ZodType<T>): Promise<T> {
+  const parsed = schema.safeParse(await res.json());
+  if (!parsed.success) throw new Error(`Невідповідність схемі: ${parsed.error.message}`);
+  return parsed.data;
+}
+```
+
+Це контрактна перевірка *на боці тесту*. Інструменти на кшталт OpenAPI-валідації обговоримо в модулі про власний фреймворк; тут важлива ідея.
+
+### Ланцюжок викликів
+
+Реальний сценарій складається з кількох запитів, де результат одного йде в наступний:
+
+```ts
+test('admin creates event, member votes, counter grows', async ({ adminApi, memberApi }) => {
+  const created = await parseJson(
+    await adminApi.post('/events', { data: { title: `API ${Date.now()}`, startsAt: new Date().toISOString() } }),
+    EventSchema,
+  );
+
+  const vote = await memberApi.post(`/events/${created.id}/votes`);
+  expect(vote.status()).toBe(201);
+
+  const after = await parseJson(await memberApi.get(`/events`), EventListSchema);
+  expect(after.find((e) => e.id === created.id)?.votesCount).toBe(1);
+
+  await adminApi.delete(`/events/${created.id}`); // прибираємо; краще у фікстурі (див. урок про дані)
+});
+```
+
+Зв'язок між кроками це `created.id`. Це і є «ланцюжок».
+
+### Негативні сценарії: найцінніша частина
+
+Для кожного ендпоінта подумай про таблицю:
+
+| Ситуація | Очікуваний статус |
+|---|---|
+| без токена | 401 |
+| токен є, роль не та | 403 |
+| неіснуючий `id` | 404 |
+| невалідне тіло (немає `title`) | 400 (або 422, залежно від твоєї валідації) |
+| повторна дія (другий голос) | 409 |
+
+```ts
+test('member cannot create event', async ({ memberApi }) => {
+  const res = await memberApi.post('/events', { data: { title: 'Хакнута подія', startsAt: new Date().toISOString() } });
+  expect(res.status(), 'Не-адмін не має створювати події').toBe(403);
+});
+
+test('anonymous request gets 401', async ({ request }) => {
+  const res = await request.post('/events/1/votes');
+  expect(res.status()).toBe(401);
+});
+```
+
+Другий аргумент `expect(value, 'повідомлення')` пояснює, що саме перевірялось. Користуйся ним, коли за статусом
+не зрозуміло, що за бізнес-правило.
+
+### Окремий проєкт без браузера
+
+API-тести не потребують браузера. У конфігу їх можна виділити в проєкт (докладніше у [уроці про конфіг](/track/t06-playwright-architecture/07-parallel-config/)):
+
+```ts
+projects: [
+  { name: 'api', testMatch: /.*\.api\.spec\.ts/ },
+  { name: 'chromium', testMatch: /.*\.ui\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
+],
+```
+
+Конвенція імен `*.api.spec.ts` і `*.ui.spec.ts` дозволяє запускати лише швидкий шар: `npx playwright test --project=api`.
+
+## Типові помилки
+
+1. **Перевіряють лише статус.** Тест зелений при зламаній формі відповіді. Додай схему.
+2. **Не викликають `dispose()` для власних контекстів.** Ресурси течуть. Закривай у фікстурі після `use`.
+3. **Токен захардкоджено або лежить у репозиторії.** Лише `process.env`, а `.env` у `.gitignore`.
+4. **Тести-ланцюжки залежать одне від одного** (тест 2 використовує дані тесту 1). Кожен тест створює своє.
+5. **`res.json()` на не-JSON відповіді** (наприклад, 204 чи 502 від проксі) кидає незрозумілу помилку.
+   Спершу перевір статус, потім розбирай тіло.
+6. **Негативні сценарії пропущено.** Усі тести лише «щасливий шлях»: 401/403/404/409 найчастіше ховають реальні баги.
+
+## Документація та ресурси
+
+1. [Playwright: API testing](https://playwright.dev/docs/api-testing): GET/POST, використання з UI-тестами, `newContext`.
+2. [Playwright: APIRequestContext](https://playwright.dev/docs/api/class-apirequestcontext): довідник методів і параметрів.
+3. [Playwright: APIResponse](https://playwright.dev/docs/api/class-apiresponse): `ok()`, `json()`, `status()`.
+4. [Zod](https://zod.dev/): розділи про `object`, `safeParse`, `infer`; перевір синтаксис для встановленої версії.
+5. [MDN: HTTP response status codes](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status): що означає кожен код.
+
+## Практика
+
+### 🟢 1. Перший API-тест
+`tests/e2e/events.api.spec.ts`: `GET /events` повертає `200` і масив. Запусти через `--project=api`.
+**Готово, коли:** тест зелений і браузер не запускався (швидкість у секундах).
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки `request` бере адресу?
+2. Розділ Writing API Test.
+3. `const res = await request.get('/events'); await expect(res).toBeOK();`
+
+</details>
+
+### 🟡 2. Схема й хелпер
+Опиши `EventSchema` і `parseJson`. Перевір `GET /events` та `POST /events`. Навмисно зламай схему (переіменуй
+поле) і подивись на повідомлення.
+**Готово, коли:** помилка називає конкретне поле, а виправлена схема дає зелений тест.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який вивід `safeParse` при невдачі?
+2. Документація zod, розділ про safeParse.
+3. `type EventDto = z.infer<typeof EventSchema>`
+
+</details>
+
+### 🟡 3. Два контексти й ланцюжок
+Фікстури `adminApi` і `memberApi`. Тест: admin створює подію, member голосує, лічильник 1, повторний голос
+дає `409`. Видали подію наприкінці.
+**Готово, коли:** тест стабільний 5 разів і не залишає даних.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому токен краще вшити в контекст, а не передавати кожного разу?
+2. `extraHTTPHeaders` у `newContext`.
+3. `const second = await memberApi.post(...); expect(second.status()).toBe(409);`
+
+</details>
+
+### 🟡 4. Таблиця негативних сценаріїв
+Для `POST /events` і `POST /events/:id/votes` склади таблицю 401/403/404/400/409 і напиши по тесту на
+кожен рядок, що реально відтворюється.
+**Готово, коли:** кожен рядок має тест, а різниця між твоїми очікуваннями й реальністю (якщо є) записана як потенційний баг.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який код твій API повертає на порожній `title`: 400 чи 422?
+2. Swagger на твоєму API покаже схему тіла.
+3. Для 404: `POST /events/999999/votes` з токеном member.
+
+</details>
+
+### 🔴 5. API готує дані для UI
+Через API створи подію, у UI залогінься (як у попередніх уроках) і проголосуй. Заміри час проти варіанту, де
+подію створюють через форму.
+**Готово, коли:** UI-тест не містить кроків підготовки через форму, і ти можеш назвати різницю в часі.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи може UI «побачити» подію без перезавантаження сторінки?
+2. Фікстура `event` з уроку про фікстури.
+3. Після створення через API зроби `page.reload()` перед пошуком картки.
+
+</details>
+
+### У портфоліо
+
+- `tests/e2e/api/*.api.spec.ts`: щасливий шлях, схеми й таблиця негативних сценаріїв.
+- `tests/e2e/fixtures/api.fixtures.ts` з `adminApi`/`memberApi`.
+- `docs/api-negative-matrix.md`: таблиця «ендпоінт, ситуація, очікуваний код, чи є тест».
+
+## Самоперевірка
+
+<details>
+<summary>Чим `request` відрізняється від `page.request`?</summary>
+
+`page.request` ділить cookie із сесією сторінки; `request` повністю незалежний контекст.
+
+</details>
+
+<details>
+<summary>Навіщо `dispose()` для `newContext`?</summary>
+
+Щоб звільнити ресурси контексту. Фікстури з `newContext` закривають його після `use`.
+
+</details>
+
+<details>
+<summary>Чому недостатньо перевіряти лише `status() === 200`?</summary>
+
+Відповідь може мати хибну структуру чи типи. Схема ловить зміну контракту, яку UI показав би лише як дивну поведінку.
+
+</details>
+
+<details>
+<summary>Які негативні сценарії перевіриш для `POST /events/:id/votes`?</summary>
+
+Без токена (401), неіснуюча подія (404), повторний голос (409), мабуть ще нечислове `id` (400).
+
+</details>
+
+<details>
+<summary>Навіщо API-виклики в UI-тесті?</summary>
+
+Швидка й надійна підготовка стану (дані, сесія) і перевірка результату в обхід UI.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Чому API-тести варто мати поруч з UI-тестами?
+2. Як у Playwright створити API-клієнт з окремою авторизацією?
+3. Що таке перевірка схеми відповіді і чим вона краща за `toEqual` на всьому тілі?
+4. Які негативні сценарії ти перевіряєш у кожного ендпоінта?
+5. Як підготувати дані для UI-тесту й не робити це повільно?
+6. Як організувати API-тести, щоб запускати їх окремо від UI?
+7. **З пасткою:** «Ендпоінт повертає 200, тіло не перевіряю, бо UI-тести це покривають». Чому це ризиковано? (Підказка: UI може приховати чи округлити помилкове значення.)
+
+</TabItem>
+<TabItem label="English">
+
+1. Why keep API tests alongside UI tests?
+2. How do you create an API client with its own authorization in Playwright?
+3. What is response schema validation and why is it better than `toEqual` on the whole body?
+4. Which negative scenarios do you check for every endpoint?
+5. How do you prepare data for a UI test without making it slow?
+6. How do you organise API tests so they can run separately from UI?
+7. **Trap:** "The endpoint returns 200; I don't check the body, UI tests cover that." Why is that risky?
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| GET / POST | `request.get/post` | `await request.post('/events', { data })` |
+| Параметри запиту | `params` | `request.get('/events', { params: { page: 1 } })` |
+| 2xx | матчер | `await expect(res).toBeOK()` |
+| Окремий клієнт | `newContext` | `playwright.request.newContext({ baseURL, extraHTTPHeaders })` |
+| Схема | zod | `Schema.safeParse(await res.json())` |
+| Лише API | проєкт | `--project=api` |
+| Пояснити помилку | 2-й аргумент | `expect(x, 'що перевіряю').toBe(1)` |
+
+**Золоті правила:** (1) статус + схема, не лише статус; (2) негативні сценарії обов'язкові; (3) кожен
+контекст закривається, кожен тест створює свої дані.
+
+<LessonProgress module="t06-playwright-architecture" lesson="04-api-testing" />

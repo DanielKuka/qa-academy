@@ -1,0 +1,540 @@
+---
+title: "БД у тестах: node-postgres, seed, очищення, ізоляція"
+description: "Підключаєшся до PostgreSQL з TypeScript через node-postgres, готуєш і чистиш дані в тестах та ізолюєш тести одне від одного."
+sidebar:
+  order: 9
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Транзакції, ACID, рівні ізоляції та блокування](/track/t04-sql-postgres/08-transactions/) · [node:test, налагодження та логування](/track/t02-nodejs/09-test-runner-debug/) · [Змінні оточення й конфіги](/track/t02-nodejs/04-env-config/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- E2E-тест реєструє користувача через API. Щоб упевнитись, що запис справді створений, а не лише «API відповів 201», тест читає БД напряму.
+- Щоб перевірити сценарій «подія майже заповнена», UI-тест не клікатиме 49 разів: він **засіває** (seed) стан у БД одним запитом.
+- Тести, що «ділять» одні дані, падають через сусідів («тест A видалив учасника, якого чекав тест B»). Ізоляція даних — головна причина стабільності.
+
+## Концепція
+
+### Підготовка проєкту
+
+У портфоліо (або в `playground/`) встанови пакети:
+
+```sh
+npm install pg
+npm install --save-dev @types/pg tsx typescript
+```
+
+`pg` — це node-postgres, найпоширеніший драйвер. `@types/pg` додає типи. Рядок підключення тримай у змінній оточення, а не в коді:
+
+```sh
+# .env (у .gitignore!)
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/movieclub_test
+```
+
+Тестам потрібна **окрема база** — `movieclub_test`, щоб ти ніколи не стер дані «справжньої» (навчальної) бази:
+
+```sh
+psql -U postgres -c "CREATE DATABASE movieclub_test"
+```
+
+Поруч зберігай `.env.example` із прикладом-заглушкою (його коміть, а `.env` — ні). Запускай із файлом оточення, як у уроці про `env`:
+
+```sh
+node --env-file=.env --import tsx --test "test/**/*.test.ts"
+```
+
+### Pool: підключення
+
+З'єднання з БД дороге. **Pool** (пул) тримає кілька відкритих з'єднань і видає їх на запит:
+
+```ts
+// src/db/pool.ts
+import pg from 'pg';
+
+const { Pool } = pg;
+
+export const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 5,
+});
+```
+
+`import pg from 'pg'` + розпакування `Pool` — стандартний шлях для ESM; якщо твій проєкт CommonJS, використай `const { Pool } = require('pg')`.
+
+### Параметризовані запити
+
+```ts
+const result = await pool.query('SELECT id, name FROM members WHERE email = $1', ['alice@example.test']);
+console.log(result.rows);      // масив об'єктів: [{ id: 1, name: 'Alice' }]
+console.log(result.rowCount);  // кількість рядків
+```
+
+`$1`, `$2` — **плейсхолдери**; значення передаються окремим масивом і ніколи не склеюються з SQL. Це захист від SQL-ін'єкцій
+(SQL injection) і від проблем з лапками. Ніколи не пиши `` `... WHERE email = '${email}'` ``.
+
+### Типізовані запити
+
+`query` — generic: вкажи форму рядка, і `result.rows` буде типізований.
+
+```ts
+// src/db/queries.ts
+import type { Pool, PoolClient } from 'pg';
+
+export type Queryable = Pool | PoolClient;
+
+export type Member = {
+  id: number;
+  name: string;
+  email: string;
+  phone: string | null;
+};
+
+export async function findMemberByEmail(db: Queryable, email: string): Promise<Member | null> {
+  const result = await db.query<Member>(
+    'SELECT id, name, email, phone FROM members WHERE email = $1',
+    [email],
+  );
+  return result.rows[0] ?? null;
+}
+
+export async function addVote(db: Queryable, eventId: number, memberId: number, score: number): Promise<number> {
+  const result = await db.query<{ id: number }>(
+    'INSERT INTO votes (event_id, member_id, score) VALUES ($1, $2, $3) RETURNING id',
+    [eventId, memberId, score],
+  );
+  return result.rows[0]!.id;
+}
+```
+
+Зверни увагу:
+
+- Для типу рядка використовуй `type`, а не `interface`: `db.query<R>` вимагає, щоб `R` був сумісним з індексною сигнатурою, а `interface` її не має.
+- Функції приймають `Queryable` (пул **або** клієнт) — це дозволить у тестах передати клієнт відкритої транзакції (див. нижче).
+- Типи — це **твоя обіцянка**, а не перевірка: TS не знає, що поверне БД. Тримай `SELECT` і тип узгодженими; перелічуй стовпці, не `*`.
+
+#### Пастка типів: що повертає драйвер
+
+| Тип у PostgreSQL | Що отримаєш у JS |
+|---|---|
+| `integer`, `smallint` | `number` |
+| `bigint` (зокрема результат `count(*)`) | **рядок** (`'5'`) |
+| `numeric` (наприклад, `avg`, `round`) | **рядок** (`'4.67'`) |
+| `timestamptz`, `date` | `Date` |
+| `boolean` | `boolean` |
+| `NULL` | `null` |
+
+Звідси два правила: рахуй `count(*)::int` (приведення до `integer`) і числа `numeric` перетворюй явно (`Number(row.avg_score)`).
+
+```ts
+export type EventStats = { eventId: number; title: string; votes: number; avgScore: number | null };
+
+export async function eventStats(db: Queryable): Promise<EventStats[]> {
+  const result = await db.query<{ event_id: number; title: string; votes: number; avg_score: string | null }>(
+    `SELECT e.id AS event_id, m.title, count(v.id)::int AS votes, round(avg(v.score), 2) AS avg_score
+       FROM events e
+       JOIN movies m ON m.id = e.movie_id
+       LEFT JOIN votes v ON v.event_id = e.id
+      GROUP BY e.id, m.title
+      ORDER BY e.id`,
+  );
+  return result.rows.map((r) => ({
+    eventId: r.event_id,
+    title: r.title,
+    votes: r.votes,
+    avgScore: r.avg_score === null ? null : Number(r.avg_score),
+  }));
+}
+```
+
+Імена стовпців у SQL — `snake_case`, а в TS — `camelCase`; перетворення робимо явно в `map`.
+
+### Транзакція з пулу
+
+Транзакція має виконуватись на **одному** з'єднанні, тому береш клієнта з пулу й обов'язково повертаєш його:
+
+```ts
+import type { Pool, PoolClient } from 'pg';
+
+export async function withTransaction<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const value = await fn(client);
+    await client.query('COMMIT');
+    return value;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+```
+
+`pool.query` двічі підряд може піти **різними** з'єднаннями, тому `BEGIN` через `pool.query` не працює. `client.release()` у `finally` обов'язковий:
+інакше пул вичерпається й тести зависнуть.
+
+### Seed: підготовка стану
+
+Три підходи до початкових даних:
+
+| Підхід | Коли |
+|---|---|
+| **SQL-файли** `schema.sql` + `seed.sql` один раз перед набором тестів | базові довідникові дані (жанри, фільми) |
+| **Фабрики** в коді: функції `createMember()`, `createEvent()` у кожному тесті | унікальні дані конкретного тесту (основне) |
+| Знімок/шаблонна БД (`CREATE DATABASE … TEMPLATE …`) | великі набори даних, швидке відновлення (знати, що існує) |
+
+Перед набором тестів перезбери схему з файлів:
+
+```ts
+import { before, after } from 'node:test';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pool } from '../src/db/pool.ts';
+
+before(async () => {
+  for (const file of ['schema.sql', 'seed.sql']) {
+    const sql = await readFile(join(import.meta.dirname, '..', 'db', file), 'utf8');
+    await pool.query(sql);          // кілька команд за раз працюють, якщо немає параметрів
+  }
+});
+
+after(async () => {
+  await pool.end();                 // без цього процес не завершиться
+});
+```
+
+`import.meta.dirname` доступний у сучасних версіях Node; якщо його немає у твоїй, візьми `path.dirname(fileURLToPath(import.meta.url))`.
+
+Фабрика створює **унікальні** дані, щоб тести не конфліктували через `UNIQUE (email)`:
+
+```ts
+// src/db/factories.ts
+import { randomUUID } from 'node:crypto';
+import type { Queryable, Member } from './queries.ts';
+
+export async function createMember(
+  db: Queryable,
+  overrides: Partial<Pick<Member, 'name' | 'email' | 'phone'>> = {},
+): Promise<Member> {
+  const unique = randomUUID().slice(0, 8);
+  const result = await db.query<Member>(
+    'INSERT INTO members (name, email, phone) VALUES ($1, $2, $3) RETURNING id, name, email, phone',
+    [overrides.name ?? `Member ${unique}`, overrides.email ?? `member-${unique}@example.test`, overrides.phone ?? null],
+  );
+  return result.rows[0]!;
+}
+```
+
+### Ізоляція тестів: чотири стратегії
+
+| Стратегія | Як | Плюси / мінуси |
+|---|---|---|
+| **Транзакція на тест + `ROLLBACK`** | `BEGIN` у `beforeEach`, `ROLLBACK` в `afterEach`; усі запити — через один клієнт | швидко й чисто; але код під тестом має використовувати **цей** клієнт, і не підходить, якщо SUT (наприклад, API) має власні з'єднання |
+| **Унікальні дані + точкове очищення** | фабрики з унікальними значеннями, у `afterEach` видаляєш створене | працює з реальним API й паралелізмом; потрібна дисципліна очищення |
+| **`TRUNCATE` + повторний seed** перед кожним тестом | повний скид | просто, але повільно й виключає паралельність |
+| **База/схема на кожного worker** | кожен паралельний процес працює в своїй БД | паралельність без конфліктів; складніше налаштування |
+
+Вибір залежить від того, **що** тестуєш: SQL-функції напряму — транзакція-на-тест; API, що сам пише в БД, — унікальні дані й очищення.
+
+#### Транзакція на тест
+
+```ts
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import type { PoolClient } from 'pg';
+import { pool } from '../src/db/pool.ts';
+import { addVote, findMemberByEmail } from '../src/db/queries.ts';
+
+describe('votes', () => {
+  let client: PoolClient;
+
+  beforeEach(async () => {
+    client = await pool.connect();
+    await client.query('BEGIN');
+  });
+
+  afterEach(async () => {
+    await client.query('ROLLBACK');   // усе, що зробив тест, зникає
+    client.release();
+  });
+
+  it('adds a vote', async () => {
+    const member = await findMemberByEmail(client, 'eve@example.test');
+    assert.ok(member);
+    const id = await addVote(client, 4, member.id, 5);
+    assert.ok(id > 0);
+  });
+});
+```
+
+### Перевірка помилок БД
+
+Порушення обмежень приходять як помилки з полем `code` (SQLSTATE з уроку 05):
+
+```ts
+export function sqlState(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code: unknown }).code)
+    : undefined;
+}
+
+await assert.rejects(
+  addVote(pool, 1, 1, 9),
+  (error) => sqlState(error) === '23514',     // CHECK: оцінка поза діапазоном
+);
+```
+
+### Тест на гонку: паралельність на кількох з'єднаннях
+
+Перенесемо дослід із уроку 08 у код. Функція реєстрації з блокуванням:
+
+```ts
+// src/db/rsvp.ts
+export async function rsvp(pool: Pool, eventId: number, memberId: number): Promise<'ok' | 'full'> {
+  return withTransaction(pool, async (client) => {
+    const event = await client.query<{ capacity: number }>(
+      'SELECT capacity FROM events WHERE id = $1 FOR UPDATE',
+      [eventId],
+    );
+    const capacity = event.rows[0]?.capacity;
+    if (capacity === undefined) throw new Error(`event ${eventId} not found`);
+
+    const taken = await client.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM rsvps WHERE event_id = $1',
+      [eventId],
+    );
+    if (taken.rows[0]!.n >= capacity) return 'full';
+
+    await client.query('INSERT INTO rsvps (event_id, member_id) VALUES ($1, $2)', [eventId, memberId]);
+    return 'ok';
+  });
+}
+```
+
+Тест запускає кілька реєстрацій **одночасно**, кожна на своєму з'єднанні з пулу:
+
+```ts
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+test('only one of three parallel RSVPs gets the last seat', async () => {
+  const event = await pool.query<{ id: number }>(
+    "INSERT INTO events (movie_id, starts_at, venue, capacity) VALUES (1, now(), 'Room T', 3) RETURNING id",
+  );
+  const eventId = event.rows[0]!.id;
+  const members = await Promise.all([1, 2, 3, 4, 5].map(() => createMember(pool)));
+  await pool.query(
+    'INSERT INTO rsvps (event_id, member_id) VALUES ($1, $2), ($1, $3)',
+    [eventId, members[0]!.id, members[1]!.id],
+  );
+
+  const results = await Promise.all(members.slice(2).map((m) => rsvp(pool, eventId, m.id)));
+
+  assert.equal(results.filter((r) => r === 'ok').length, 1, `results: ${results.join(',')}`);
+});
+```
+
+Спробуй прибрати `FOR UPDATE` з `rsvp` — тест має **почати падати** (можливо, не щоразу). Так ти перевіряєш, що тест справді ловить дефект:
+тест, який ніколи не міг би впасти, нічого не доводить.
+
+<Aside type="caution" title="Очищай за собою">
+Цей тест створює подію й учасників, які лишаються в БД. Або чисти їх в `afterEach` за збереженими `id`, або (простіше для таких тестів) перед
+набором запускай `schema.sql` + `seed.sql` заново. Правило: тест не повинен залежати від того, що лишив попередній.
+</Aside>
+
+## Типові помилки
+
+1. **Склеювання SQL зі значень** (`` `WHERE email = '${email}'` ``). SQL-ін'єкція й зламані лапки. Завжди `$1` + масив.
+2. **Забутий `client.release()`/`pool.end()`.** Пул вичерпується, процес тестів не завершується. Звільняй у `finally`, закривай пул в `after`.
+3. **`BEGIN` через `pool.query`.** Наступний запит піде іншим з'єднанням — транзакції фактично немає. Бери `pool.connect()`.
+4. **`count(*)` без приведення.** Прийде рядок `'5'`; `assert.equal(count, 5)` упаде. Пиши `count(*)::int`.
+5. **Спільні дані між тестами.** Порядок запуску впливає на результат. Використовуй фабрики з унікальними значеннями й ізоляцію.
+6. **Тести проти не-тестової бази.** Один `TRUNCATE` — і ти втратив реальні дані. Окрема база й перевірка імені бази перед очищенням.
+7. **Фіксований `id` у перевірках** (`id = 6`). Лічильники змінюються (навіть невдалі вставки «з'їдають» значення). Бери `id` з `RETURNING`.
+
+## Документація та ресурси
+
+1. [node-postgres: Queries](https://node-postgres.com/features/queries) — параметризовані запити та форма результату.
+2. [node-postgres: Pooling](https://node-postgres.com/features/pooling) — `Pool`, `connect`, `release`, `end`.
+3. [node-postgres: Transactions](https://node-postgres.com/features/transactions) — чому транзакція на одному клієнті.
+4. [node-postgres: Data Types](https://node-postgres.com/features/types) — як драйвер перетворює типи (`bigint`, `numeric`, дати).
+5. [Node.js: test runner](https://nodejs.org/api/test.html) — `describe`, `it`, `before`, `afterEach`, `assert`.
+6. [PostgreSQL: CREATE DATABASE (TEMPLATE)](https://www.postgresql.org/docs/current/sql-createdatabase.html) — для ідеї «клон бази»; читай за потреби.
+
+## Практика
+
+Усе робиться в портфоліо-репозиторії: `src/db/…` і `test/…`.
+
+### 🟢 Розминка
+
+Підключись до `movieclub_test` із TS і виведи в консоль кількість учасників (`count(*)::int`). Рядок підключення бери з `DATABASE_URL`.
+
+**Готово, коли:** скрипт запускається командою `node --env-file=.env --import tsx src/db/ping.ts`, друкує `5` і **завершується** (пул закрито).
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому процес не завершується, якщо не закрити пул?
+2. node-postgres: Pooling (`pool.end()`).
+3. `const r = await pool.query<{ n: number }>('SELECT count(*)::int AS n FROM members'); await pool.end();`
+
+</details>
+
+### 🟡 Основне: типізовані запити
+
+Напиши в `src/db/queries.ts` функції `findMemberByEmail`, `addVote`, `eventStats` (див. урок) та ще одну свою, наприклад `membersWithoutVotes`. Усі — з типами рядків і параметрами `$n`.
+
+**Готово, коли:** `npx tsc --noEmit` без помилок, а `eventStats` повертає масив із чотирьох подій, де `avgScore` — `number | null`, а не рядок.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що повертає драйвер для `numeric`?
+2. Розділ «Пастка типів: що повертає драйвер».
+3. `avgScore: r.avg_score === null ? null : Number(r.avg_score)`
+
+</details>
+
+### 🟡 Основне: ізоляція транзакцією
+
+Напиши тест із «транзакцією на тест»: додай голос, перевір його, а у `afterEach` відкоти. Після тесту переконайся (окремим запитом чи в `psql`), що кількість голосів у БД не змінилась.
+
+**Готово, коли:** тест зелений, і двічі запущений підряд він залишає в `votes` рівно 9 рядків.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому клієнт для `BEGIN` треба взяти з `pool.connect()`?
+2. «Транзакція на тест».
+3. `afterEach(async () => { await client.query('ROLLBACK'); client.release(); })`
+
+</details>
+
+### 🟡 Основне: негативний тест і фабрика
+
+Додай фабрику `createMember` і тест: створення двох учасників з однаковим email має падати з `23505`; оцінка 9 — з `23514`. Перевіряй SQLSTATE через `assert.rejects`.
+
+**Готово, коли:** обидва тести зелені й не залежать від порядку запуску та від даних у БД (запускаються й після повторного seed, і без нього).
+
+<details>
+<summary>Підказки</summary>
+
+1. Який код у порушення `UNIQUE`, а який у `CHECK`?
+2. «Перевірка помилок БД» і урок 05.
+3. `await assert.rejects(op, (e) => sqlState(e) === '23505');`
+
+</details>
+
+### 🔴 Виклик: гонка під контролем
+
+Реалізуй `rsvp()` із `FOR UPDATE` і тест на гонку (5 паралельних спроб на 1 вільне місце). Потім **навмисно** прибери блокування й переконайся, що тест виявляє баг (запусти 20 разів у циклі). Поверни блокування.
+
+**Готово, коли:** з блокуванням тест стабільно зелений 20 запусків із 20; без нього принаймні один запуск падає. У нотатках — як ти довів, що тест чутливий до дефекту.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому один `Promise.all` може не відтворити гонку в кожному запуску?
+2. Урок 08 («Дослід 2») і Explicit Locking.
+3. Збільш кількість паралельних спроб і повторюй тест у циклі `for`; перед кожним повтором створюй нову подію.
+
+</details>
+
+### У портфоліо
+
+- Модуль `src/db` (`pool.ts`, `queries.ts`, `factories.ts`, `rsvp.ts`) із типізованими запитами.
+- Тести в `test/` (транзакційний, негативні з SQLSTATE, гонка).
+- У README — як запустити: створити `movieclub_test`, скопіювати `.env.example` у `.env`, команда запуску тестів.
+
+## Самоперевірка
+
+<details>
+<summary>Навіщо плейсхолдери `$1` замість шаблонних рядків?</summary>
+
+Значення передаються окремо від SQL, тому ін'єкція неможлива, а лапки й спецсимволи не ламають запит.
+
+</details>
+
+<details>
+<summary>Чому `count(*)` приходить як рядок і що з цим робити?</summary>
+
+`count` повертає `bigint`, який драйвер за замовчуванням віддає рядком (щоб не втратити точність). Приведи в SQL: `count(*)::int`.
+
+</details>
+
+<details>
+<summary>Чому транзакцію не можна робити через `pool.query('BEGIN')`?</summary>
+
+Пул може віддати для наступного запиту інше з'єднання, і транзакція не діятиме. Потрібен один клієнт з `pool.connect()`.
+
+</details>
+
+<details>
+<summary>Коли обрати «транзакцію на тест», а коли фабрики з очищенням?</summary>
+
+Транзакцію — коли тест і код під тестом користуються одним з'єднанням. Фабрики й очищення — коли дані пише окремий процес (API) чи тести йдуть паралельно.
+
+</details>
+
+<details>
+<summary>Що буде, якщо не викликати `client.release()`?</summary>
+
+З'єднання не повернеться в пул; після вичерпання ліміту нові запити чекатимуть вічно.
+
+</details>
+
+<details>
+<summary>Як перевірити в тесті, що порушено саме `UNIQUE`?</summary>
+
+Перехопити помилку й порівняти `error.code` з `'23505'`, а не текст повідомлення.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+  <TabItem label="Українською">
+
+1. **Як ти ізолюєш тести, що працюють із БД?** Окрема тестова БД; фабрики з унікальними даними й очищення; транзакція-на-тест з `ROLLBACK`; для паралельності — база/схема на worker.
+2. **Як готуєш тестові дані: через UI, API чи БД?** Найшвидше й найстабільніше — напряму в БД (або API-фабрики); UI лише для того, що тестуємо.
+3. **Для чого `Pool` і чим він відрізняється від `Client`?** Пул керує набором з'єднань і перевикористовує їх; `Client` — одне з'єднання.
+4. **Як захиститись від SQL-ін'єкцій?** Параметризовані запити, ніколи не клеїти значення.
+5. **Як перевірити в тесті побічний ефект API в БД?** Виконати дію через API, потім прочитати БД окремим запитом і порівняти; чекати з обмеженим polling, якщо запис асинхронний.
+6. **Пастка: чому тест із `SELECT count(*)` порівнює `5` з `'5'` і падає?** `bigint` драйвер повертає рядком; приведи `::int` у запиті.
+7. **Пастка: тест на гонку жодного разу не впав. Чи можна довіряти?** Ні: перевір його на коді без захисту (мутація) і повторюй багато разів, щоб тест виявляв дефект.
+
+  </TabItem>
+  <TabItem label="English">
+
+1. **How do you isolate DB-backed tests?** A dedicated test database; factories with unique data plus cleanup; transaction-per-test with rollback; a database or schema per worker for parallel runs.
+2. **How do you prepare test data: through the UI, the API or the DB?** Directly in the DB (or via API factories) is fastest and most stable; use the UI only for what is under test.
+3. **What is a `Pool` and how does it differ from a `Client`?** A pool manages and reuses a set of connections; a client is a single connection.
+4. **How do you prevent SQL injection?** Parameterized queries; never concatenate values into SQL.
+5. **How do you verify an API's side effect in the DB?** Call the API, then read the DB with a separate query; use bounded polling if the write is asynchronous.
+6. **Trap: why does `assert.equal(count, 5)` fail when the DB really has 5 rows?** The driver returns `bigint` as a string; cast with `count(*)::int`.
+7. **Trap: your race-condition test never failed. Can you trust it?** No; mutate the code (remove the lock) to prove the test can fail, and run it many times.
+
+  </TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Встановити | `npm i pg`, `npm i -D @types/pg tsx` | |
+| Підключення | `Pool` + `DATABASE_URL` | `new Pool({ connectionString: process.env.DATABASE_URL })` |
+| Запит із параметрами | `$1` + масив | `pool.query<Row>('SELECT … WHERE id = $1', [id])` |
+| Транзакція | `pool.connect()` | `BEGIN` … `COMMIT`/`ROLLBACK`, `release()` у `finally` |
+| Числа | приведення в SQL | `count(*)::int`, `Number(row.avg_score)` |
+| Код помилки | `error.code` | `'23505'` unique, `'23514'` check |
+| Запуск тестів | `node --test` | `node --env-file=.env --import tsx --test "test/**/*.test.ts"` |
+| Завершення | `pool.end()` | `after(() => pool.end())` |
+
+**Золоті правила:** (1) окрема тестова БД і окремий `.env`; (2) кожен тест створює й чистить свої дані (або відкочує транзакцію); (3) перевіряй SQLSTATE, а не текст; (4) тест, який не може впасти, нічого не доводить.
+
+<LessonProgress module="t04-sql-postgres" lesson="09-db-in-tests" />

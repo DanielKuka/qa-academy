@@ -1,0 +1,431 @@
+---
+title: "k6: перший скрипт, VU, iterations, запуск"
+description: "Після уроку ти встановлюєш k6, пишеш і запускаєш скрипт проти свого API та читаєш підсумковий звіт."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Концепції](/track/t10-performance-k6/01-perf-concepts/) · [Модель HTTP](/track/t03-http-rest/01-http-basics/) · [Функції](/modules/01-javascript/05-functions/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+**Приклад 1.** Тебе просять «швидко глянути, чи не впав список подій після міграції». Playwright-тест тут марний:
+він відкриває браузер і міряє один сценарій. З k6 за 10 рядків ти шлеш 50 паралельних «користувачів» і за хвилину
+бачиш p95 та кількість помилок.
+
+**Приклад 2.** Колега ділиться k6-скриптом, але не знає, що в ньому «VU», а що «iteration», і тому питає:
+«чому 20 VU зробили 1400 запитів, я ж просив 20?». Розуміння моделі виконання — це різниця між «запустив чужий
+скрипт» і «керую експериментом».
+
+**Приклад 3.** Скрипт «працює», але насправді всі відповіді — `401`, бо забули токен. Звіт показує швидкі відповіді
+й «успіх». Перша навичка — **не довіряти зеленому виводу** і знати, куди дивитися.
+
+## Концепція
+
+### Що таке k6 і чим він відрізняється від Node
+
+k6 — інструмент навантажувального тестування з відкритим кодом (Grafana Labs). Ключові факти:
+
+- Сам рушій k6 написаний на Go, він швидкий і дозволяє запускати тисячі **VU** (virtual users, віртуальних
+  користувачів) на одній машині.
+- Скрипти ти пишеш на **JavaScript**, але виконуються вони **не в Node.js**, а у власному рантаймі k6.
+  Тому: немає `require('fs')`, немає `process`, `npm`-пакети для Node здебільшого не працюють. Є модулі
+  `k6/http`, `k6/metrics`, `k6/data` тощо.
+- Тести описують **сценарій користувача + параметри навантаження + критерії успіху** в одному файлі.
+
+<Aside type="caution" title="JavaScript чи TypeScript?">
+У решті треку ти пишеш на TypeScript, але **k6-скрипти в цьому модулі — на JavaScript**, і це свідомий вибір.
+Наскільки мені відомо, нові версії k6 (з 1.0) вміють запускати `.ts`-файли напряму, без ручної збірки, але **без
+перевірки типів** (типи просто відкидаються). Для старіших версій потрібен бандлер (наприклад, webpack/esbuild).
+Я не гарантую точний стан для твоєї версії: перевір розділ про TypeScript в офіційній документації k6, якщо захочеш
+спробувати. Для навчання JavaScript простіший: менше рухомих частин.
+</Aside>
+
+### Встановлення
+
+Кроки для твоєї ОС дивись в офіційній інструкції (команди змінюються, тому не копіюй з пам'яті):
+[Install k6](https://grafana.com/docs/k6/latest/set-up/install-k6/). Типові варіанти:
+
+- macOS: Homebrew (`brew install k6`).
+- Windows: менеджер пакетів (winget або Chocolatey) або інсталятор.
+- Будь-яка ОС: Docker-образ `grafana/k6`.
+
+Перевірка, що все працює: `k6 version`.
+
+### Скелет k6-скрипта: чотири стадії
+
+Файл k6 — це ES-модуль. Він має чотири «стадії життя»:
+
+| Стадія | Де в коді | Скільки разів виконується |
+|---|---|---|
+| **init** | код на верхньому рівні файла | один раз **на кожен VU** (там дозволено `open()` та імпорти) |
+| **setup** | `export function setup()` | один раз перед тестом |
+| **VU code** | `export default function ()` | знову й знову кожним VU (кожен запуск — одна **iteration**) |
+| **teardown** | `export function teardown(data)` | один раз після тесту |
+
+Мінімальний скрипт:
+
+```js
+// perf/smoke.js
+import http from 'k6/http';
+import { sleep } from 'k6';
+
+export const options = {
+  vus: 5,
+  duration: '20s',
+};
+
+export default function () {
+  http.get('http://localhost:3000/events');
+  sleep(1);
+}
+```
+
+Запуск: `k6 run perf/smoke.js`.
+
+Що відбувається: k6 запускає 5 VU. Кожен VU в циклі викликає функцію за замовчуванням: GET запит, пауза
+1 секунда, і знову, поки не мине 20 секунд. Кожен такий прохід функції — це одна **iteration**.
+Орієнтовно: 5 VU × (20 с / ~1 с) ≈ 100 ітерацій і ≈ 100 запитів.
+
+### VU, iteration, duration: три слова, які плутають
+
+- **VU** — один «віртуальний користувач»: окрема JS-середа, яка виконує твою функцію знову й знову.
+  Кожен VU має власний стан (змінні в init, cookie jar) і не ділить його з іншими.
+- **Iteration** — один повний виклик `default function`. Не плутай із запитом: в одній ітерації може бути
+  багато запитів (логін, список, голос).
+- **Duration** — скільки часу тривати. Альтернатива — `iterations` (скільки разів виконати загалом).
+
+```js
+// Варіант А: за часом
+export const options = { vus: 10, duration: '30s' };
+
+// Варіант Б: рівно 100 ітерацій спільно на всіх VU
+export const options = { vus: 10, iterations: 100 };
+```
+
+Правило: якщо вказано лише `vus` і `duration` — VU працюють в циклі до кінця часу. Якщо `iterations` —
+тест завершиться, коли всі ітерації виконані. Тонше керування (різні моделі навантаження) дають **scenarios**,
+наступний урок їх розбирає.
+
+### Свій API як ціль
+
+Ціль — `apps/api` із твого портфоліо («клуб переглядів»). Запусти його локально (наприклад, через
+Docker Compose з [docker-compose](/track/t08-docker/04-compose/)) і перевір у браузері або `curl`, що
+`GET /events` відповідає. У прикладах цього модуля припускаємо такі маршрути; **підлаштуй під свій API**:
+
+| Метод і шлях | Призначення |
+|---|---|
+| `POST /auth/login` | тіло: email і пароль; відповідь містить токен доступу |
+| `GET /events` | список подій (пагінація) |
+| `GET /events/:id` | одна подія |
+| `POST /events/:id/votes` | голос за фільм (потрібен токен) |
+
+Базову адресу не хардкодь: бери зі змінної середовища.
+
+```js
+const BASE_URL = __ENV.BASE_URL || 'http://localhost:3000';
+```
+
+`__ENV` — об'єкт k6 зі змінними середовища. Передати значення можна так:
+`k6 run -e BASE_URL=http://localhost:3000 perf/smoke.js`.
+
+<Aside type="caution" title="Навантажуй лише локальне або своє">
+Не запускай k6 проти чужих сайтів чи публічних API. Для цього модуля мішень — твій `apps/api` на `localhost`.
+</Aside>
+
+### Скрипт трохи реальніший
+
+```js
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+
+const BASE_URL = __ENV.BASE_URL || 'http://localhost:3000';
+
+export const options = {
+  vus: 10,
+  duration: '30s',
+};
+
+export default function () {
+  const res = http.get(`${BASE_URL}/events`);
+
+  check(res, {
+    'status is 200': (r) => r.status === 200,
+    'body is not empty': (r) => r.body.length > 0,
+  });
+
+  sleep(1);
+}
+```
+
+`check()` перевіряє відповідь і **записує результат у звіт**, але **не зупиняє** тест при провалі. Це
+важлива відмінність від `expect` у Playwright; докладно — в уроці [Checks і thresholds](/track/t10-performance-k6/04-checks-thresholds/).
+
+### Читаємо підсумковий звіт
+
+Після завершення k6 друкує зведення. Найважливіше:
+
+```
+checks.........................: 100.00% ✓ 600  ✗ 0
+http_req_duration..............: avg=12ms min=4ms med=9ms max=120ms p(90)=20ms p(95)=28ms
+http_req_failed................: 0.00%   ✓ 0    ✗ 300
+http_reqs......................: 300     9.8/s
+iterations.....................: 300     9.8/s
+vus............................: 10      min=10 max=10
+```
+
+(Цифри ілюстративні.) Як читати:
+
+| Метрика | Що означає |
+|---|---|
+| `checks` | частка пройдених `check` |
+| `http_req_duration` | час запиту: avg, med (p50), p(90), p(95), max; **головна метрика latency** |
+| `http_req_failed` | частка запитів, що вважаються невдалими (за замовчуванням — не 2xx/3xx, або мережева помилка) |
+| `http_reqs` | кількість запитів і швидкість (RPS) |
+| `iterations` | кількість виконаних ітерацій і швидкість |
+| `vus` | кількість активних VU |
+
+Підсумкове зведення за замовчуванням показує avg, min, med, max, p(90), p(95). Інші percentile (наприклад p99)
+вмикаються опцією `summaryTrendStats`; точний синтаксис дивись у документації k6.
+
+### Життєвий цикл на прикладі: setup і teardown
+
+```js
+export function setup() {
+  // виконується один раз; повернене значення передається в default та teardown
+  const res = http.get(`${BASE_URL}/health`);
+  if (res.status !== 200) {
+    throw new Error('API не готовий');
+  }
+  return { startedAt: Date.now() };
+}
+
+export default function (data) {
+  // data — те, що повернув setup
+  http.get(`${BASE_URL}/events`);
+}
+
+export function teardown(data) {
+  console.log(`Тест тривав мс: ${Date.now() - data.startedAt}`);
+}
+```
+
+Дані між `setup` і VU передаються як JSON-серіалізоване значення, тож функції та складні об'єкти
+передати не вийде. Падіння в `setup` зупиняє весь тест, а це корисний «запобіжник».
+
+### Параметри з командного рядка
+
+Більшість `options` можна перекрити прапорцями без редагування файла:
+
+```
+k6 run --vus 20 --duration 1m perf/smoke.js
+```
+
+Прапорці мають пріоритет над `options` у скрипті. Зручно для швидких експериментів, але для відтворюваних
+прогонів фіксуй параметри в коді.
+
+### Код виходу
+
+k6 повертає код виходу, який CI розуміє. `0` — все гаразд. Ненульовий — щось зламалось (наприклад, провалений
+threshold дає окремий код; їх мапу дивись у документації). Саме так k6 «ламає» пайплайн; ми повернемось до цього
+в уроці [k6 у CI](/track/t10-performance-k6/09-k6-ci-dashboards/).
+
+## Типові помилки
+
+1. **Нескінченний цикл без `sleep()` і без розуміння, що це «закрита» модель.**
+   Чому: кожен VU стріляє запитами без пауз, і 10 VU створюють сотні RPS. Як правильно: додай `sleep()` для
+   реалістичної паузи або свідомо вимикай її, коли шукаєш межу.
+2. **Не перевіряти відповіді.**
+   Чому: без `check` скрипт «успішний», навіть якщо всі відповіді `401`/`404`. Як правильно: мінімум `status`,
+   а ще бажано перевірка тіла.
+3. **Робити важку роботу чи `open()` усередині default-функції.**
+   Чому: `open()` дозволений лише в init; будь-яка зайва робота виконується мільйони разів і збільшує навантаження
+   на сам k6. Як правильно: читай файли в init (дивись [SharedArray](/track/t10-performance-k6/05-api-flows-data/)).
+4. **Використовувати Node API (`fs`, `process.env`, `require`).**
+   Чому: k6 — не Node. Як правильно: `open()`, `__ENV`, ES-імпорти `k6/...`.
+5. **Хардкодити `localhost:3000` і токени.**
+   Чому: скрипт не переноситься між середовищами, токен потрапить у git. Як правильно: `__ENV.BASE_URL`, секрети лише через змінні середовища.
+6. **Плутати VU і запити.**
+   Чому: 10 VU ≠ 10 запитів/с. Як правильно: дивись `http_reqs` у звіті.
+
+## Документація та ресурси
+
+1. [Install k6](https://grafana.com/docs/k6/latest/set-up/install-k6/) — актуальні команди для твоєї ОС.
+2. [k6: документація](https://grafana.com/docs/k6/latest/) — розділи «Get started» (перший тест) та «Using k6» (lifecycle, options).
+3. [k6: Metrics reference](https://grafana.com/docs/k6/latest/using-k6/metrics/reference/) — перелік вбудованих метрик; перечитай опис `http_req_*`.
+4. [k6: JavaScript API](https://grafana.com/docs/k6/latest/javascript-api/) — довідник модулів `k6`, `k6/http`, `k6/metrics`.
+
+Якщо якась сторінка змінила адресу, відкрий корінь документації й скористайся пошуком за назвою.
+
+## Практика
+
+### 🟢 Розминка: перший запуск
+
+Встанови k6, створи в портфоліо `perf/smoke.js` із GET на `/events` (5 VU, 20 с). Запусти свій `apps/api`.
+
+**Критерій готовності:** `k6 version` працює; `k6 run perf/smoke.js` завершується, у звіті `http_reqs` більше нуля і
+`http_req_failed` = 0.00 %. Ти можеш пояснити, чому `iterations` приблизно дорівнює `http_reqs`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що дає `sleep(1)` для кількості запитів за 20 секунд?
+2. Подивись розділ «Running k6» в документації.
+3. Каркас: `export default function () { http.get(url); sleep(1); }` (імпорти додай сам).
+
+</details>
+
+### 🟡 Основне: параметризація й перевірка
+
+Перепиши скрипт: адреса з `__ENV.BASE_URL`, `vus` і `duration` з опцій, два `check` (статус і наявність масиву
+подій у JSON), `setup` перевіряє `/health` (або інший доступний ендпоінт).
+
+**Критерій готовності:** запуск із `-e BASE_URL=...` працює; якщо вимкнути API, прогон зупиняється помилкою
+в `setup`, а не «вдалою» серією з нулями; у звіті є рядок `checks`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як розібрати тіло відповіді як JSON? У відповіді k6 є метод `json()`.
+2. Що станеться, якщо `setup` кине помилку? Знайди в документації «Test lifecycle».
+3. `const body = res.json(); Array.isArray(body)` (форма відповіді залежить від твого API, подивись її в Swagger).
+
+</details>
+
+### 🟡 Експеримент: VU проти RPS
+
+Запусти один і той самий скрипт із `--vus 5`, `10`, `20` на 30 с, **з** `sleep(1)` і **без** нього. Запиши
+в таблицю `http_reqs`, RPS, p95.
+
+**Критерій готовності:** таблиця у `docs/perf-notes.md` із 6 рядками і висновок одним реченням, як
+`sleep` вплинув на RPS і p95. Підтвердь закон Літтла з уроку 1 на одному з рядків.
+
+<details>
+<summary>Підказки</summary>
+
+1. Скільки запитів за секунду робить один VU, якщо відповідь за 20 мс і пауза 1 с? А без паузи?
+2. Прапорці `--vus` і `--duration` перекривають `options`.
+3. Для вимкнення паузи просто закоментуй `sleep()`; будь готовий, що результат стане нестабільнішим.
+
+</details>
+
+### 🔴 Виклик: setup і teardown з даними
+
+У `setup` залогінься тестовим користувачем (дані з `__ENV`), поверни токен. У default використовуй його
+для `GET` захищеного ендпоінта. У `teardown` виведи, скільки часу минуло.
+
+**Критерій готовності:** токен не з'являється в коді й не друкується в логах; прогін проходить із
+`-e USER_EMAIL=... -e USER_PASSWORD=...`; без цих змінних завершується зрозумілою помилкою.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як відправити JSON-тіло в `http.post`? Яким має бути заголовок `Content-Type`?
+2. Як дістати поле з відповіді? Прочитай про `response.json()`.
+3. `http.post(url, JSON.stringify(payload), { headers: { 'Content-Type': 'application/json' } })`.
+
+</details>
+
+### У портфоліо
+
+- `perf/smoke.js` — параметризований smoke-скрипт.
+- `docs/perf-notes.md` — таблиця експерименту VU/RPS (дорощується в наступних уроках).
+
+## Самоперевірка
+
+<details>
+<summary>Чим VU відрізняється від iteration?</summary>
+
+VU — віртуальний користувач, окрема JS-середа. Iteration — один виконаний прохід default-функції цим VU.
+
+</details>
+
+<details>
+<summary>Чому k6-скрипт не можна запускати в Node?</summary>
+
+k6 має власний рантайм (рушій на Go), де є власні модулі `k6/*`, `open()` та `__ENV`; Node API недоступні.
+
+</details>
+
+<details>
+<summary>Скільки разів виконується setup і код верхнього рівня?</summary>
+
+`setup` — один раз на весь тест; код верхнього рівня (init) — окремо для кожного VU.
+
+</details>
+
+<details>
+<summary>Чи зупиняє k6 тест, якщо check провалився?</summary>
+
+Ні. `check` лише записує результат у метрику `checks`. Для провалу прогону потрібен threshold.
+
+</details>
+
+<details>
+<summary>Яка метрика показує latency запиту?</summary>
+
+`http_req_duration`.
+
+</details>
+
+<details>
+<summary>Як передати базову адресу, не змінюючи файл?</summary>
+
+`k6 run -e BASE_URL=... script.js`, а в скрипті читати `__ENV.BASE_URL`.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке VU в k6?** Віртуальний користувач: окремий екземпляр рантайма, що в циклі виконує default-функцію.
+2. **Чим iteration відрізняється від запиту?** Ітерація — один прохід функції, у ній може бути багато запитів.
+3. **Які є стадії життєвого циклу тесту?** init, setup, VU code, teardown.
+4. **Чому k6 швидкий, хоч скрипти на JS?** Рушій на Go, а JS виконується у власному рантаймі з легкими VU, а не в окремих процесах Node.
+5. **Як передати параметри в скрипт?** `-e KEY=value` і `__ENV.KEY`; опції — через `options` або прапорці CLI.
+6. **Чому в k6 немає `fs.readFile`?** Це не Node; файли читають `open()` в init-стадії.
+7. **Пастка:** «20 VU — це 20 запитів на секунду?» Ні. RPS залежить від часу відповіді і пауз: приблизно `VU / (latency + sleep)`.
+8. **Пастка:** «Скрипт завершився без помилок, отже сервіс у порядку.» Ні: без `check` і thresholds скрипт міг отримувати лише `401`/`500`.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What is a VU in k6?** A virtual user: an isolated runtime instance that repeatedly runs the default function.
+2. **Iteration vs request?** An iteration is one pass of the function; it may contain many requests.
+3. **What are the test lifecycle stages?** init, setup, VU code, teardown.
+4. **Why is k6 fast even though scripts are JavaScript?** The engine is written in Go, and VUs are lightweight JS runtimes inside it rather than separate Node processes.
+5. **How do you parametrise a script?** `-e KEY=value` plus `__ENV.KEY`; options via the `options` object or CLI flags.
+6. **Why is there no `fs.readFile` in k6?** It is not Node; files are read with `open()` in the init stage.
+7. **Trap: "20 VUs means 20 requests per second."** No. Throughput depends on response time and sleeps: roughly VUs divided by (latency plus sleep).
+8. **Trap: "The run finished without errors, so the service is fine."** No: without checks and thresholds the script may have received only 401 or 500 responses.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Запустити | `k6 run` | `k6 run perf/smoke.js` |
+| Змінні середовища | `-e` і `__ENV` | `-e BASE_URL=http://localhost:3000` |
+| Імпорти | модулі `k6/*` | `import http from 'k6/http'` |
+| GET | `http.get(url)` | `http.get(BASE_URL + "/events")` |
+| POST JSON | `http.post(url, body, params)` | `http.post(u, JSON.stringify(o), { headers })` |
+| Пауза | `sleep(s)` | `sleep(1)` |
+| Навантаження | `options` | `{ vus: 10, duration: '30s' }` |
+| Перекрити з CLI | `--vus`, `--duration` | `k6 run --vus 20 --duration 1m f.js` |
+| Одноразова підготовка | `setup()` | повертає дані у `default(data)` |
+
+Золоті правила:
+
+1. Кожна відповідь має мати `check`, інакше зелений звіт нічого не гарантує.
+2. Базова адреса й секрети живуть у `__ENV`, а не в коді.
+3. Мішень — лише твій локальний або власний стенд.
+
+<LessonProgress module="t10-performance-k6" lesson="02-k6-basics" />

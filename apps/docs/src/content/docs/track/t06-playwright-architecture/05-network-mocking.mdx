@@ -1,0 +1,339 @@
+---
+title: "Мокування мережі: route, HAR, контроль стану"
+description: "Ти керуєш мережею в UI-тестах: підміняєш відповіді, симулюєш збої, модифікуєш реальні відповіді й записуєш HAR, розуміючи межі мокування."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [API-тести з request](/track/t06-playwright-architecture/04-api-testing/) · [HTTP і REST](/track/t03-http-rest/) (статуси, заголовки).
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+- Сторінка тягне рейтинг фільму зі стороннього сервісу. Той лежить на вихідних, і ваш пайплайн червоніє, хоча
+  ваш код ні до чого. Тест не повинен залежати від чужого аптайму.
+- Треба перевірити, що UI показує «Подій немає», коли список порожній, або «Помилка 500». Створити таку
+  ситуацію з реальним бекендом важко чи небезпечно, а з моком це три рядки.
+- Потрібно перевірити, що при повільній відповіді (3 с) UI не дозволяє натиснути «Проголосувати» двічі.
+
+Мокування мережі це спосіб **контролювати стан**, який інакше не контролюється. Але це й небезпека: перемокаєш
+усе, і тест перевіряє лише власні вигадки. Урок вчить користуватись цим точно.
+
+## Концепція
+
+### `page.route`: перехоплення запитів
+
+`page.route(url, handler)` перехоплює запити браузера, що збігаються з шаблоном, і обробник вирішує їхню долю.
+Кожен запит можна: **підмінити** (`fulfill`), **пропустити** (`continue`), **перервати** (`abort`) або **виконати й
+змінити** (`fetch` + `fulfill`).
+
+```ts
+import { test, expect } from './fixtures';
+
+test('shows empty state when there are no events', async ({ page, eventsPage }) => {
+  await page.route('**/events', (route) => route.fulfill({ json: [] }));
+  await eventsPage.goto();
+  await expect(page.getByTestId('events-status')).toHaveText('Подій немає');
+});
+```
+
+Що відбулось: браузер зробив `GET /events`, Playwright перехопив його й віддав порожній масив; сервер
+навіть не отримав запит.
+
+**Важливо про порядок:** `route` треба зареєструвати **до** дії, що спричиняє запит (тут до `goto`). Інакше
+запит уже піде реальним шляхом. У фікстурі `eventsPage` з уроку 3 `goto()` викликається в setup, тому для
+моків створи окрему фікстуру без `goto` або виклич `page.goto` вручну. Це приклад того, чому auto-`goto` у
+фікстурі інколи заважає: варто мати варіант `eventsPageNoGoto`.
+
+### Чотири дії обробника
+
+| Дія | Що робить | Приклад |
+|---|---|---|
+| `route.fulfill` | відповідає сам, до сервера не йде | `route.fulfill({ status: 500, json: { message: 'fail' } })` |
+| `route.continue` | пропускає запит (можна змінити заголовки) | `route.continue({ headers: { ...route.request().headers(), 'x-test': '1' } })` |
+| `route.abort` | імітує мережевий збій | `route.abort('failed')` |
+| `route.fetch` | виконує запит реально й повертає відповідь, яку можна змінити | див. нижче |
+
+Збій зовнішнього сервісу:
+
+```ts
+test('rating falls back to a dash when ratings service is down', async ({ page }) => {
+  await page.route('https://ratings.example.test/**', (route) => route.abort());
+  await page.goto('/');
+  await expect(page.getByTestId('event-rating').first()).toHaveText('—');
+});
+```
+
+Успішний мок зовнішнього сервісу, де рейтинг залежить від запиту:
+
+```ts
+await page.route('https://ratings.example.test/rating*', async (route) => {
+  const title = new URL(route.request().url()).searchParams.get('title');
+  await route.fulfill({ json: { score: title === 'Ніч Нолана' ? 9.1 : 7.0 } });
+});
+```
+
+### Модифікація реальної відповіді: «partial mock»
+
+Інколи мок усього тіла забагато. Візьми справжню відповідь і зміни лише потрібне:
+
+```ts
+await page.route('**/events', async (route) => {
+  const response = await route.fetch();           // реальний запит до API
+  const events = (await response.json()) as Array<{ title: string; votesCount: number }>;
+  events[0].votesCount = 9999;                    // крайній випадок: величезне число
+  await route.fulfill({ response, json: events }); // решта відповіді (статус, заголовки) лишається
+});
+```
+
+Так перевіряється, як UI поводиться з незвичними даними (довгий заголовок, 9999 голосів), не засмічуючи БД.
+
+### Затримки й гонки
+
+Повільна мережа відтворюється так:
+
+```ts
+await page.route('**/events/*/votes', async (route) => {
+  await new Promise((r) => setTimeout(r, 3000));
+  await route.continue();
+});
+```
+
+Тут `setTimeout` це **імітація повільного сервера**, а не очікування в тесті. Різниця принципова: ми
+створюємо умову, а не «підстраховуємося» від неї.
+
+### Що перехоплено: відповідь на запит із UI
+
+Іноді треба не підмінити, а **дочекатися й перевірити**, що UI відправив правильний запит:
+
+```ts
+const votePromise = page.waitForRequest((req) => req.method() === 'POST' && /\/events\/\d+\/votes$/.test(req.url()));
+await card.vote();
+const req = await votePromise;
+expect(req.headers()['authorization']).toMatch(/^Bearer /);
+```
+
+### HAR: запис і відтворення
+
+HAR це файл із записаними запитами й відповідями. Playwright вміє відтворювати їх замість мережі:
+
+```ts
+await page.routeFromHAR('tests/e2e/har/events.har', {
+  url: '**/events',
+  update: false,        // true записує свіжі відповіді замість відтворення
+  notFound: 'fallback', // що робити, якщо запису немає
+});
+```
+
+Типовий процес: один раз запустити з `update: true` (записати HAR із реального сервера), закомітити файл,
+далі відтворювати. Сенс: стабільні дані без ручного опису JSON. Мінус: HAR старіє, якщо API змінюється, тому
+файл треба оновлювати свідомо, а чутливі дані (токени) в ньому не повинні лежати. Перевір, чи немає там
+Authorization, перш ніж комітити. Точні опції `routeFromHAR` перевір в актуальній документації.
+
+### Межі мокування: що мок НЕ покриває
+
+Найважливіший пункт для senior-інженера:
+
+1. **`page.route` бачить лише запити браузера.** Якщо твій `apps/api` викликає зовнішній сервіс зі *серверу*
+   (платіжний шлюз, пошта), мок у тесті цього не перехопить. Для server-side залежностей потрібні інші
+   засоби: заглушка-сервер (stub), перемикач у конфігу API, контейнер-імітація. Це розглянемо в модулях про
+   Docker та власний фреймворк.
+2. **Мок і реальність розходяться.** Якщо контракт змінився, а мок лишився старим, тест зелений, а продакшн
+   зламаний. Лікування: поруч мають бути API-тести зі схемою ([урок 4](/track/t06-playwright-architecture/04-api-testing/)) і кілька наскрізних тестів без моків.
+3. **Не мокай те, що ти тестуєш.** Мок власного `/events` у тесті голосування робить тест порожнім.
+
+Правило: **мокай межі системи** (зовнішні сервіси, нестабільні чи недоступні умови), а не власний бекенд, коли
+перевіряєш інтеграцію.
+
+### Контроль стану: гібрид
+
+Типова практична схема піраміди:
+
+| Тест | Мережа |
+|---|---|
+| UI-стани помилок, порожній список, повільна відповідь | мок |
+| Рейтинг із зовнішнього сервісу | мок (він не наш) |
+| Голосування, логін, ролі | **реальний API**, дані через фікстури |
+
+### Фікстура для моку: щоб не копіювати
+
+```ts
+type Fixtures = { mockRatings: (scoreByTitle: Record<string, number>) => Promise<void> };
+
+mockRatings: async ({ page }, use) => {
+  await use(async (scoreByTitle) => {
+    await page.route('https://ratings.example.test/rating*', async (route) => {
+      const title = new URL(route.request().url()).searchParams.get('title') ?? '';
+      await route.fulfill({ json: { score: scoreByTitle[title] ?? 0 } });
+    });
+  });
+},
+```
+
+Фікстура віддає **функцію**: тест викликає її з потрібними даними, а `route` реєструється до `goto`.
+Окремо мок знімається разом зі сторінкою після тесту, додаткового teardown не треба.
+
+## Типові помилки
+
+1. **`route` зареєстровано після `goto`.** Запит уже пішов, мок «не працює». Реєструй до дії.
+2. **Занадто широкий шаблон** (`**/*`). Перехоплюєш чуже, обробник забуває `continue`, і сторінка зависає. Вузький
+   URL, а для решти `route.continue()`.
+3. **Забутий `await` у `route.fulfill` або `fetch`.** Асинхронний обробник завершується раніше, ніж запит
+   оброблено.
+4. **Мок усього бекенду в e2e.** Тест перевіряє вигадку. Мокай лише межі.
+5. **Мок розходиться з реальним API.** Лікуй схемами в API-тестах і хоч одним наскрізним тестом.
+6. **HAR із токенами в git.** Перед комітом переглянь файл.
+
+## Документація та ресурси
+
+1. [Playwright: Mock APIs](https://playwright.dev/docs/mock): `fulfill`, `fetch` + зміна відповіді, `routeFromHAR`.
+2. [Playwright: Network](https://playwright.dev/docs/network): події request/response, `route`, `abort`.
+3. [Playwright: Route (довідник)](https://playwright.dev/docs/api/class-route): точні параметри `fulfill`/`continue`.
+4. [MDN: HTTP overview](https://developer.mozilla.org/en-US/docs/Web/HTTP/Overview): нагадування про запит/відповідь.
+
+## Практика
+
+### 🟢 1. Порожній список
+Мокни `GET /events` порожнім масивом і перевір «Подій немає».
+**Готово, коли:** тест зелений, а в логах API немає запиту `GET /events` від цього тесту.
+
+<details>
+<summary>Підказки</summary>
+
+1. Коли саме має з'явитися `route`: до чи після `goto`?
+2. Розділ Mock API requests.
+3. `await page.route('**/events', (r) => r.fulfill({ json: [] }));`
+
+</details>
+
+### 🟡 2. Збій зовнішнього сервісу
+Створи фікстуру `mockRatings`. Напиши два тести: рейтинг 9.1 відображається; сервіс недоступний (`abort`), UI
+показує «—».
+**Готово, коли:** обидва тести зелені без доступу в інтернет.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи робить ваш стенд запит на реальний домен? Подивись Network у DevTools.
+2. `route.abort()` та `route.fulfill` у довіднику Route.
+3. `new URL(route.request().url()).searchParams.get('title')`
+
+</details>
+
+### 🟡 3. Помилка 500 і повільна відповідь
+Мокни `POST /events/*/votes` статусом 500 і перевір «Помилка 500». Потім додай затримку 3 с і покажи, що
+кнопку можна клікнути двічі: це знахідка про баг стенду. Опиши її в `docs/findings.md`.
+**Готово, коли:** є два тести й запис про знайдену поведінку (баг або ні, обґрунтуй).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що UI робить між кліком і відповіддю?
+2. Затримка в обробнику перед `continue`.
+3. Порахуй POST-запити лічильником у обробнику й порівняй з очікуваним числом.
+
+</details>
+
+### 🔴 4. Partial mock і межі
+Через `route.fetch` підмінь `votesCount` першої події на 9999 і перевір, що картка не ламається. Потім
+письмово відповідай: які залежності `apps/api` не можна замокати через `page.route` і що ти зробиш замість
+(2–3 речення).
+**Готово, коли:** тест зелений, а нотатка в `docs/mocking-limits.md` чітко розрізняє браузерні й серверні виклики.
+
+<details>
+<summary>Підказки</summary>
+
+1. Хто робить запит до зовнішнього сервісу: браузер чи твій Nest?
+2. Дивись розділ «Межі мокування» цього уроку.
+3. Для HAR: `routeFromHAR` з `update: true` один раз, потім відтворення; перевір файл на токени.
+
+</details>
+
+### У портфоліо
+
+- `tests/e2e/network.ui.spec.ts` з трьома-чотирма моковими сценаріями.
+- Фікстура `mockRatings` у `fixtures/ui.fixtures.ts`.
+- `docs/mocking-limits.md`: що мокаємо, чого мокати не можна, чим доповнюємо.
+
+## Самоперевірка
+
+<details>
+<summary>Чим `fulfill` відрізняється від `continue`?</summary>
+
+`fulfill` відповідає сам і до сервера не йде; `continue` пропускає запит далі (можна змінити заголовки чи тіло).
+
+</details>
+
+<details>
+<summary>Навіщо `route.fetch()`?</summary>
+
+Виконати реальний запит і змінити лише частину відповіді, не описуючи всього тіла вручну.
+
+</details>
+
+<details>
+<summary>Чому `page.route` не замокає виклик сервера до платіжного шлюзу?</summary>
+
+Він перехоплює тільки мережу браузера. Виклики між серверами йдуть повз нього.
+
+</details>
+
+<details>
+<summary>Що ризикованого в HAR-файлах?</summary>
+
+Вони старіють при зміні API та можуть містити чутливі дані (токени, cookie).
+
+</details>
+
+<details>
+<summary>Що не варто мокати в e2e-тесті голосування?</summary>
+
+Сам API голосування: це те, що ми перевіряємо. Мокаємо лише зовнішнє й недетерміноване.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Як у Playwright перехопити й підмінити відповідь?
+2. Назви чотири дії `route` і для чого кожна.
+3. Коли мокати, а коли ні?
+4. Як перевірити, як UI поводиться при 500 або повільній мережі?
+5. Що таке HAR і які в нього плюси й мінуси?
+6. Як тримати мок у синхроні з реальним API?
+7. **З пасткою:** «Ми замокали бекенд, тож UI-тести йдуть за 10 с. Чи це добре?» (Підказка: швидкість є, довіри до інтеграції немає.)
+
+</TabItem>
+<TabItem label="English">
+
+1. How do you intercept and replace a response in Playwright?
+2. Name the four `route` actions and what each is for.
+3. When do you mock and when not?
+4. How do you test UI behaviour on a 500 or a slow network?
+5. What is a HAR file and what are its pros and cons?
+6. How do you keep mocks in sync with the real API?
+7. **Trap:** "We mocked the backend, so UI tests run in 10 seconds. Great?" What are you losing?
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Підмінити відповідь | `fulfill` | `route.fulfill({ status: 500, json: {} })` |
+| Збій мережі | `abort` | `route.abort()` |
+| Змінити частину | `fetch` + `fulfill` | `route.fulfill({ response, json })` |
+| Затримка | чекати й `continue` | `await sleep(3000); await route.continue()` |
+| Дочекатися запиту | `waitForRequest` | `page.waitForRequest(r => r.method() === 'POST')` |
+| Записати HAR | `routeFromHAR` | `update: true`, потім відтворення |
+
+**Золоті правила:** (1) `route` до дії; (2) мокай межі системи, а не те, що тестуєш; (3) мок потребує
+контрактного тесту поруч.
+
+<LessonProgress module="t06-playwright-architecture" lesson="05-network-mocking" />

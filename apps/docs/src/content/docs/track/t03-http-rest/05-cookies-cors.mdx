@@ -1,0 +1,346 @@
+---
+title: "Cookies, сесії та CORS"
+description: "Ти розумієш, як cookies і сесії тримають стан у stateless HTTP, знаєш атрибути безпеки й діагностуєш CORS-помилки."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Заголовки, content negotiation, кешування](/track/t03-http-rest/04-headers-content/)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+Два типові «таємничі» падіння. Перше: тест логіну проходить у `curl`, а в браузерному тесті користувач «вилітає»
+після кожної дії — cookie не зберігається, бо сервер поставив `Secure`, а стенд працює по `http`. Друге: фронтенд
+на одному домені викликає API на іншому, у консолі браузера червона помилка CORS, а в Postman усе працює. Розробник
+каже «це в тебе баг», ти — «в мене Postman працює». Хто правий? Обидва, бо **CORS застосовує тільки браузер**.
+
+Після цього уроку ти пояснюєш, чому так, і де шукати причину.
+
+## Концепція
+
+### HTTP не пам'ятає тебе
+
+HTTP — **stateless** (без стану): кожен запит сам по собі, сервер «не знає», що ти щойно логінився. Щоб тримати
+стан (хто залогінений, що в кошику), клієнт щоразу надсилає «ярлик» — найчастіше **cookie**.
+
+### Як працюють cookies
+
+1. Сервер у відповіді шле заголовок `Set-Cookie`.
+2. Браузер зберігає cookie.
+3. У кожному наступному запиті до цього сайту браузер сам додає заголовок `Cookie`.
+
+```http
+HTTP/1.1 200 OK
+Set-Cookie: sid=abc123; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=3600
+```
+
+```http
+GET /me HTTP/1.1
+Cookie: sid=abc123
+```
+
+### Атрибути cookie
+
+| Атрибут | Що робить | Навіщо |
+|---|---|---|
+| `HttpOnly` | JavaScript на сторінці не бачить cookie | Захист від викрадення через XSS |
+| `Secure` | Передається лише по HTTPS | Не витікає по відкритому каналу |
+| `SameSite=Lax/Strict/None` | Коли браузер надсилає cookie при міжсайтових запитах | Захист від CSRF; `None` вимагає `Secure` |
+| `Max-Age` / `Expires` | Строк життя; без них — сесійна cookie (живе до закриття браузера) | Керування часом входу |
+| `Path`, `Domain` | До яких адрес відноситься | Обмеження області дії |
+
+Типові значення `SameSite`: **Lax** (за замовчуванням у сучасних браузерах — шле cookie при переході за посиланням,
+але не при фонових міжсайтових POST), **Strict** (лише з того ж сайту), **None** (завжди, потрібен `Secure`).
+
+### Сесія: cookie як ключ до даних на сервері
+
+У класичній **серверній сесії** в cookie лежить лише довгий випадковий **session id** (`sid`), а справжні дані
+(користувач, ролі) — на сервері (у пам'яті, Redis, БД). Це відрізняє її від токена, де дані **у самому токені**
+(JWT — наступний урок).
+
+| | Серверна сесія | Токен (JWT) |
+|---|---|---|
+| Де дані | На сервері | У токені |
+| Відкликати | Видалити сесію — і все | Складніше (до закінчення терміну) |
+| Масштабування | Потрібне спільне сховище сесій | Сервер не зберігає стан |
+
+### Cookies у Node `fetch`
+
+На відміну від браузера, `fetch` у Node **не має cookie jar** (сховища): він не збереже `Set-Cookie` і не відправить
+`Cookie` сам. Це робиш ти вручну:
+
+```ts
+const login = await fetch('http://localhost:3300/login', { method: 'POST' });
+const setCookies = login.headers.getSetCookie();           // string[] — кожна cookie окремо
+const sid = setCookies[0]?.split(';')[0] ?? '';            // 'sid=abc123'
+
+const me = await fetch('http://localhost:3300/me', { headers: { cookie: sid } });
+console.log(me.status);
+```
+
+Важливо: `headers.get('set-cookie')` злипає кілька cookie в один рядок — користуйся `getSetCookie()`.
+
+### Same-origin policy і CORS
+
+Браузер за замовчуванням забороняє JavaScript однієї **origin** читати відповіді з іншої. **Origin** =
+схема + хост + порт. `https://club.test` і `https://api.club.test` — **різні origin** (різний хост);
+`http://localhost:3000` і `http://localhost:3300` — теж різні (порт).
+
+**CORS** (Cross-Origin Resource Sharing) — механізм, яким **сервер дозволяє** певним origin читати свої відповіді.
+Дозвіл — це заголовки відповіді:
+
+| Заголовок відповіді | Сенс |
+|---|---|
+| `Access-Control-Allow-Origin` | Який origin дозволено (`https://club.test` або `*`) |
+| `Access-Control-Allow-Methods` | Які методи дозволено (у відповіді на preflight) |
+| `Access-Control-Allow-Headers` | Які заголовки запиту дозволено |
+| `Access-Control-Allow-Credentials: true` | Можна з cookie; тоді `Allow-Origin` **не може** бути `*` |
+| `Access-Control-Max-Age` | Скільки секунд кешувати результат preflight |
+
+### Простий запит і preflight
+
+Для «простих» запитів (`GET`, `HEAD`, прості `POST`) браузер просто шле запит із заголовком `Origin` і дивиться на
+`Access-Control-Allow-Origin` у відповіді.
+
+Якщо запит «непростий» (метод `PUT`/`DELETE`/`PATCH`, `content-type: application/json`, свої заголовки, як
+`Authorization`) — браузер **спершу** шле **preflight**: `OPTIONS` з питанням «можна?».
+
+```http
+OPTIONS /events HTTP/1.1
+Origin: https://club.test
+Access-Control-Request-Method: PUT
+Access-Control-Request-Headers: content-type
+```
+
+```http
+HTTP/1.1 204 No Content
+Access-Control-Allow-Origin: https://club.test
+Access-Control-Allow-Methods: GET, PUT
+Access-Control-Allow-Headers: content-type
+```
+
+Лише після такого дозволу браузер шле справжній `PUT`.
+
+### Головне про CORS
+
+- **CORS — захист браузера, а не сервера.** `curl`, Postman, Node `fetch` і серверні тести **його не застосовують**.
+  Тому «в Postman працює» нічого не доводить про браузер.
+- Запит у браузері **доходить до сервера й виконується**, навіть якщо відповідь заблокує CORS: захист лише ховає
+  відповідь від скрипта. Тому CORS не замінює автентифікацію.
+- Відповідь на preflight мусить мати успішний статус (зазвичай 204).
+
+### Тестуємо CORS без браузера
+
+Ми не емулюємо браузер, а **перевіряємо заголовки сервера**: шлемо `OPTIONS` із `Origin` і дивимось на відповідь.
+
+```ts
+const res = await fetch('http://localhost:3300/events', {
+  method: 'OPTIONS',
+  headers: {
+    origin: 'https://club.test',
+    'access-control-request-method': 'PUT',
+    'access-control-request-headers': 'content-type',
+  },
+});
+console.log(res.status, res.headers.get('access-control-allow-origin'));
+```
+
+<Aside type="note" title="Origin у Node">
+Браузер забороняє скриптам ставити заголовок `Origin` вручну, а Node `fetch` — дозволяє. Якщо раптом у твоїй версії
+не спрацює, перевір це через `curl -i -X OPTIONS -H "Origin: https://club.test" ...`. Реальну поведінку з
+UI-сторінки перевіряють Playwright-тести в браузері (пізніший модуль).
+</Aside>
+
+## Типові помилки
+
+1. **«В Postman працює, отже CORS не проблема».** Postman не браузер. Перевіряй заголовки CORS окремо, а реальний
+   сценарій — у браузерному тесті.
+2. **`Access-Control-Allow-Origin: *` разом із cookie.** Браузер відхилить. Для credentials потрібен точний origin
+   і `Allow-Credentials: true`.
+3. **Забули обробити preflight (`OPTIONS`).** Сервер віддає 404/405 на `OPTIONS`, і всі непрості запити ламаються.
+4. **Cookie з `Secure` на `http`-стенді.** Браузер її не збереже; логін «не тримається». Перевір атрибути, коли
+   сесія «губиться».
+5. **Читати кілька `Set-Cookie` через `headers.get`.** Вони склеюються комою й ламають парсинг дат. Використовуй
+   `getSetCookie()`.
+6. **Зберігати чутливе в cookie без `HttpOnly`.** Скрипт XSS прочитає сесію. Cookie автентифікації майже завжди
+   мають бути `HttpOnly`.
+
+## Документація та ресурси
+
+1. [MDN: Using HTTP cookies](https://developer.mozilla.org/en-US/docs/Web/HTTP/Cookies) — основи й атрибути.
+2. [MDN: Set-Cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie) — довідник по атрибутах (SameSite, Secure…).
+3. [MDN: CORS](https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS) — повне пояснення, preflight, типові помилки (читай уважно).
+4. [MDN: Same-origin policy](https://developer.mozilla.org/en-US/docs/Web/Security/Same-origin_policy) — звідки береться обмеження.
+5. [MDN: Headers.getSetCookie()](https://developer.mozilla.org/en-US/docs/Web/API/Headers/getSetCookie) — читання кількох cookie.
+6. [httpbin.org](https://httpbin.org/): ендпоінти `/cookies`, `/cookies/set` — зручно подивитись cookie в дії.
+
+## Практика
+
+Роби в `playground/t03/` ([портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: перша cookie
+
+Виклич `https://httpbin.org/cookies/set?club=cinema` з `redirect: 'manual'` і надрукуй `status`, `location` та
+`headers.getSetCookie()`.
+
+**Готово, коли:** ти бачиш 302, `location` і cookie `club=cinema` із її атрибутами (`Path=/`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому потрібен `redirect: 'manual'`? Куди `fetch` пішов би сам?
+2. [MDN: Headers.getSetCookie()](https://developer.mozilla.org/en-US/docs/Web/API/Headers/getSetCookie).
+3. Фрагмент: `console.log(res.headers.getSetCookie());`
+
+</details>
+
+### 🟡 Основне 1: сервер із сесією
+
+Створи `session-server.ts` (порт 3300): `POST /login` (будь-який непорожній `username`) генерує `crypto.randomUUID()`,
+зберігає в `Map` і ставить `Set-Cookie: sid=...; HttpOnly; SameSite=Lax; Path=/`. `GET /me` повертає користувача за
+cookie або 401. `POST /logout` видаляє сесію й чистить cookie (`Max-Age=0`).
+
+**Готово, коли:** через `fetch` із ручним переданням `cookie` послідовність login → me (200) → logout → me (401)
+працює.
+
+<details>
+<summary>Підказки</summary>
+
+1. У якому заголовку запиту сервер побачить cookie, і як з рядка `a=1; b=2` дістати потрібну пару?
+2. Подивись у [MDN: Set-Cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie), як «стерти» cookie.
+3. Фрагмент: `const sid = (req.headers.cookie ?? '').split('; ').find(p => p.startsWith('sid='))?.slice(4);`
+
+</details>
+
+### 🟡 Основне 2: тести сесії та cookie-атрибутів
+
+Напиши `session.test.ts`: (1) після login у `Set-Cookie` є `HttpOnly` і `SameSite`; (2) `me` без cookie → 401;
+(3) після logout стара cookie більше не дає доступу (навіть якщо клієнт її не видалив); (4) дві різні сесії не
+бачать даних одна одної.
+
+**Готово, коли:** `node --test` — 4 зелені тести; якщо прибрати `HttpOnly` із сервера, тест (1) падає з поясненням.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме тестує пункт 3: поведінку клієнта чи сервера?
+2. Рядок `Set-Cookie` можна перевірити звичайним `includes` — але який регістр у назвах атрибутів?
+3. Фрагмент: `assert.match(cookie, /HttpOnly/i, 'cookie автентифікації має бути HttpOnly');`
+
+</details>
+
+### 🔴 Виклик: CORS-політика з allowlist
+
+Додай у сервер CORS: дозволені origin беруться зі списку (`https://club.test`, `http://localhost:3000`).
+Для дозволеного origin віддавай його ж у `Allow-Origin` (+ `Vary: Origin`), для чужого — без заголовка.
+Обробляй preflight (`204`). Тести: дозволений origin, чужий origin, preflight для `PUT`, `Allow-Credentials` без `*`.
+
+**Готово, коли:** `fetch` з `origin: 'https://evil.test'` не отримує `Allow-Origin`, а з дозволеним — отримує точний
+origin. Поясни письмово, чому потрібен `Vary: Origin`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому не можна просто завжди повертати `*`, якщо є cookie? А що буде з кешем, якщо відповідь залежить від `Origin`?
+2. [MDN: CORS](https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS), розділи про preflight і credentials.
+3. Фрагмент: `const allowed = new Set(['https://club.test', 'http://localhost:3000']);`
+
+</details>
+
+### У портфоліо
+
+- `playground/t03/session-server.ts` і `session.test.ts`.
+- У `docs/api-notes.md` — розділ «Cookies і CORS»: які атрибути cookie матиме сесія бекенду, які origin дозволені.
+
+## Самоперевірка
+
+<details>
+<summary>Чому HTTP називають stateless?</summary>
+
+Сервер не пам'ятає попередніх запитів; кожен запит самодостатній. Стан передають через cookie або токени.
+
+</details>
+
+<details>
+<summary>Що роблять `HttpOnly`, `Secure`, `SameSite`?</summary>
+
+`HttpOnly` ховає cookie від JavaScript; `Secure` — лише HTTPS; `SameSite` обмежує міжсайтове надсилання (захист від CSRF).
+
+</details>
+
+<details>
+<summary>Чому CORS-помилка є в браузері, але немає в Postman?</summary>
+
+CORS застосовує лише браузер. Postman і Node `fetch` просто читають відповідь.
+
+</details>
+
+<details>
+<summary>Що таке preflight і коли він виникає?</summary>
+
+`OPTIONS`-запит від браузера перед «непростим» міжсайтовим запитом (методи крім простих, JSON `content-type`, власні заголовки).
+
+</details>
+
+<details>
+<summary>Чому `Allow-Origin: *` не працює з cookie?</summary>
+
+Для запитів із credentials браузер вимагає точний origin і `Allow-Credentials: true`.
+
+</details>
+
+<details>
+<summary>Як у Node прочитати всі `Set-Cookie`?</summary>
+
+`res.headers.getSetCookie()` повертає масив рядків.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що таке stateless і як сайти тримають стан?** — Кожен запит незалежний; стан тримають cookie/сесії або токени.
+2. **Для чого `HttpOnly` і `SameSite`?** — Проти викрадення cookie через XSS і проти CSRF відповідно.
+3. **Що таке origin?** — Схема + хост + порт; будь-яка відмінність робить origin іншим.
+4. **Поясни preflight.** — Браузер питає `OPTIONS`, чи дозволено міжсайтовий запит; відповідь має `Allow-*` заголовки.
+5. **Сесія чи JWT?** — Сесія: дані на сервері, легко відкликати; JWT: дані в токені, без сховища, відкликати важче.
+6. **З пасткою: «CORS захищає мій API від сторонніх клієнтів». Правда?** — Ні, лише від читання відповіді скриптами в браузері; `curl` ходить вільно. Захист — автентифікація й авторизація.
+7. **З пасткою: запит заблокував CORS — чи виконав сервер дію?** — Так, для багатьох запитів сервер її виконує; заблоковано лише доступ скрипта до відповіді.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What does stateless mean and how is state kept?** — Each request is independent; state lives in cookies/sessions or tokens.
+2. **What are `HttpOnly` and `SameSite` for?** — Protecting cookies from XSS theft and limiting CSRF, respectively.
+3. **What is an origin?** — Scheme plus host plus port; any difference makes it a different origin.
+4. **Explain preflight.** — The browser sends an `OPTIONS` request asking whether a cross-origin request is allowed; the response carries the `Access-Control-Allow-*` headers.
+5. **Server session or JWT?** — Session: data on the server, easy to revoke. JWT: data in the token, no store needed, harder to revoke.
+6. **Trap: "CORS protects my API from other clients." True?** — No. It only stops scripts in a browser from reading responses; `curl` ignores it. Authentication and authorization are the protection.
+7. **Trap: CORS blocked a request. Did the server run it?** — For many requests, yes. Only the script's access to the response is blocked.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Поставити cookie | відповідь `Set-Cookie` | `sid=...; HttpOnly; Secure; SameSite=Lax` |
+| Надіслати cookie з Node | заголовок `cookie` | `headers: { cookie: 'sid=abc' }` |
+| Прочитати всі cookie відповіді | `getSetCookie()` | `res.headers.getSetCookie()` |
+| Стерти cookie | `Max-Age=0` | `Set-Cookie: sid=; Max-Age=0; Path=/` |
+| Дозволити origin | `Access-Control-Allow-Origin` | точний origin + `Vary: Origin` |
+| Перевірити preflight | `OPTIONS` + `Origin` + `Access-Control-Request-Method` | очікуй 204 і `Allow-*` |
+
+**Золоті правила**
+1. Cookie автентифікації: `HttpOnly`, `Secure` (на HTTPS), `SameSite`.
+2. CORS — це браузер; перевіряй заголовки сервера і сценарій у браузері, а не «в Postman».
+3. З credentials — ніяких `*`, лише точний origin.
+
+<LessonProgress module="t03-http-rest" lesson="05-cookies-cors" />

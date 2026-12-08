@@ -1,0 +1,373 @@
+---
+title: "Page Object: межі відповідальності й компоненти"
+description: "Ти проєктуєш Page Object без бізнес-логіки й асертів: сторінки, компоненти, правильні межі."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Повторення: локатори, auto-wait, web-first assertions](/track/t06-playwright-architecture/01-recap-locators/) · [Класи в TypeScript](/track/t01-typescript/).
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Сценарій із практики: у проєкті 80 тестів, і в кожному написано `page.getByTestId('login-form').getByLabel('Email').fill(...)`.
+Команда міняє форму логіну, і треба виправити 80 місць. Зворотна крайність теж трапляється: хтось робить
+`LoginPage` на 600 рядків, де є і локатори, і `expect`, і «залогінитись, створити подію, проголосувати».
+Такий клас ніхто не наважується чіпати, а тести читаються як чорна скринька.
+
+Page Object (PO) нічого не вирішує сам по собі; він вирішує одну задачу: **зміна UI має ламати одне місце, а
+не сотню**. Весь урок про те, де проходить межа відповідальності.
+
+## Концепція
+
+### Що таке Page Object
+
+Це клас, що **описує сторінку (або її частину) мовою користувача**: які на ній є елементи і що можна
+зробити. Тест розповідає *що* перевіряється, PO ховає *як* знайти й клікнути.
+
+Було (усе в тесті):
+
+```ts
+await page.goto('/');
+await page.getByLabel('Email').fill('admin@example.test');
+await page.getByLabel('Пароль').fill(process.env.E2E_ADMIN_PASSWORD ?? '');
+await page.getByRole('button', { name: 'Увійти' }).click();
+```
+
+Стало (PO):
+
+```ts
+const events = new EventsPage(page);
+await events.goto();
+await events.login.signIn(email, password);
+```
+
+### Три шари відповідальності
+
+| Шар | Що знає | Чого НЕ робить |
+|---|---|---|
+| **Тест** | сценарій, очікуваний результат, **асерти** | не шукає елементи напряму |
+| **Page Object** | локатори й елементарні дії сторінки (`signIn`, `vote`) | **не має `expect`**, не знає бізнес-правил |
+| **Фікстура / API-хелпер** | підготовка стану (дані, логін) | див. наступні уроки |
+
+Головні правила для PO:
+
+1. Локатори й **прості дії**: `fill`, `click`, `goto`.
+2. **Без асертів.** Решта правил слідує з цього: перевірка належить тесту, бо тільки тест знає, що саме очікується.
+3. **Без бізнес-логіки**: PO не вирішує «якщо адмін, то…». Хто вирішує, хай вирішує тест.
+4. Методи названі мовою користувача (`vote()`), а не мовою DOM (`clickSecondButton()`).
+
+### Проста сторінка
+
+Структура в портфоліо: `tests/e2e/pages/`.
+
+```ts
+// tests/e2e/pages/login-form.ts
+import type { Locator, Page } from '@playwright/test';
+
+export class LoginForm {
+  private readonly root: Locator;
+  readonly error: Locator;
+  readonly currentUser: Locator;
+
+  constructor(page: Page) {
+    this.root = page.getByTestId('login-form');
+    this.error = page.getByTestId('login-error');
+    this.currentUser = page.getByTestId('current-user');
+  }
+
+  async signIn(email: string, password: string): Promise<void> {
+    await this.root.getByLabel('Email').fill(email);
+    await this.root.getByLabel('Пароль').fill(password);
+    await this.root.getByRole('button', { name: 'Увійти' }).click();
+  }
+}
+```
+
+Зверни увагу: `error` і `currentUser` лежать як **публічні локатори**, але самої перевірки в класі немає. Тест
+напише: `await expect(events.login.error).toHaveText('Невірний email або пароль')`.
+
+### Компонент: частина сторінки, що повторюється
+
+Картка події трапляється багато разів. Для неї краще окремий клас, що працює від **кореневого локатора**:
+
+```ts
+// tests/e2e/pages/event-card.ts
+import type { Locator } from '@playwright/test';
+
+export class EventCard {
+  constructor(private readonly root: Locator) {}
+
+  get title(): Locator {
+    return this.root.getByRole('heading');
+  }
+  get votes(): Locator {
+    return this.root.getByTestId('event-votes');
+  }
+  get rating(): Locator {
+    return this.root.getByTestId('event-rating');
+  }
+
+  async vote(): Promise<void> {
+    await this.root.getByRole('button', { name: 'Проголосувати' }).click();
+  }
+}
+```
+
+Секрет компонента: усі локатори всередині починаються від `this.root`, тож клас не плутає картки між собою.
+Той самий клас можна застосувати до будь-якої картки: `new EventCard(someLocator)`.
+
+### Сторінка збирає компоненти (композиція)
+
+```ts
+// tests/e2e/pages/events-page.ts
+import type { Locator, Page } from '@playwright/test';
+import { EventCard } from './event-card';
+import { LoginForm } from './login-form';
+
+export class EventsPage {
+  readonly login: LoginForm;
+  readonly list: Locator;
+  readonly actionError: Locator;
+
+  constructor(readonly page: Page) {
+    this.login = new LoginForm(page);
+    this.list = page.getByTestId('events-list');
+    this.actionError = page.getByTestId('action-error');
+  }
+
+  async goto(): Promise<void> {
+    await this.page.goto('/');
+  }
+
+  card(title: string): EventCard {
+    const root = this.list
+      .getByTestId('event-card')
+      .filter({ has: this.page.getByRole('heading', { name: title, exact: true }) });
+    return new EventCard(root);
+  }
+
+  async createEvent(title: string): Promise<void> {
+    const form = this.page.getByTestId('event-form');
+    await form.getByLabel('Назва події').fill(title);
+    await form.getByRole('button', { name: 'Створити подію' }).click();
+  }
+}
+```
+
+Тест, що з цього виходить:
+
+```ts
+test('member can vote', async ({ page }) => {
+  const events = new EventsPage(page);
+  await events.goto();
+  await events.login.signIn(email, password);
+
+  const card = events.card('Ніч Нолана');
+  await card.vote();
+  await expect(card.votes).toHaveText('1'); // асерт у тесті
+});
+```
+
+Тест читається як історія, а селекторів у ньому немає.
+
+### Де межа: приклади «PO чи тест?»
+
+| Код | Де його місце |
+|---|---|
+| `await expect(card.votes).toHaveText('1')` | тест |
+| `async vote()` | PO |
+| `async loginAndVoteForFirstEvent()` | **не PO**: це сценарій. Складай його в тесті або в хелпері/фікстурі |
+| `isVisible()` повернути `boolean` для асерта | краще віддати сам `Locator` і асертити в тесті, тоді працює очікування |
+| `if (user.role === 'admin')` | тест чи фікстура; PO не знає про ролі |
+
+<Aside type="note" title="А якщо дія має асерт «по дорозі»?">
+Інколи видно спокусу додати `expect` у `goto()`, щоб переконатися, що сторінка завантажилась. Краще
+повернути проміс чи локатор і перевірити в тесті. Єдиний прийнятний виняток, який трапляється в командах, це
+*очікування готовності сторінки*, але і воно має бути явним і малим. На початку тримайся простого правила: без асертів.
+</Aside>
+
+### Page Object чи просто хелпер-функції
+
+PO не обов'язкова форма. Для маленького проєкту часто достатньо кількох функцій. Клас дає користь, коли в
+сторінки є **стан** (корінь компонента, спільний `page`) і ти хочеш автодоповнення в IDE. Читай документацію Playwright
+про POM як про одну з рекомендованих структур, а не догму. У наступному уроці ми підключимо PO через фікстури,
+щоб не писати `new EventsPage(page)` у кожному тесті.
+
+## Типові помилки
+
+1. **`expect` усередині PO.** Тоді PO знає очікування, і тест стає незрозумілим. Віддавай локатор і чекай у тесті.
+2. **Бог-клас `AppPage` на всі сторінки.** Розбий за сторінками й компонентами.
+3. **Метод-сценарій у PO** (`loginAndCreateAndVote`). Сценарій має бути видимим у тесті; PO лишається набором кроків.
+4. **Методи «в мові DOM»**: `clickFirstButton()`. Називай за наміром користувача: `vote()`.
+5. **Приховані очікування** (`waitForTimeout` у PO). Розтиражована затримка в одному місці псує всі тести.
+6. **Поле `page` публічне й PO повертає «сирі» значення** (`getText(): Promise<string>`), через що асерти не чекають. Віддавай `Locator`.
+
+## Документація та ресурси
+
+1. [Playwright: Page Object Models](https://playwright.dev/docs/pom): офіційний приклад класу; зверни увагу, що це лише порада щодо структури.
+2. [Playwright: Best Practices](https://playwright.dev/docs/best-practices): розділи про незалежні тести й локатори.
+3. [TypeScript Handbook: Classes](https://www.typescriptlang.org/docs/handbook/2/classes.html): `readonly`, parameter properties (`constructor(private readonly root: Locator)`).
+4. [Martin Fowler: PageObject](https://martinfowler.com/bliki/PageObject.html): коротка стаття про ідею, незалежно від інструмента.
+
+## Практика
+
+### 🟢 1. Виправ «до»
+Візьми тест логіну й голосування з попереднього уроку. Винеси логін у клас `LoginForm`.
+**Готово, коли:** у тесті немає `getByLabel('Email')`, а тест зелений.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що в логіну змінюється, а що ні? Параметри метода, а не локатори.
+2. Читай розділ POM у документації.
+3. `constructor(page: Page) { this.root = page.getByTestId('login-form'); }`
+
+</details>
+
+### 🟡 2. Компонент `EventCard` і сторінка `EventsPage`
+Зроби класи за зразком. Перепиши тест голосування: `events.card('...').vote()` і асерт лічильника в тесті.
+**Готово, коли:** у каталозі `pages/` немає жодного `expect`: `grep -rn "expect" tests/e2e/pages` порожній.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому метод `card(title)` повертає клас, а не `Locator`?
+2. `locator.filter({ has: ... })` у розділі Locators.
+3. `return new EventCard(this.list.getByTestId('event-card').filter({ hasText: title }));`
+
+</details>
+
+### 🟡 3. Рев'ю чужого PO
+Нижче поганий клас. Випиши мінімум п'ять його проблем і перепиши.
+
+```ts
+export class AppPage {
+  constructor(public page: Page) {}
+  async loginAsAdminAndCreateEvent(title: string) {
+    await this.page.goto('/');
+    await this.page.waitForTimeout(1000);
+    await this.page.fill('input[name=email]', 'admin@example.test');
+    await this.page.fill('input[name=password]', 'secret');
+    await this.page.click('button >> nth=0');
+    expect(await this.page.isVisible('[data-testid=current-user]')).toBe(true);
+    await this.page.fill('input[name=title]', title);
+    await this.page.click('text=Створити подію');
+  }
+}
+```
+
+**Готово, коли:** у тебе список проблем (жорсткі креденшели, sleep, асерт у PO, метод-сценарій, `nth=0`,
+невеб-first перевірка…) і розбитий на `LoginForm` + `EventsPage` варіант.
+
+<details>
+<summary>Підказки</summary>
+
+1. Скільки відповідальностей у одного методу?
+2. Повертайся до таблиці «Три шари відповідальності».
+3. Креденшели мають іти параметром із `process.env`, не з класу.
+
+</details>
+
+### 🔴 4. Другий компонент і тест на межі
+Додай клас `ErrorBanner` для `action-error` і `login-error` (один компонент, різні корені).
+Напиши тест, де учасник (не admin) намагається створити подію й отримує «Помилка 403».
+**Готово, коли:** `ErrorBanner` використано в двох місцях, а в PO немає умов «якщо роль…».
+
+<details>
+<summary>Підказки</summary>
+
+1. Що спільного в двох повідомлень про помилку? Що відрізняється: корінь.
+2. Конструктор приймає `Locator`, як `EventCard`.
+3. `constructor(readonly root: Locator) {}` і `get text(): Locator { return this.root; }`
+
+</details>
+
+### У портфоліо
+
+- `tests/e2e/pages/` із `login-form.ts`, `event-card.ts`, `events-page.ts`, `error-banner.ts`.
+- Тести голосування та 403, що користуються тільки PO.
+- Короткий `docs/pom-rules.md` (5 рядків): що дозволено в PO.
+
+## Самоперевірка
+
+<details>
+<summary>Чому в PO не повинно бути `expect`?</summary>
+
+PO описує *як* діяти, а перевірка відповідає на *що очікуємо*, це знає тільки тест. Асерт у PO ховає очікування
+й робить клас непридатним для негативних сценаріїв (де той самий елемент має бути відсутній).
+
+</details>
+
+<details>
+<summary>Навіщо компонент приймає кореневий `Locator`?</summary>
+
+Усі пошуки всередині починаються від нього, тож один клас обслуговує будь-яку кількість однакових блоків на сторінці.
+
+</details>
+
+<details>
+<summary>Чому краще повертати `Locator`, ніж `Promise<boolean>` або `string`?</summary>
+
+З локатором працюють web-first асерти з очікуванням. Значення, прочитане раз, очікування втрачає.
+
+</details>
+
+<details>
+<summary>Метод `loginAndVote()` у PO: добре чи погано?</summary>
+
+Погано: це сценарій, а не елементарна дія. Його місце в тесті або в хелпері/фікстурі, а PO має маленькі кроки.
+
+</details>
+
+<details>
+<summary>Коли Page Object не потрібен?</summary>
+
+Для кількох простих тестів достатньо функцій-хелперів. PO варто, коли сторінок багато, а локатори повторюються.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Що таке Page Object і яку проблему він вирішує?
+2. Чи можна класти асерти в PO? Аргументуй обидві позиції.
+3. Чим компонент відрізняється від сторінки? Коли виокремлювати компонент?
+4. Як ти назвеш метод, який клікає кнопку голосування, і чому саме так?
+5. Що повертає метод PO, що знаходить елемент: `Locator` чи значення? Чому?
+6. Як PO допомагає при зміні UI, а як шкодить, якщо його погано спроєктувати?
+7. **З пасткою:** «У нас `LoginPage.login()` ще й перевіряє, що логін успішний, щоб тести були коротшими. Це добре?» (Підказка: тоді негативний тест логіну з тим самим методом неможливий, а помилка ховається в PO.)
+
+</TabItem>
+<TabItem label="English">
+
+1. What is a Page Object and what problem does it solve?
+2. Should assertions live inside a Page Object? Argue both sides.
+3. How is a component different from a page? When do you extract one?
+4. How would you name the method that clicks the vote button, and why?
+5. Should a PO method return a `Locator` or a value? Why?
+6. How does a PO help when the UI changes, and how can it hurt when badly designed?
+7. **Trap:** "Our `login()` also asserts success to keep tests short. Good idea?" What breaks?
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Описати сторінку | клас з `Locator`-полями | `readonly list = page.getByTestId('events-list')` |
+| Повторюваний блок | компонент від root | `new EventCard(rootLocator)` |
+| Знайти екземпляр | метод сторінки | `events.card('Назва')` |
+| Дія | метод мовою користувача | `await card.vote()` |
+| Перевірка | **у тесті** | `await expect(card.votes).toHaveText('1')` |
+
+**Золоті правила:** (1) PO = локатори + прості дії; (2) жодного `expect` і жодних sleep у PO; (3) повертай
+`Locator`, не значення.
+
+<LessonProgress module="t06-playwright-architecture" lesson="02-page-object" />

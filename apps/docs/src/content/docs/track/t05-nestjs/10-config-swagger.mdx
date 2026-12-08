@@ -1,0 +1,413 @@
+---
+title: "Конфіг і документація: @nestjs/config, OpenAPI/Swagger"
+description: "Винесеш налаштування у конфіг із перевіркою, під'єднаєш Swagger і отримаєш OpenAPI-контракт, який можна використовувати в тестах."
+sidebar:
+  order: 10
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Помилки: exception filters, interceptors, логування](/track/t05-nestjs/09-errors-logging/) · [Дизайн REST і контракт OpenAPI](/track/t03-http-rest/07-rest-openapi/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Тести проходять локально, а на CI всі `401`. Причина: `JWT_SECRET` на CI не заданий, застосунок мовчки взяв
+`undefined` і підписує токени «порожнім» секретом, або підпис не збігається між сервісами. Якщо застосунок **падає на старті
+з чітким повідомленням** («JWT_SECRET is required»), проблему видно за секунди. Валідація конфігу — це «fail fast».
+
+Другий приклад: у тебе є Swagger-документація, і вона **збігається з реальною поведінкою** API. Тоді її можна використати як
+контракт: перевіряти відповіді проти схеми, генерувати типізовані клієнти, будувати негативні тести. Якщо ж документація застаріла — це
+вже баг, який ти (а не розробник) помітиш першим.
+
+## Концепція
+
+### Принцип: конфігурація в середовищі
+
+Налаштування, що змінюються між середовищами (адреса БД, секрет JWT, порт), **не пишуть у код**. Їх беруть зі змінних середовища.
+Це принцип із [The Twelve-Factor App](https://12factor.net/config), і саме він дозволяє одному й тому ж коду працювати в dev, на CI і в проді.
+
+Для тебе це особливо важливо: **середовища тестів** (локально, CI, staging) відрізняються саме конфігом.
+
+### `@nestjs/config`
+
+```sh
+npm i @nestjs/config
+```
+
+Підключення в `AppModule`:
+
+```ts
+import { ConfigModule } from '@nestjs/config';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({
+      isGlobal: true,           // не імпортувати в кожен модуль
+      envFilePath: ['.env'],    // можна вказати кілька файлів
+      validate,                 // наша функція перевірки (нижче)
+    }),
+    // ...
+  ],
+})
+export class AppModule {}
+```
+
+`ConfigModule.forRoot` читає `.env` (через `dotenv`) і змінні процесу, а `ConfigService` дозволяє дістати значення в будь-якому провайдері.
+
+```ts
+@Injectable()
+export class SomeService {
+  constructor(private readonly config: ConfigService) {}
+
+  doIt() {
+    const port = this.config.get<number>('PORT');
+  }
+}
+```
+
+### Валідація конфігу: fail fast
+
+Змінні середовища — це завжди рядки, і їх може не бути. Перевір їх **при старті**. Найпростіший варіант — власна функція
+(існують також схеми Joi/Zod/class-validator; обирай за смаком, деталі — у документації):
+
+```ts
+export interface Env {
+  NODE_ENV: 'development' | 'test' | 'production';
+  PORT: number;
+  DATABASE_URL: string;
+  JWT_SECRET: string;
+  JWT_EXPIRES_IN: string;
+}
+
+export function validate(raw: Record<string, unknown>): Env {
+  const need = (key: string): string => {
+    const value = raw[key];
+    if (typeof value !== 'string' || value.trim() === '') {
+      throw new Error(`Config error: ${key} is required`);
+    }
+    return value;
+  };
+
+  const nodeEnv = (raw.NODE_ENV as string | undefined) ?? 'development';
+  if (!['development', 'test', 'production'].includes(nodeEnv)) {
+    throw new Error(`Config error: NODE_ENV must be development, test or production`);
+  }
+
+  const port = Number(raw.PORT ?? 3000);
+  if (!Number.isInteger(port) || port <= 0) {
+    throw new Error('Config error: PORT must be a positive integer');
+  }
+
+  return {
+    NODE_ENV: nodeEnv as Env['NODE_ENV'],
+    PORT: port,
+    DATABASE_URL: need('DATABASE_URL'),
+    JWT_SECRET: need('JWT_SECRET'),
+    JWT_EXPIRES_IN: (raw.JWT_EXPIRES_IN as string | undefined) ?? '1h',
+  };
+}
+```
+
+Якщо `JWT_SECRET` не заданий — застосунок **не стартує** й каже чому. Це значно краще, ніж дивний `401` на CI.
+Ще один бонус: у `.env.example` перелічено всі потрібні змінні, і вони перевіряються кодом.
+
+### Файли `.env` для середовищ
+
+| Файл | Призначення | У git? |
+|---|---|---|
+| `.env` | локальні значення розробника | ні |
+| `.env.example` | список змінних із заглушками | так |
+| `.env.test` | значення для тестового запуску | можна, якщо без секретів |
+
+Для тестів **окрема БД** (`movieclub_test`) і окремий секрет — щоб випадкова команда не стерла дані розробки. Вибір файла:
+```ts
+ConfigModule.forRoot({
+  envFilePath: [`.env.${process.env.NODE_ENV}`, '.env'],
+});
+```
+
+Який файл має пріоритет, коли змінна є в обох, перевір у документації для своєї версії.
+
+<Aside type="danger" title="Секрети">
+У `.env.example` — лише заглушки на кшталт `change-me`. Реальні токени й паролі не потрапляють у git ніколи. На CI їх беруть із сховища секретів (модуль GitHub Actions).
+</Aside>
+
+### Використання конфігу в інших модулях
+
+Замінимо `process.env.JWT_SECRET` з уроку 8 на `ConfigService`. Для `JwtModule` потрібне асинхронне налаштування:
+
+```ts
+JwtModule.registerAsync({
+  inject: [ConfigService],
+  useFactory: (config: ConfigService) => ({
+    secret: config.getOrThrow<string>('JWT_SECRET'),
+    signOptions: { expiresIn: config.get<string>('JWT_EXPIRES_IN') ?? '1h' },
+  }),
+});
+```
+
+`useFactory` — це той самий підхід, що ми бачили в уроці 3 (залежність, зібрана функцією). `getOrThrow` кидає помилку, якщо значення нема.
+
+<Aside type="note" title="Типізація expiresIn">
+У деяких версіях типи `expiresIn` вимагають конкретного формату значення; якщо компілятор скаржиться, дивись типи `@nestjs/jwt` для своєї версії.
+</Aside>
+
+У `main.ts` порт береш так:
+
+```ts
+const config = app.get(ConfigService);
+await app.listen(config.get<number>('PORT') ?? 3000);
+```
+
+### OpenAPI і Swagger
+
+**OpenAPI** — стандарт машиночитаного опису REST API (ти бачив його в уроці
+[Дизайн REST і контракт OpenAPI](/track/t03-http-rest/07-rest-openapi/)). **Swagger UI** — інтерфейс, що показує цей опис і дозволяє
+натискати «Try it out». Nest генерує OpenAPI-специфікацію з твого коду.
+
+```sh
+npm i @nestjs/swagger
+```
+
+У `main.ts`:
+
+```ts
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+
+const swaggerConfig = new DocumentBuilder()
+  .setTitle('Movie Club API')
+  .setDescription('API клубу переглядів фільмів')
+  .setVersion('1.0')
+  .addBearerAuth()
+  .build();
+
+const document = SwaggerModule.createDocument(app, swaggerConfig);
+SwaggerModule.setup('docs', app, document);
+```
+
+Після запуску: UI — `http://localhost:3000/docs`, а JSON-специфікація — зазвичай `http://localhost:3000/docs-json`
+(перевір точний шлях у документації для своєї версії). Саме цей JSON використовують інструменти: Postman, генератори клієнтів, валідатори схем.
+
+### Опис моделей: декоратори й плагін
+
+Щоб Swagger знав поля DTO, їх позначають `@ApiProperty`:
+
+```ts
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+export class CreateEventDto {
+  @ApiProperty({ example: 'Вечір Тарковського', minLength: 3, maxLength: 100 })
+  @IsString() @MinLength(3) @MaxLength(100)
+  title!: string;
+
+  @ApiProperty({ example: '2030-05-01T18:00:00.000Z' })
+  @IsDateString()
+  startsAt!: string;
+
+  @ApiPropertyOptional({ maxLength: 500 })
+  @IsOptional() @IsString() @MaxLength(500)
+  description?: string;
+}
+```
+
+Для контролерів:
+
+```ts
+@ApiTags('events')
+@ApiBearerAuth()
+@Controller('events')
+export class EventsController {
+  @ApiResponse({ status: 201, description: 'Event created' })
+  @ApiResponse({ status: 400, description: 'Validation failed' })
+  @Post()
+  create(/* ... */) {}
+}
+```
+
+Щоб не дублювати правила вручну, є **CLI-плагін** `@nestjs/swagger`: його вмикають у `nest-cli.json`, і він сам виводить `ApiProperty`
+з типів та декораторів валідації. Налаштування плагіна відрізняється між версіями, тому дивись розділ «CLI Plugin» у документації.
+
+Якщо ти використовував `PartialType` з `@nestjs/mapped-types` (урок 5), для коректної документації переключись на `PartialType` з
+`@nestjs/swagger` — перевір актуальний імпорт.
+
+### Документація — це контракт, який можна ламати
+
+Три сценарії, де це стає тестами:
+
+1. **Відповіді проти схеми.** Витягни `components.schemas` зі специфікації й перевіряй, що реальна відповідь їй відповідає (модуль API-шару в Playwright).
+2. **Документація не бреше.** Для кожного маршруту в специфікації є реальний ендпоінт і навпаки; описані коди (`201`, `400`, `409`) справді повертаються.
+3. **Генерація клієнта.** З OpenAPI можна згенерувати типи/клієнт і не писати їх вручну.
+
+Окремо варто **зберігати специфікацію у файл** (скрипт, що записує `document` у `openapi.json`) і зберігати її у репозиторії, щоб зміни контракту
+були видні в pull request як diff.
+
+```ts
+import { writeFileSync } from 'node:fs';
+writeFileSync('openapi.json', JSON.stringify(document, null, 2));
+```
+
+## Типові помилки
+
+1. **Читати `process.env` розкидано по коду.** Незрозуміло, які змінні потрібні, і немає перевірки. Один конфіг, `ConfigService`.
+2. **Не перевіряти конфіг при старті.** Помилка проявляється пізніше й дивно. Fail fast із чітким повідомленням.
+3. **Забути, що env — це рядки.** `process.env.PORT` — `'3000'`, не число; `'false'` — це truthy-рядок. Перетворюй явно.
+4. **Секрети в `.env.example` чи в коді.** Лише заглушки. Реальні — зі сховища секретів.
+5. **Одна БД для розробки й тестів.** Тести стирають дані розробки. Окремий `DATABASE_URL` для тестів.
+6. **Застаріла документація.** Додали поле — не оновили `@ApiProperty`; Swagger бреше. Перевіряй специфікацію автоматично й зберігай її в git.
+7. **Показувати Swagger у продакшн без думки.** Документація розкриває поверхню API; рішення (закрити/залишити) має бути свідомим.
+
+## Документація та ресурси
+
+- [Nest: Configuration](https://docs.nestjs.com/techniques/configuration) — `ConfigModule`, `ConfigService`, валідація, кілька `.env`. Прочитай повністю.
+- [Nest: OpenAPI (Swagger)](https://docs.nestjs.com/openapi/introduction) — установка, `DocumentBuilder`, UI, декоратори, CLI-плагін.
+- [The Twelve-Factor App: Config](https://12factor.net/config) — чому конфіг у середовищі.
+- [OpenAPI Specification: Learn](https://learn.openapis.org/) — основи формату, якщо треба освіжити.
+- [Swagger Editor](https://editor.swagger.io/) — вставити `openapi.json` і подивитись, що вийшло.
+
+## Практика
+
+Працюй у `apps/api` ([Портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: `.env.example`
+
+Склади `.env.example` з усіма змінними, які використовує застосунок (`PORT`, `DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRES_IN`, `NODE_ENV`),
+з заглушками. Переконайся, що `.env` в `.gitignore`.
+
+**Критерій готовності:** новий розробник може скопіювати `.env.example` в `.env`, підставити значення й запустити застосунок за твоїм README.
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки ти знаєш, що перелік повний?
+2. Пошукай у коді `process.env`.
+3. `grep -rn "process.env" src` (macOS/Linux) або пошук в IDE.
+
+</details>
+
+### 🟡 Основне: валідація конфігу
+
+Підключи `ConfigModule` із `validate`. Переведи `JwtModule` і `main.ts` на `ConfigService`. Видали `JWT_SECRET` з `.env` і запусти.
+
+**Критерій готовності:** без `JWT_SECRET` застосунок не стартує й виводить `Config error: JWT_SECRET is required`; із ним — працює; у коді не лишилось прямого `process.env` (крім `validate`/тестових налаштувань).
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому валідація має спрацьовувати до створення решти модулів?
+2. Configuration → Custom validate function.
+3. `ConfigModule.forRoot({ isGlobal: true, validate })`
+
+</details>
+
+### 🟡 Основне: Swagger
+
+Підключи Swagger на `/docs`, додай `@ApiTags`, `@ApiBearerAuth`, `@ApiProperty` у DTO та `@ApiResponse` для ключових кодів (`201/400/401/409`).
+
+**Критерій готовності:** у UI видно групи, схеми з прикладами, кнопка Authorize приймає Bearer-токен, і через «Try it out» вдається створити подію.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який із двох способів швидший: усе вручну чи плагін?
+2. OpenAPI → CLI Plugin.
+3. Перевір: у відповіді UI «Schemas» є `CreateEventDto` з усіма полями.
+
+</details>
+
+### 🔴 Виклик: специфікація як артефакт і перевірка
+
+Зроби скрипт, що зберігає `openapi.json`. Зробимо ручну перевірку: для 5 ендпоінтів порівняй описані статус-коди з реальними (виклики `curl`-ом).
+Знайди розбіжність (наприклад, `409`, якого нема в документації) і виправ або документацію, або код.
+
+**Критерій готовності:** `openapi.json` у репозиторії; таблиця «описано / фактично» на 5 ендпоінтів; усі розбіжності усунуто або задокументовано як відомі.
+
+### У портфоліо
+
+- `.env.example`, `validate` для конфігу.
+- Swagger на `/docs` і файл `openapi.json` у `apps/api`.
+
+## Самоперевірка
+
+<details>
+<summary>Навіщо валідувати конфіг під час старту?</summary>
+
+Щоб застосунок одразу падав із зрозумілою причиною, а не працював із `undefined` й ламався пізніше в дивних місцях.
+
+</details>
+
+<details>
+<summary>Чому env-змінні потребують явного перетворення?</summary>
+
+Усі вони рядки: `'3000'`, `'false'`. Без перетворення число лишається рядком, а `'false'` — truthy.
+
+</details>
+
+<details>
+<summary>Чим OpenAPI відрізняється від Swagger UI?</summary>
+
+OpenAPI — стандарт опису API (JSON/YAML). Swagger UI — візуальний інструмент, що відображає цей опис і дозволяє пробувати запити.
+
+</details>
+
+<details>
+<summary>Як специфікація OpenAPI допомагає тестуванню?</summary>
+
+Це контракт: проти нього перевіряють відповіді, з нього генерують клієнти й типи, його diff у PR показує зміни API.
+
+</details>
+
+<details>
+<summary>Чому тести мають працювати зі своєю БД і своїм секретом?</summary>
+
+Щоб не стирати дані розробки й не залежати від чужих секретів; середовища ізольовані.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Чому конфігурацію не зашивають у код?
+2. Що таке fail fast для конфігу і як його реалізувати?
+3. Як у Nest отримати значення конфігу в сервісі?
+4. Що таке OpenAPI і яку користь він дає SDET?
+5. Як переконатись, що документація API відповідає реальній поведінці?
+6. **З пасткою.** `process.env.DEBUG === 'false'` у `if (process.env.DEBUG)` вважається «вимкнено». Це правда?
+   (Ні: рядок `'false'` — truthy; треба явне порівняння й перетворення.)
+
+</TabItem>
+<TabItem label="English">
+
+1. Why shouldn't configuration be hard-coded?
+2. What does “fail fast” mean for config, and how do you implement it?
+3. How do you read a config value in a Nest service?
+4. What is OpenAPI and how does it help an SDET?
+5. How do you make sure API docs match real behaviour?
+6. **Trap.** `process.env.DEBUG === 'false'`, and the code does `if (process.env.DEBUG)`. Is debug off?
+   (No — the string `'false'` is truthy; compare explicitly and convert.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як |
+|---|---|
+| Підключити конфіг | `ConfigModule.forRoot({ isGlobal: true, validate })` |
+| Прочитати значення | `config.get<string>('KEY')` / `config.getOrThrow('KEY')` |
+| Асинхронна конфігурація модуля | `JwtModule.registerAsync({ inject: [ConfigService], useFactory })` |
+| Підключити Swagger | `SwaggerModule.createDocument` + `SwaggerModule.setup('docs', app, document)` |
+| Поле в схемі | `@ApiProperty()` / `@ApiPropertyOptional()` |
+| Захищений маршрут у UI | `.addBearerAuth()` + `@ApiBearerAuth()` |
+| Зберегти специфікацію | `writeFileSync('openapi.json', JSON.stringify(document, null, 2))` |
+
+**Золоті правила**
+
+1. Конфіг — у середовищі, перевірений при старті.
+2. Секрети не в git; тести мають власну БД і секрет.
+3. Документація — контракт: автоматично перевіряй, що вона не бреше.
+
+<LessonProgress module="t05-nestjs" lesson="10-config-swagger" />

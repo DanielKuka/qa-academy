@@ -1,0 +1,371 @@
+---
+title: "Модулі: ESM проти CommonJS і як вони живуть разом"
+description: "Ти розумієш, чим відрізняються ESM і CommonJS, вмієш налаштувати проєкт і розв'язати типові помилки імпорту."
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Runtime і event loop](/track/t02-nodejs/01-runtime-event-loop/) · [Модулі: import / export](/modules/01-javascript/13-modules/) · [Класи, модулі, enum](/track/t01-typescript/10-classes-modules/)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+**«Cannot use import statement outside a module».** Ти копіюєш приклад з документації, запускаєш — і отримуєш
+цю помилку. Або навпаки: `require is not defined in ES module scope`. Це найчастіша перша стіна в Node-проєкті.
+
+**Бібліотека лише для CommonJS.** Старий допоміжний пакет для тестових даних не вміє `import`, а твій
+проєкт — ESM. Без розуміння взаємодії двох систем ти будеш підбирати налаштування навмання.
+
+**Конфіг тест-раннера.** `playwright.config.ts`, `vitest.config.ts`, `eslint.config.js` — усі залежать від
+модульної системи проєкту. Правильне налаштування один раз економить години.
+
+## Концепція
+
+### Дві модульні системи
+
+| | CommonJS (CJS) | ECMAScript Modules (ESM) |
+|---|---|---|
+| Синтаксис | `require()` / `module.exports` | `import` / `export` |
+| Рік | з початку Node | стандарт JS (ES2015), у Node стабільний у сучасних версіях |
+| Завантаження | синхронне | асинхронне, статичний аналіз |
+| `__dirname` | є | немає (інший спосіб) |
+| Top-level `await` | немає | є |
+
+Обидві живуть у Node. Нові проєкти й TypeScript-екосистема рухаються до **ESM**.
+
+```js
+// CommonJS
+const path = require('node:path');
+module.exports = { sum };
+
+// ESM
+import path from 'node:path';
+export { sum };
+```
+
+### Як Node розуміє, що перед ним: CJS чи ESM
+
+Node вирішує **для кожного файлу** за такими правилами:
+
+| Умова | Модульна система |
+|---|---|
+| розширення `.mjs` / `.mts` | ESM |
+| розширення `.cjs` / `.cts` | CommonJS |
+| `.js` / `.ts` + `"type": "module"` у найближчому `package.json` | ESM |
+| `.js` / `.ts` + `"type": "commonjs"` або без `type` | CommonJS |
+
+```json
+{
+  "name": "movie-club-tests",
+  "type": "module"
+}
+```
+
+Для нових TS-проєктів ставимо `"type": "module"`. Пригадай `tsconfig` з модуля TypeScript: параметри `module` і
+`moduleResolution` (наприклад, `NodeNext`) мають узгоджуватись із цим — перевір актуальні рекомендації в
+[TS Handbook: Modules](https://www.typescriptlang.org/docs/handbook/modules/introduction.html).
+
+### Особливості ESM
+
+**1. Розширення в імпортах.** У «чистому» ESM відносні імпорти пишуть із розширенням:
+
+```ts
+import { createMember } from './member.ts';   // або './member.js' залежно від налаштувань tsc
+```
+
+Це залежить від інструмента: у `tsx` часто працює й без розширення, а `tsc` з `NodeNext` вимагає розширення
+(і писати його треба як `.js`, навіть якщо файл `.ts`). Не вгадуй: подивись на `moduleResolution` у проєкті й
+повідомлення компілятора.
+
+**2. Немає `__dirname` і `__filename`.** У ESM замість них:
+
+```ts
+import { join } from 'node:path';
+
+const here = import.meta.dirname;               // Node 20.11+
+const dataFile = join(here, 'data', 'members.json');
+console.log(import.meta.filename);              // повний шлях до цього файлу
+```
+
+**3. Top-level `await`.**
+
+```ts
+import { readFile } from 'node:fs/promises';
+
+const raw = await readFile('./data/members.json', 'utf8');
+console.log(JSON.parse(raw).length);
+```
+
+У CJS так не можна — довелося б обгортати в `async` функцію.
+
+**4. Імпорти «живі» й статичні.** `import` піднімається нагору (hoisting) й аналізується до виконання коду;
+імпортований біндинг — посилання, а не копія. Динамічно: `await import('./x.js')`.
+
+### Імпорт CommonJS з ESM і навпаки
+
+**ESM → CJS: можна.** `import` бере `module.exports` як default-імпорт:
+
+```ts
+import legacy from 'some-cjs-package';   // module.exports = default
+```
+
+Іменовані імпорти (`import { a } from`) працюють не завжди — Node визначає імена статичним аналізом. Якщо
+не спрацювало — імпортуй default і дістань поле.
+
+**CJS → ESM.** Раніше `require()` ESM-модуля було неможливо — лише динамічний `import()`:
+
+```js
+// у CommonJS-файлі
+async function main() {
+  const mod = await import('./esm-only.mjs');
+  mod.run();
+}
+```
+
+Нові версії Node (22.12+ і 20.19+) дозволяють `require()` для ESM без top-level `await` — але для
+сумісності з різними середовищами CI розраховуй, що у вас різні версії Node, і перевір
+[документацію модулів](https://nodejs.org/docs/latest/api/modules.html) для своєї версії.
+
+### Імпорти вбудованих модулів: префікс `node:`
+
+```ts
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+```
+
+Префікс `node:` явно каже: це вбудований модуль, а не пакет із npm. Це рекомендований стиль у курсі й
+захищає від підміни пакетом із таким самим ім'ям.
+
+### Експорти: default проти named
+
+```ts
+// member.ts
+export interface Member { id: number; name: string }
+export function createMember(name: string): Member { return { id: 1, name }; }
+export default createMember;
+```
+
+| Підхід | Плюс | Мінус |
+|---|---|---|
+| **named** (`export const x`) | автодоповнення, однакова назва при імпорті, tree-shaking | треба писати `{}` |
+| **default** | коротко | у кожному файлі можна назвати по-різному, гірше для пошуку |
+
+Практична порада: **віддавай перевагу named-експортам**; default — для конфігів, які цього вимагають
+(`export default defineConfig(...)`).
+
+### Типи й `import type`
+
+Типи зникають після компіляції. Щоб інструмент (і ти) не плутав значення й тип, пиши:
+
+```ts
+import type { Member } from './member.ts';
+import { createMember, type Role } from './member.ts';
+```
+
+З увімкненим `verbatimModuleSyntax` у `tsconfig` TypeScript вимагатиме `import type` для суто типових імпортів.
+
+### Циклічні залежності
+
+`a.ts` імпортує `b.ts`, а `b.ts` імпортує `a.ts`. У ESM біндинги «живі», але значення може ще бути
+`undefined` на момент використання. Лікування: винести спільне в третій файл.
+
+## Типові помилки
+
+1. **`SyntaxError: Cannot use import statement outside a module`.** Файл вважається CJS. Додай
+   `"type": "module"` в `package.json` або перейменуй у `.mjs`.
+2. **`ReferenceError: require is not defined in ES module scope`.** Ти в ESM, а пишеш `require`. Використай
+   `import` або `createRequire` з `node:module` для рідкісних випадків.
+3. **`__dirname is not defined`.** У ESM використовуй `import.meta.dirname` (Node 20.11+) або
+   `fileURLToPath(import.meta.url)` для старіших версій.
+4. **`ERR_MODULE_NOT_FOUND` через відсутнє розширення.** У ESM-проєктах із `NodeNext` пиши розширення в
+   відносних імпортах (`./x.js`). Перевір повідомлення: Node показує, який шлях шукав.
+5. **Змішування в одному файлі.** Не пиши `require` і `import` в одному файлі: оберіть один стиль на проєкт.
+6. **Іменований імпорт із CJS-пакета не знаходиться.** Імпортуй default (`import pkg from 'x'`) і
+   деструктуризуй: `const { fn } = pkg;`.
+
+## Документація та ресурси
+
+1. [Node.js API: Modules: ECMAScript modules](https://nodejs.org/docs/latest/api/esm.html) — правила визначення
+   типу файлу, `import.meta`, взаємодія з CommonJS.
+2. [Node.js API: Modules: CommonJS modules](https://nodejs.org/docs/latest/api/modules.html) — `require`,
+   `module.exports`, `require(esm)`.
+3. [Node.js API: Packages](https://nodejs.org/docs/latest/api/packages.html) — поля `type`, `exports`, `main`.
+4. [TS Handbook: Modules](https://www.typescriptlang.org/docs/handbook/modules/introduction.html) —
+   `module`, `moduleResolution`, `NodeNext`.
+5. [MDN: JavaScript modules](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Modules) —
+   загальний синтаксис `import`/`export`.
+
+## Практика
+
+Тека `playground/modules/` у портфоліо.
+
+### 🟢 Розминка: діагностика
+
+Створи проєкт без `"type"`. Напиши `a.ts` із `import`, запусти `npx tsx a.ts`, потім у `.js`-файлі запусти
+`node a.js`. Додай `"type": "module"` і порівняй.
+**Критерій:** у `NOTES.md` записано, яка помилка була, і яке налаштування її прибрало.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як Node вирішує, що `.js` — це CJS?
+2. Розділ «Determining module system» у документації ESM.
+3. Мінімальний `package.json`: `{ "type": "module" }`.
+
+</details>
+
+### 🟡 Основне: мінімальний ESM-модуль
+
+Створи `members.ts` з named-експортами `Member`, `createMember`, `findByName` і `main.ts`, що їх імпортує,
+читає `data/members.json` (шлях будуй від `import.meta.dirname`) та друкує знайдених учасників.
+**Критерій:** `npx tsx main.ts` працює з будь-якої поточної теки (`cd ..; npx tsx playground/modules/main.ts`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Від чого залежить відносний шлях до файлу — від поточної теки чи від розташування скрипта?
+2. `import.meta.dirname` + `path.join`.
+3. Шаблон: `const file = join(import.meta.dirname, 'data', 'members.json');`
+
+</details>
+
+### 🟡 Основне: імпорт CJS-пакета
+
+Створи `legacy.cjs` із `module.exports = { greet }` і імпортуй його з ESM-файлу двома способами: default-імпортом і
+через `createRequire`.
+**Критерій:** обидва способи друкують те саме; у `NOTES.md` — коли який зручніший.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме Node віддає як default для CJS-модуля?
+2. `createRequire` — у документації `node:module`.
+3. `import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);`
+
+</details>
+
+### 🔴 Виклик: подвійний пакет
+
+Зроби маленький пакет `slugify-lite` із двома файлами: `index.mjs` (ESM) і `index.cjs` (CJS), та полем
+`exports` з умовами `import` і `require` у `package.json`. Перевір, що його можна підключити і з ESM, і з CJS.
+**Критерій:** два скрипти (`test-esm.mjs`, `test-cjs.cjs`) друкують однаковий результат.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як пакет скаже Node, який файл віддавати залежно від способу підключення?
+2. Розділ «Conditional exports» у Node API: Packages.
+3. Скелет: поле `exports` з ключами `import` та `require`, значення — шляхи до файлів.
+
+</details>
+
+### У портфоліо
+
+- `playground/modules/` із `NOTES.md` (таблицею «симптом → причина → лікування» для помилок імпорту).
+- Налаштований `package.json` портфоліо з `"type": "module"` і узгодженим `tsconfig`.
+
+## Самоперевірка
+
+<details>
+<summary>Як Node вирішує, що файл `.js` — ESM?</summary>
+
+Дивиться на поле `type` у найближчому `package.json`: `"module"` дає ESM. Розширення `.mjs`/`.cjs` задає
+систему незалежно від `type`.
+
+</details>
+
+<details>
+<summary>Чим замінити `__dirname` в ESM?</summary>
+
+`import.meta.dirname` (Node 20.11+) або `dirname(fileURLToPath(import.meta.url))`.
+
+</details>
+
+<details>
+<summary>Навіщо префікс `node:`?</summary>
+
+Явно позначає вбудований модуль, відрізняє його від пакета з npm і запобігає підміні.
+
+</details>
+
+<details>
+<summary>Чи можна `import` пакет CommonJS? А `require` ESM-пакет?</summary>
+
+`import` CJS — так (default-імпорт завжди працює). `require` ESM — у старих версіях Node ні (лише `import()`),
+у нових (22.12+/20.19+) — лише для модулів без top-level `await`.
+
+</details>
+
+<details>
+<summary>Що таке top-level await і де він доступний?</summary>
+
+`await` поза функцією, на верхньому рівні файлу. Доступний тільки в ESM.
+
+</details>
+
+<details>
+<summary>Для чого `import type`?</summary>
+
+Показує, що імпорт суто типовий і буде стертий при компіляції: менше плутанини, менше циклів, вимога
+`verbatimModuleSyntax`.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чим відрізняються CommonJS і ESM?** Синтаксис, синхронне vs асинхронне завантаження, статичний аналіз,
+   top-level await, відсутність `__dirname` в ESM.
+2. **Як налаштувати проєкт під ESM?** `"type": "module"` у `package.json`, `.mjs`, узгодити `tsconfig`.
+3. **Як у ESM отримати шлях до поточного файлу?** `import.meta.url` / `import.meta.dirname`.
+4. **Чому `import x from './file'` без розширення може впасти?** У ESM відносні імпорти потребують
+   розширення (залежно від `moduleResolution`).
+5. **Що таке named і default export, що обираєш і чому?** Named: передбачуваність і рефакторинг.
+6. **Як підключити CommonJS-бібліотеку в ESM-проєкті?** Default-імпорт, `createRequire`.
+7. **Пастка:** «Якщо в `package.json` є `"type": "module"`, то `require` працюватиме як завжди». Ні:
+   `.js`-файли стануть ESM, `require` буде недоступний (потрібні `.cjs` або `createRequire`).
+8. **Пастка:** «`import` і `require` виконуються однаково, лише синтаксис різний». Ні: `import`
+   статичний, піднімається нагору, а `require` виконується в точці виклику.
+
+</TabItem>
+<TabItem label="English">
+
+1. **CommonJS vs ESM?** Syntax, sync vs async loading, static analysis, top-level await, no `__dirname` in ESM.
+2. **How do you set up a project for ESM?** `"type": "module"`, `.mjs` extensions, and matching `tsconfig` settings.
+3. **How do you get the current file's path in ESM?** `import.meta.url` or `import.meta.dirname`.
+4. **Why can `import x from './file'` fail without an extension?** ESM relative specifiers need explicit
+   extensions, depending on `moduleResolution`.
+5. **Named vs default exports: what do you prefer?** Named: consistent names, easier refactoring and search.
+6. **How do you use a CommonJS library from an ESM project?** Default import, or `createRequire`.
+7. **Trap: "With `"type": "module"`, `require` works as before."** No. `.js` files become ESM, so `require`
+   is not defined; use `.cjs` files or `createRequire`.
+8. **Trap: "`import` and `require` are the same, only the syntax differs."** No: `import` is static and hoisted,
+   `require` runs at the call site and can be conditional.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Увімкнути ESM | `package.json` | `"type": "module"` |
+| Шлях до теки файлу | `import.meta.dirname` | `join(import.meta.dirname, 'data')` |
+| Вбудований модуль | префікс `node:` | `import { join } from 'node:path'` |
+| Імпорт типу | `import type` | `import type { Member } from './m.ts'` |
+| CJS у ESM | default-імпорт | `import pkg from 'x'` |
+| `require` в ESM | `createRequire` | `createRequire(import.meta.url)` |
+| Динамічний імпорт | `import()` | `const m = await import('./x.js')` |
+
+**Золоті правила:**
+
+1. Один проєкт — одна модульна система (ESM за замовчуванням).
+2. Помилка імпорту? Спершу перевір `type` у `package.json` і розширення файлу.
+3. Named-експорти замість default, окрім конфігів.
+
+<LessonProgress module="t02-nodejs" lesson="02-modules" />

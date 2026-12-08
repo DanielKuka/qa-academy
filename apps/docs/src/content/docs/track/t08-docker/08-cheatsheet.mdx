@@ -1,0 +1,226 @@
+---
+title: "Шпаргалка модуля і підсумкова практика"
+description: "Зведена шпаргалка по Docker і Compose, топ типових помилок і наскрізна задача: тестовий стенд «API + БД + тести» з нуля."
+sidebar:
+  order: 8
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Playwright в Docker](/track/t08-docker/07-playwright-docker/) і всі попередні уроки модуля.
+> **Час:** ≈ 3 год
+
+## Шпаргалка модуля
+
+### Контейнери й образи — [урок 01](/track/t08-docker/01-containers-concepts/)
+
+| Задача | Команда |
+|---|---|
+| Разовий запуск | `docker run --rm node:24-slim node --version` |
+| Сервіс у фоні | `docker run -d --name web -p 8080:80 nginx:1.27` |
+| Логи / shell | `docker logs -f web` · `docker exec -it web sh` |
+| Зупинити / видалити | `docker stop web` · `docker rm -f web` |
+| Образи / прибирання | `docker images` · `docker image prune` · `docker system df` |
+
+Образ = незмінний шаблон із шарів; контейнер = його екземпляр із тонким шаром запису. Контейнер ділить ядро з хостом (на відміну від VM).
+
+### Dockerfile — [урок 02](/track/t08-docker/02-dockerfile/)
+
+| Задача | Як |
+|---|---|
+| Кеш залежностей | `COPY package*.json ./` → `RUN npm ci` → лише потім `COPY . .` |
+| Малий фінальний образ | multi-stage: `FROM ... AS build` + `COPY --from=build` |
+| Не від root | `USER node` |
+| Коректна зупинка | `CMD ["node", "dist/main.js"]` + `app.enableShutdownHooks()` |
+| Не копіювати зайве | `.dockerignore` (`node_modules`, `.env`, `.git`) |
+| Збірка до етапу | `docker build --target build -t api:build apps/api` |
+
+### Volumes і мережі — [урок 03](/track/t08-docker/03-volumes-networks/)
+
+| Задача | Як |
+|---|---|
+| Дані БД, що живуть | named volume: `-v pgdata:/var/lib/postgresql/data` |
+| Звіти на хост | bind mount: `-v "$(pwd)/out:/out"` |
+| БД, що щоразу чиста | `--tmpfs` або контейнер без volume |
+| Сусід за іменем | спільна user-defined мережа, хост = ім'я сервісу |
+| Порти | `-p ХОСТ:КОНТЕЙНЕР` лише для доступу з хоста |
+
+### Compose — [урок 04](/track/t08-docker/04-compose/)
+
+| Задача | Команда |
+|---|---|
+| Підняти / з перезбіркою | `docker compose up -d` · `up -d --build` |
+| Логи / статус | `docker compose logs -f api` · `docker compose ps` |
+| Команда в запущеному / одноразова | `exec` · `run --rm` |
+| Прибрати (з даними) | `docker compose down -v` |
+| Змінні | `${VAR:-default}` · `${VAR:?msg}` · `.env` + `.env.example` |
+| Перевірити файл | `docker compose config` |
+
+### Стек із тестами — [урок 05](/track/t08-docker/05-app-db-tests-compose/)
+
+Ланцюжок `db (healthy)` → `migrate (completed)` → `api (healthy)` → `tests`. Повний прогін:
+
+```sh
+docker compose up --build --abort-on-container-exit --exit-code-from tests
+```
+
+Код виходу сервісу `tests` стає кодом виходу команди; прибирання (`down -v`) виконується завжди — через `scripts/test-docker.ts`.
+
+### Healthcheck, profiles, override — [урок 06](/track/t08-docker/06-healthchecks-profiles/)
+
+| Задача | Як |
+|---|---|
+| Готовність БД | `pg_isready` у `healthcheck` |
+| Чекати готовності / завершення | `condition: service_healthy` / `service_completed_successfully` |
+| Опційні сервіси | `profiles: ["test"]` + `docker compose --profile test up` |
+| Dev-налаштування | `docker-compose.override.yml` (підхоплюється автоматично) |
+| CI без override | `docker compose -f docker-compose.yml ...` |
+
+### Playwright в Docker — [урок 07](/track/t08-docker/07-playwright-docker/)
+
+| Задача | Як |
+|---|---|
+| Образ | `mcr.microsoft.com/playwright:v<версія>-noble`, версія = версія `@playwright/test` |
+| Стабільність | `init: true`, `ipc: host` |
+| Артефакти | `trace: 'retain-on-failure'`, bind mount `test-results` |
+| Скріншот-еталони | генерувати лише в контейнері |
+
+## Типові помилки модуля
+
+1. **Тег `latest` у тестовій інфраструктурі** → середовище «пливе». Фіксуй версії (`postgres:17`, `node:24-slim`, образ Playwright).
+2. **`COPY . .` перед установкою залежностей і відсутній `.dockerignore`** → повільна збірка, `.env` і `node_modules` у образі.
+3. **`localhost` у `DATABASE_URL`/`BASE_URL` усередині контейнера** → `ECONNREFUSED`. Використовуй ім'я сервісу й внутрішній порт.
+4. **`depends_on` без `condition` і `sleep` замість healthcheck** → гонки при старті, флейки в CI.
+5. **Втрачений код виходу** (немає `--exit-code-from`) → CI зелений при червоних тестах.
+6. **Секрети в образі, `ENV` чи git** → витік; шари незмінні. Секрети — під час запуску, `.env` у `.gitignore`.
+7. **Контейнер працює від root, `CMD` у shell-формі** → небезпечно й некоректна зупинка.
+8. **Версія образу Playwright ≠ версії `@playwright/test`** → `Executable doesn't exist`.
+9. **Еталони скріншотів з хоста** → падіння в CI через різницю рендерингу.
+10. **Не прибрали стенд після прогону** (`down -v`) → залишки даних, зайняті порти, нестабільні наступні запуски.
+
+## Підсумкова практика
+
+Наскрізна задача: **з порожньої теки отримати стенд, що піднімається й перевіряється однією командою, і довести, що він відтворюваний.**
+
+🟡 **Частина 1. Чистий старт.**
+В окремій тимчасовій теці виконай `git clone` свого портфоліо (або `git worktree`) — без `node_modules` і жодних локальних файлів.
+Скопіюй `.env.example` у `.env`, виконай `npm ci` і `npm run test:docker`.
+*Критерій готовності:* команда проходить з нуля без жодних ручних кроків, крім створення `.env`; код виходу 0; після прогону
+`docker ps -a` і `docker volume ls` не містять залишків стенду; HTML-звіт є у `playwright-report/`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що в репозиторії має бути, щоб «чужа» машина змогла це повторити?
+2. README: розділ «Запуск через Docker» (див. «Міні-завдання для портфоліо»).
+3. Фрагмент: `cp .env.example .env && npm ci && npm run test:docker`.
+
+</details>
+
+🟡 **Частина 2. Падіння видно.**
+Навмисно зламай одну перевірку в API-тесті. Запусти `npm run test:docker` і переконайся, що код виходу ненульовий, звіт показує
+падіння, а стенд після прогону прибраний.
+*Критерій готовності:* усі три ознаки підтверджені; відновлення тесту повертає 0.
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки береться код виходу `docker compose up` і чому він залежить від `--exit-code-from`?
+2. Урок 05: розділ про код виходу.
+3. Фрагмент: `npm run test:docker; echo $?` (на Windows у cmd: `echo %errorlevel%`).
+
+</details>
+
+🔴 **Частина 3. Стійкість до гонок і «брудних» запусків.**
+(а) Запусти стенд 10 разів поспіль у циклі (скрипт на Node або shell) і збери статистику: скільки пройшло, скільки впало, середній час.
+(б) Підніми стенд двічі паралельно під різними іменами проєкту (`-p`), без конфліктів портів.
+(в) Штучно сповільни старт API (як у вправі уроку 06) і перевір, що стенд все одно стабільний завдяки healthcheck.
+*Критерій готовності:* 10/10 успішних прогонів у нотатках зі статистикою; два паралельних стенди не заважають одне одному; опис, що саме
+робить стенд стійким до повільного старту.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які речі в стенді можуть конфліктувати при двох копіях: порти, імена контейнерів, volumes?
+2. Урок 04: ім'я проєкту; урок 06: `start_period`.
+3. Фрагмент: `docker compose -p run-a ...` і `docker compose -p run-b ...`.
+
+</details>
+
+🔴 **Частина 4. Профілі й override.**
+Додай профіль `tools` (Adminer) і `docker-compose.override.yml` з портами для розробки. Перевір, що CI-команда їх не підхоплює.
+*Критерій готовності:* `docker compose -f docker-compose.yml config` не містить `ports` і `adminer`; локальний `docker compose --profile tools up -d`
+відкриває Adminer.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що вимикає автоматичний пошук override-файлу?
+2. Урок 06: правила merge та `config`.
+3. Фрагмент: `docker compose -f docker-compose.yml --profile test config`.
+
+</details>
+
+## Чекліст: що я маю вміти після модуля
+
+- [ ] Пояснюю різницю між образом і контейнером, контейнером і VM.
+- [ ] Пишу Dockerfile для Node-застосунку з multi-stage і розумію кеш шарів (порядок інструкцій, `.dockerignore`).
+- [ ] Зменшую образ і запускаю контейнер не від root із коректною обробкою сигналів.
+- [ ] Розрізняю named volume, bind mount і `tmpfs`; знаю, коли який вибрати.
+- [ ] Пояснюю, як контейнери знаходять один одного, і чому `localhost` у контейнері — це він сам.
+- [ ] Описую стенд у `docker-compose.yml`: сервіси, env, залежності, volumes.
+- [ ] Налаштовую healthcheck і `depends_on` з `condition`; не використовую `sleep` для очікування.
+- [ ] Піднімаю API + БД + тести через `docker compose up` і отримую правильний код виходу.
+- [ ] Ділю стенд на profiles і dev/CI-конфіги через override та `-f`.
+- [ ] Запускаю Playwright в офіційному образі, синхронізую версії, виношу звіти й trace на хост.
+- [ ] Пояснюю, чому «працює в мене» не аргумент, і як Docker це лікує.
+- [ ] Діагностую поломку стенду за логами `db`, `migrate`, `api`, `tests` і станом healthcheck.
+
+## Міні-завдання для портфоліо
+
+Мета: **`Dockerfile`, `docker-compose.yml` (api + postgres + tests) і команда `npm run test:docker`** у портфоліо-репозиторії.
+
+1. `apps/api/Dockerfile` — multi-stage, non-root, exec-form `CMD`; поруч `.dockerignore`.
+2. `Dockerfile.tests` у корені на офіційному образі Playwright, версія — через `ARG`; кореневий `.dockerignore`.
+3. `docker-compose.yml` із сервісами `db`, `migrate`, `api`, `tests`; healthcheck-и; `depends_on` з `condition`; профіль `test`; `tests` має `init` та `ipc: host`.
+4. `docker-compose.override.yml` для розробки (порти), `.env.example` (без секретів), `.env` — у `.gitignore`.
+5. `scripts/test-docker.ts` + `"test:docker": "node scripts/test-docker.ts"` у `package.json`: версія Playwright з `package.json`, код виходу тестів, завжди `down -v`.
+6. У `README.md` англійською розділ «Run with Docker»: передумови, `cp .env.example .env`, `npm run test:docker`, де лежить звіт.
+7. `docs/docker-notes.md`: твої таблиці з уроків і ADR-запис (кілька речень у `docs/adr/`): «чому тестовий стенд у Compose, а БД на tmpfs».
+8. Фінальна перевірка: чистий `git clone` → `npm ci` → `npm run test:docker` проходить.
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як Docker вирішує проблему «працює в мене»?** Образ упаковує застосунок разом з оточенням; той самий образ запускається локально, у CI й у колеги.
+2. **Опиши, як ти контейнеризував би NestJS-API.** Multi-stage Dockerfile, кеш залежностей, `.dockerignore`, non-root, exec-форма `CMD`, конфіг через env.
+3. **Як побудувати тестовий стенд «API + БД + тести»?** Compose: `db` з healthcheck, одноразова міграція, `api` з healthcheck, `tests`; `--exit-code-from`, `down -v`.
+4. **Як усунути флейки при старті сервісів?** Healthcheck і `depends_on` з `service_healthy`/`service_completed_successfully` замість `sleep`.
+5. **Як керувати відмінностями dev і CI?** Базовий файл, override для dev, явний `-f` у CI, profiles для опційних сервісів.
+6. **Як запускати Playwright в Docker стабільно?** Офіційний образ тієї самої версії, `init`, `ipc: host`, артефакти на хост, еталони скріншотів у контейнері.
+7. **Як зберегти/не зберегти дані між прогонами і чому це важливо для тестів?** Volume для даних, що мають жити; без volume/`tmpfs` для одноразових; тести самі готують дані.
+8. **Питання з пасткою:** «`docker compose up` повернув 0 — тести пройшли?» Без `--exit-code-from` це нічого не доводить.
+9. **Питання з пасткою:** «У нас секрет у Dockerfile, але ми його видаляємо наступною інструкцією». Він лишається в шарі образу; секрети передають під час запуску.
+10. **Питання з пасткою:** «Контейнер `healthy`, а тести падають з 500 — де шукати?» Healthcheck легкий; перевір логи `api`, наявність міграцій, зв'язок з БД.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How does Docker address "it works on my machine"?** The image packages the app with its environment; the same image runs on a laptop, in CI and on a colleague's machine.
+2. **How would you containerize a NestJS API?** A multi-stage Dockerfile with dependency caching, a `.dockerignore`, a non-root user, exec-form `CMD` and configuration through environment variables.
+3. **How do you build an "API + DB + tests" environment?** Compose with a database healthcheck, a one-shot migration service, an API with a healthcheck and a tests service; use `--exit-code-from` and `down -v`.
+4. **How do you remove startup flakiness?** Healthchecks and `depends_on` conditions (`service_healthy`, `service_completed_successfully`) instead of sleeps.
+5. **How do you handle differences between local and CI setups?** A base file, an override for local work, explicit `-f` in CI and profiles for optional services.
+6. **How do you run Playwright in Docker reliably?** The official image matching the package version, `init`, `ipc: host`, artifacts mounted to the host, and screenshot baselines generated in the container.
+7. **How do you decide whether data persists between runs?** Volumes for data that must live; no volume or `tmpfs` for disposable test data; tests create their own data.
+8. **Trap: "`docker compose up` exited with 0, so the tests passed."** Not without `--exit-code-from`.
+9. **Trap: "We delete the secret in a later Dockerfile instruction, so the image is clean."** The secret remains in an earlier layer; pass secrets at runtime.
+10. **Trap: "The container is healthy but tests get 500s; where do you look?"** The probe is shallow; check API logs, whether migrations ran and the database connection.
+
+</TabItem>
+</Tabs>
+
+<LessonProgress module="t08-docker" lesson="08-cheatsheet" />

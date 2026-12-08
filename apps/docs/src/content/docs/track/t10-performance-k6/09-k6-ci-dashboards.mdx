@@ -1,0 +1,367 @@
+---
+title: "k6 у CI і дашборди (Grafana)"
+description: "Після уроку ти запускаєш k6 у GitHub Actions (smoke у PR, load уночі), зберігаєш звіти й розумієш, як побачити результати на дашборді."
+sidebar:
+  order: 9
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Аналіз вузьких місць](/track/t10-performance-k6/08-bottleneck-analysis/) · [Тригери й матриці](/track/t09-github-actions/02-triggers-matrix/) · [Сервіси в CI](/track/t09-github-actions/05-services-ci/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+**Приклад 1.** Performance-тест, який запускають «коли згадають», не існує. Через місяць хтось додав синхронний
+цикл у обробник, і p95 виріс утричі. Якщо smoke із порогами крутиться в кожному PR, регресію ловлять у тому ж PR, а не в проді.
+
+**Приклад 2.** Нічний load упав. Без артефактів ти бачиш лише «exit code 99». З збереженим звітом (JSON/HTML) і
+графіком p95 по часу ти за хвилину бачиш, на якій хвилині й після якого коміту все зламалось.
+
+**Приклад 3.** Менеджер питає: «Чи стало краще за квартал?» Одиничні цифри з консолі не відповідають. Дашборд із
+історією прогонів — відповідає.
+
+## Концепція
+
+### Що саме запускаємо і де
+
+Навантажувальні тести дорогі й шумні, тому їх розділяють за призначенням (пам'ятаєш патерни з уроку 7):
+
+| Тест | Коли | Тривалість | Пороги | Що блокує |
+|---|---|---|---|---|
+| **Smoke** | кожен PR | десятки секунд | м'які (помилки, грубий p95) | merge, якщо зламано |
+| **Load** | за розкладом (нічний) | 10-30 хв | жорсткі | нічого, але сповіщення про падіння |
+| **Stress/Soak** | вручну або рідкий розклад | години | аналіз | нічого |
+
+Не ганяй важкі тести в кожному PR: вони повільні й їх шум зіпсує довіру до пайплайну.
+
+### Код виходу як quality gate
+
+k6 повертає ненульовий код виходу, якщо поріг провалено (урок 4). CI-крок упаде, пайплайн стане червоним, а
+через [quality gates](/track/t09-github-actions/09-quality-gates/) це може блокувати merge. Тобі не потрібно нічого «парсити»: пороги
+в скрипті й є контрактом.
+
+### Smoke у Pull Request
+
+Схема workflow (імена дій і версії **перевір в актуальній документації**; нижче загальний вигляд):
+
+```yaml
+name: perf-smoke
+
+on:
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Start the stack (API + PostgreSQL)
+        run: docker compose up -d --build --wait
+
+      - name: Run k6 smoke
+        run: k6 run -e PROFILE=smoke -e BASE_URL=http://localhost:3000 perf/user-journey.js
+        env:
+          USER_EMAIL: ${{ secrets.PERF_USER_EMAIL }}
+          USER_PASSWORD: ${{ secrets.PERF_USER_PASSWORD }}
+
+      - name: Show API logs on failure
+        if: failure()
+        run: docker compose logs api
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
+```
+
+Що важливо:
+
+- **Піднімаємо власне середовище** в самому job через Docker Compose (`--wait` чекає, поки healthchecks позеленіють:
+  див. [Сервіси в CI](/track/t09-github-actions/05-services-ci/)). Ціль — `localhost` раннера, ніколи не продакшен.
+- **Секрети** — тільки через `secrets`/змінні середовища (урок про [секрети й environments](/track/t09-github-actions/04-secrets-environments/)). Для навчального користувача
+  в тестовій БД це можуть бути сід-дані зі `docker compose`.
+- **`if: failure()` / `if: always()`** — діагностика й прибирання навіть при падінні.
+- Установити k6 можна по-різному: офіційною дією (`grafana/setup-k6-action`), пакетним менеджером або запуском Docker-образу
+  `grafana/k6`. Вибери й дотримуйся актуальних інструкцій у документації «k6 у CI».
+
+### Load за розкладом
+
+```yaml
+name: perf-nightly
+
+on:
+  schedule:
+    - cron: '0 2 * * *'   # щодня о 02:00 UTC
+  workflow_dispatch:       # + запуск вручну
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: grafana/setup-k6-action@v1
+      - run: docker compose up -d --build --wait
+      - name: Run k6 load
+        run: k6 run -e PROFILE=load -e BASE_URL=http://localhost:3000 perf/user-journey.js
+        env:
+          USER_EMAIL: ${{ secrets.PERF_USER_EMAIL }}
+          USER_PASSWORD: ${{ secrets.PERF_USER_PASSWORD }}
+      - name: Upload k6 results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-results
+          path: perf/results/
+      - if: always()
+        run: docker compose down -v
+```
+
+`schedule` працює лише для workflow в **default-гілці** і за UTC; `workflow_dispatch` дозволяє запустити вручну. `timeout-minutes` захищає від
+«завислого» прогону. Сповіщення про падіння нічного прогону — тема [окремого уроку](/track/t09-github-actions/07-schedule-notifications/).
+
+### Артефакти: звіти, які переживають прогін
+
+Консольний вивід зникає з логами. Збережи **файли**:
+
+- `handleSummary` пише `perf/results/summary.json` (урок 6).
+- **Web dashboard** (вбудований в k6 у нових версіях): змінні середовища `K6_WEB_DASHBOARD=true` і
+  `K6_WEB_DASHBOARD_EXPORT=perf/results/report.html` дають живу сторінку під час прогону й HTML-звіт після. Перевір актуальність у документації
+  «Web dashboard» для твоєї версії.
+
+```
+K6_WEB_DASHBOARD=true K6_WEB_DASHBOARD_EXPORT=perf/results/report.html k6 run perf/user-journey.js
+```
+
+(У PowerShell змінну задають окремою командою, наприклад `$env:K6_WEB_DASHBOARD="true"`; у CI на Linux-раннері зручніше блок `env:`.)
+
+Папку `perf/results/` додай у `.gitignore`: результати не місце для git, їх зберігає CI як артефакти.
+
+### Шум спільних раннерів
+
+Безкоштовні хостингові раннери — це спільні віртуальні машини з нестабільною продуктивністю. Абсолютні числа (наприклад, p95 =
+180 мс) там плавають. Наслідки:
+
+- Пороги в CI роби **з запасом** і не очікуй мікросекундної точності.
+- Для порівнянь важливіший **тренд** на однакових умовах, ніж одна цифра.
+- Для серйозних вимірювань потрібен окремий стабільний стенд (self-hosted раннер або виділена машина). Для портфоліо достатньо
+  описати це обмеження у звіті; це свідчить про зрілість, а не слабкість.
+
+### Дашборди: куди дивитись на історію
+
+Консольне зведення — це знімок. Щоб бачити **динаміку**, метрики надсилають у сховище й малюють у Grafana:
+
+```
+k6 ──(--out ...)──▶ сховище метрик (Prometheus / InfluxDB / ...) ──▶ Grafana (панелі)
+```
+
+- k6 підтримує кілька **outputs** (прапорець `--out`): JSON, CSV, InfluxDB, Prometheus remote write та інші. Назви й
+  параметри окремих outputs змінюються між версіями, тому **звіряйся з розділом «Results output» в документації**.
+- У Grafana будують панелі: p95 по часу, RPS, error rate, VU. Для k6 існують готові дашборди; їх шукають у каталозі Grafana
+  (grafana.com/grafana/dashboards) за назвою k6.
+- Пізніше, в уроці про [метрики Prometheus і Grafana](/track/t12-architecture/06-metrics/), та сама ідея застосується до метрик самого застосунку.
+  Поєднання «метрики k6 + метрики API на одному графіку» — найсильніший інструмент аналізу вузьких місць.
+
+Мінімальний «локальний стек для навчання»: Docker Compose з Grafana + сховищем метрик, k6 пише туди з `--out`. Точні образи, порти й
+конфіг бери з офіційних прикладів k6/Grafana, не з пам'яті.
+
+<Aside type="note" title="Grafana Cloud k6">
+Grafana Labs також пропонує хмарний сервіс для k6 з безкоштовним рівнем. Він необов'язковий для цього модуля: усе вчиться з локальним k6.
+Якщо захочеш спробувати, умови безкоштовного рівня перевір на сайті, вони змінюються.
+</Aside>
+
+### Порівняння «до/після» у CI
+
+Просте, але ефективне: зберігай `summary.json` попереднього прогону основної гілки як артефакт і порівнюй p95 із поточним. Для
+серйозніших випадків використовують спеціальні інструменти трендів. На рівні навчання достатньо: нічний прогін на `main` +
+артефакт + порогові значення з baseline.
+
+## Типові помилки
+
+1. **Запускати великий load у кожному PR.**
+   Чому: повільно й шумно, команда почне ігнорувати червоне. Як правильно: smoke у PR, load за розкладом.
+2. **Націлювати CI на загальнодоступне/продакшен середовище.**
+   Чому: ти створюєш реальне навантаження на живу систему. Як правильно: піднімай ізольований стенд у job (Compose) або виділене тестове середовище.
+3. **Занадто жорсткі пороги на спільних раннерах.**
+   Чому: шум дає флейкові падіння. Як правильно: запас від baseline, повторні вимірювання, тренд замість однієї цифри.
+4. **Не зберігати артефакти.**
+   Чому: після падіння немає даних для розслідування. Як правильно: `upload-artifact` з `if: always()`.
+5. **Секрети в коді workflow.**
+   Чому: вони потраплять у публічну історію. Як правильно: `secrets` і `env`.
+6. **Не чекати готовності стенду (`docker compose up` без `--wait`).**
+   Чому: k6 стартує, коли API ще піднімається, і smoke падає «нізвідки». Як правильно: healthchecks і `--wait` або крок очікування.
+
+## Документація та ресурси
+
+1. [k6: Running in CI (GitHub Actions)](https://grafana.com/docs/k6/latest/misc/integrations/) — інтеграції з CI-системами; знайди сторінку для GitHub Actions за назвою, якщо адреса змінилась.
+2. [grafana/setup-k6-action](https://github.com/grafana/setup-k6-action) — офіційна дія встановлення k6: читай README для актуальної версії.
+3. [k6: Results output](https://grafana.com/docs/k6/latest/results-output/) — end-of-test summary, web dashboard, outputs у сховища.
+4. [GitHub Docs: Workflow syntax](https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions) — `schedule`, `workflow_dispatch`, `timeout-minutes`, `if`.
+5. [Grafana: Dashboards](https://grafana.com/docs/grafana/latest/dashboards/) — основи панелей і джерел даних.
+
+## Практика
+
+### 🟢 Розминка: локальний HTML-звіт
+
+Згенеруй HTML-звіт web dashboard локально.
+
+**Критерій готовності:** файл `perf/results/report.html` відкривається в браузері й показує графіки p95/RPS; `perf/results/` у `.gitignore`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які змінні середовища вмикають dashboard і експорт?
+2. Розділ «Web dashboard» в документації k6.
+3. На Windows у PowerShell: `$env:K6_WEB_DASHBOARD="true"` перед командою запуску.
+
+</details>
+
+### 🟡 Основне: smoke у PR
+
+Створи `.github/workflows/perf-smoke.yml`: піднімає Compose-стенд, ставить k6, запускає smoke, показує логи API при падінні, зупиняє стенд.
+
+**Критерій готовності:** у тестовому PR job зелений; після навмисного зламаного порога (наприклад, `p(95)<1`) job червоний; після виправлення знову зелений.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як переконатись, що API готовий до початку тесту?
+2. Урок про [сервіси в CI](/track/t09-github-actions/05-services-ci/).
+3. Обидва кроки очищення мають `if: always()`.
+
+</details>
+
+### 🟡 Нічний load з артефактами
+
+Створи `perf-nightly.yml` із `schedule` і `workflow_dispatch`. Збережи `summary.json` та HTML-звіт як артефакти.
+
+**Критерій готовності:** запуск через `workflow_dispatch` завершується; в Actions можна завантажити артефакт `k6-results` і відкрити звіт.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому артефакти вантажимо з `if: always()`?
+2. Документація `actions/upload-artifact`.
+3. `path: perf/results/`.
+
+</details>
+
+### 🔴 Виклик: дашборд із k6 і метрик API
+
+Підніми локально Grafana та сховище метрик (за офіційним прикладом), відправ туди метрики k6 і побудуй панель p95 по часу. Знайди на графіку момент, коли
+ти ввімкнув stress.
+
+**Критерій готовності:** скриншот панелі в `docs/` (без секретів) з підписом, на якій хвилині почався stress; `docker-compose.perf.yml` або інструкція запуску в README.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який output k6 відповідає твоєму сховищу?
+2. Розділ Results output й офіційні приклади «k6 + Grafana».
+3. Якщо повна настройка надто важка, зроби хоча б дашборд з `--out json` + скрипт, що будує графік; але задокументуй обмеження.
+
+</details>
+
+### У портфоліо
+
+- `.github/workflows/perf-smoke.yml` (PR) і `.github/workflows/perf-nightly.yml` (розклад).
+- Бейдж або посилання на останній нічний прогін у README; скриншот дашборда (за наявності) у `docs/`.
+
+## Самоперевірка
+
+<details>
+<summary>Як k6 «ламає» CI?</summary>
+
+Через ненульовий код виходу при провалених порогах; крок падає, пайплайн червоний.
+
+</details>
+
+<details>
+<summary>Чому smoke у PR, а load уночі?</summary>
+
+Smoke короткий і дешевий, load повільний і шумний; щоб не гальмувати розробку й не плодити флейки.
+
+</details>
+
+<details>
+<summary>Навіщо `docker compose up --wait`?</summary>
+
+Щоб дочекатись готовності сервісів (healthchecks) до запуску тесту.
+
+</details>
+
+<details>
+<summary>Чому на спільних раннерах абсолютні цифри ненадійні?</summary>
+
+Раннери розділяють ресурси з іншими, продуктивність плаває; важливіший тренд і запас у порогах.
+
+</details>
+
+<details>
+<summary>Як зберегти звіти після прогону?</summary>
+
+`handleSummary`/web dashboard експорт у файл і `actions/upload-artifact` з `if: always()`.
+
+</details>
+
+<details>
+<summary>Для чого Grafana в зв'язці з k6?</summary>
+
+Для історії й динаміки метрик (p95, RPS, помилки по часу) замість одиничного знімка в консолі.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як інтегрувати k6 у CI?** Встановити k6, підняти стенд, запустити скрипт із порогами; провал порога дає ненульовий код і ламає крок.
+2. **Що запускати в PR, а що за розкладом?** Smoke у PR, load/stress/soak за розкладом або вручну.
+3. **Як зберігати результати?** Артефакти (JSON/HTML), дашборди зі сховищем метрик.
+4. **Як боротися з шумом у CI?** Запас у порогах, повтори, порівняння з baseline, стабільний стенд для серйозних вимірювань.
+5. **Що ти не запускатимеш навантаження на?** Продакшен і чужі системи.
+6. **Як візуалізувати історію прогонів?** k6 `--out` у сховище (Prometheus/Influx) і панелі Grafana.
+7. **Пастка:** «Тест зелений у CI, отже продуктивність у нормі.» Тест перевіряє лише те, що в порогах, на конкретному стенді з шумом.
+8. **Пастка:** «Поставимо load у кожен PR для надійності.» Це сповільнить розробку й породить флейки; розділяй за призначенням.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you integrate k6 into CI?** Install k6, bring up the stack, run a script with thresholds; a failed threshold gives a non-zero exit code and fails the step.
+2. **What runs on a PR and what runs on a schedule?** Smoke on PRs; load, stress and soak on a schedule or manually.
+3. **How do you keep results?** Artifacts (JSON/HTML) and dashboards backed by a metrics store.
+4. **How do you deal with CI noise?** Headroom in thresholds, repeats, baseline comparison, and a stable environment for serious measurements.
+5. **What must you never aim load at?** Production and other people's systems.
+6. **How do you visualise run history?** k6 `--out` into a store (Prometheus/Influx) and Grafana panels.
+7. **Trap: "The CI test is green, so performance is fine."** It only checks what the thresholds cover, on one noisy environment.
+8. **Trap: "Let's run the load test on every PR to be safe."** It slows development and creates flakiness; separate by purpose.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Встановити k6 у CI | офіційна дія | `uses: grafana/setup-k6-action@v1` |
+| Підняти стенд | Compose | `docker compose up -d --build --wait` |
+| Запустити | `k6 run` | `k6 run -e PROFILE=smoke perf/user-journey.js` |
+| Розклад | `schedule` + `workflow_dispatch` | `cron: '0 2 * * *'` |
+| Зберегти звіти | артефакти | `actions/upload-artifact` з `if: always()` |
+| HTML-звіт | web dashboard | `K6_WEB_DASHBOARD_EXPORT=...` |
+| Історія | `--out` + Grafana | див. Results output |
+| Логи при падінні | умова кроку | `if: failure()` |
+
+Золоті правила:
+
+1. Smoke у PR, load за розкладом; ціль завжди ізольований стенд.
+2. Завжди зберігай артефакти (`if: always()`), інакше нема що розслідувати.
+3. Не вір абсолютним цифрам із шумного раннера: дивись тренд і тримай запас у порогах.
+
+<LessonProgress module="t10-performance-k6" lesson="09-k6-ci-dashboards" />

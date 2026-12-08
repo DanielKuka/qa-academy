@@ -1,0 +1,394 @@
+---
+title: "Основи: workflow, jobs, steps, runners, події"
+description: "Ти напишеш перший workflow, який на кожен push і pull request ставить залежності й запускає тести, і прочитаєш його лог."
+sidebar:
+  order: 1
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Шпаргалка модуля Docker](/track/t08-docker/08-cheatsheet/) · [Pull request на GitHub](/modules/10-git-teamwork/) · [Що таке CI/CD](/modules/11-ci-cd/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Типова історія: у команді є сотня автотестів. Їх запускають «коли згадають» на ноутбуці одного інженера.
+У четвер хтось зливає зміну, яка ламає логін, і про це дізнаються в п'ятницю від клієнта. Тести були —
+але ніхто не змусив їх запуститися.
+
+Друга історія: «у мене проходить». Тест зелений на твоїй машині з Node однієї версії й із даними, що
+лишились із учора. У чистому середовищі він червоний. **CI (continuous integration)** — це чисте
+середовище, яке будується з нуля на кожну зміну й не вірить на слово нікому.
+
+GitHub Actions — вбудований у GitHub механізм автоматизації. Для тебе як SDET це місце, де тести
+перетворюються з «скрипта на ноуті» на **обов'язкову перевірку якості**.
+
+## Концепція
+
+### Чотири слова, на яких тримається все
+
+| Термін | Що це | Аналогія |
+|---|---|---|
+| **workflow** | YAML-файл у `.github/workflows/`, один автоматизований процес | рецепт |
+| **event** (подія) | те, що запускає workflow: push, pull request, розклад, кнопка | дзвінок у двері |
+| **job** | набір кроків, що виконується на одному **runner** | кухар на своїй кухні |
+| **step** | один крок: або команда shell (`run`), або готова action (`uses`) | рядок рецепта |
+
+**Runner** — це віртуальна машина, яку GitHub піднімає на час job-а й знищує після. Чиста щоразу:
+жодних файлів і змінних з минулого запуску. Для більшості задач вистачає `ubuntu-latest`.
+
+```text
+подія (push) ──► workflow ──► job A ──► step 1, step 2, step 3
+                         └──► job B ──► step 1, step 2
+```
+
+Jobs за замовчуванням виконуються **паралельно й на різних машинах**. Steps усередині job-а —
+**послідовно й на одній машині** (спільна файлова система).
+
+### Найменший робочий workflow
+
+Створи файл `.github/workflows/hello.yml`:
+
+```yaml
+name: Hello
+
+on: push
+
+jobs:
+  greet:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Привіт із CI"
+      - run: node --version
+```
+
+Закоміть і запуште. У репозиторії на GitHub відкрий вкладку **Actions** — побачиш запуск. Що тут є:
+
+- `name` — як workflow називається в інтерфейсі (необов'язково, але зручно);
+- `on` — подія, яка його запускає;
+- `jobs.greet` — job з довільним ім'ям-ідентифікатором;
+- `runs-on` — на якому runner-і виконувати;
+- `steps` — список кроків, кожен `-` — окремий крок.
+
+<Aside type="caution" title="YAML чутливий до відступів">
+Відступи — це 2 пробіли, **ніколи табуляція**. Один зайвий пробіл змінює структуру. Якщо workflow не
+з'явився у вкладці Actions або там червона помилка синтаксису — спершу перевір відступи.
+</Aside>
+
+### `run` і `uses`: два види кроків
+
+```yaml
+steps:
+  - uses: actions/checkout@v7     # готова action: клонує репозиторій на runner
+  - run: npm ci                   # звичайна команда shell
+```
+
+**Action** — це перевикористовуваний пакет логіки, який хтось написав (GitHub, спільнота, ти сам).
+Приклад: `actions/checkout` клонує код. Без нього на чистому runner-і **немає твого коду** — це
+перша помилка всіх новачків.
+
+Запис `owner/repo@ref` означає «візьми action з цього репозиторію на цій версії».
+
+<Aside type="note" title="Про номери версій">
+Версії actions (`checkout`, `setup-node` та інші) у прикладах цього модуля **ілюстративні**: вони
+змінюються. Актуальний мажор дивись на сторінці action у GitHub Marketplace або в її README, а
+робочий приклад — у `.github/workflows/ci.yml` цього репозиторію. Закріплюй мажорну версію
+(`@v7`), а не `@main`: зміни в чужій гілці не повинні несподівано ламати твій пайплайн.
+</Aside>
+
+### Реальний мінімум для тестів на Node
+
+```yaml
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci
+      - run: npm test
+```
+
+Розберімо кожен рядок, бо це шаблон на 80% твоїх майбутніх workflow:
+
+1. `checkout` — отримали код.
+2. `setup-node` — поставили потрібну версію Node. `node-version-file: .nvmrc` бере версію з файлу в
+   репозиторії, тож CI і ноутбук не розходяться. `cache: npm` кешує завантажені пакунки (детально — в уроці про кеш).
+3. `npm ci` — чиста установка строго за `package-lock.json`. Швидша й відтворюваніша за `npm install`.
+4. `npm test` — сам прогін. **Якщо команда завершилась з кодом, відмінним від 0, крок червоний, і весь job зупиняється.**
+
+Саме код виходу — єдиний «контракт» між тестовим раннером і CI. Тому раннер має повертати ненульовий код
+при падінні тестів (Playwright, Vitest, Jest це роблять).
+
+### Події (`on`): коли запускати
+
+```yaml
+on:
+  push:
+    branches: [main]      # push лише в main
+  pull_request:           # PR у будь-яку гілку
+  workflow_dispatch:      # кнопка «Run workflow» вручну
+```
+
+Три найкорисніші для початку. Решту (фільтри за шляхами, розклад) розберемо в наступному уроці.
+`workflow_dispatch` додавай майже завжди: це спосіб перезапустити пайплайн без фіктивного коміту.
+
+### Контексти й вирази: `${{ ... }}`
+
+Усередині YAML можна підставляти значення на льоту:
+
+```yaml
+- run: echo "Гілка ${{ github.ref_name }}, подія ${{ github.event_name }}"
+```
+
+`github`, `env`, `secrets`, `vars`, `steps`, `needs`, `matrix` — це **контексти** (набори даних).
+Вираз `${{ ... }}` обчислюється GitHub-ом **до** запуску команди, тож у shell приходить уже готовий текст.
+
+### Змінні середовища
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:                       # на рівні job: бачать усі кроки
+      BASE_URL: http://localhost:3000
+    steps:
+      - run: echo "$BASE_URL"
+      - run: npm test
+        env:                   # на рівні кроку: лише цей крок
+          CI: 'true'
+```
+
+`env` можна задати на трьох рівнях: workflow, job, step. Вужчий перекриває ширший. До речі, змінна
+`CI=true` у runner-ах GitHub уже виставлена — багато інструментів (зокрема Playwright) за нею
+перемикають поведінку.
+
+### Кілька jobs і залежності
+
+```yaml
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo "перевірка стилю"
+
+  test:
+    needs: lint                # чекати, поки lint завершиться успішно
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo "тести"
+```
+
+Без `needs` обидва jobs стартують одночасно. З `needs` — другий чекає на перший і **пропускається**,
+якщо перший упав. Зверни увагу: кожен job знову робить `checkout` — машини різні, спільних файлів немає.
+
+### Як читати лог запуску
+
+У вкладці Actions: запуск → job → розгорни крок. Червоний хрестик — місце падіння; перші рядки
+помилки зазвичай нижче за хрестик. Три швидкі корисні речі: кнопка **Re-run failed jobs**, перемикач
+**Show timestamps** і завантаження повного логу. Якщо крок падає лише в CI — відтвори його локально
+тими самими командами (`npm ci`, а не `npm install`) і тією ж версією Node.
+
+### Приклад з реального репозиторію
+
+Відкрий `.github/workflows/ci.yml` цього репозиторію (курс сам перевіряється так само). Знайди в ньому:
+
+- події `push` для `main`, `pull_request`, `workflow_dispatch`;
+- `concurrency` — скасовує застарілі запуски тієї самої гілки (розберемо в уроці 2);
+- `timeout-minutes: 15` — страховка від зависання;
+- `if: failure()` на кроці з артефактом — виконається лише якщо раніше щось упало;
+- другий job `deploy` з `needs: check` — публікація лише після зеленої перевірки;
+- `permissions` у job-і публікації — мінімальні права (тема уроку про секрети).
+
+## Типові помилки
+
+1. **Забули `actions/checkout`** → `npm ci` падає з «package.json not found». Без checkout runner порожній.
+2. **`npm install` замість `npm ci`** → CI може тихо оновити lock-файл і тестувати не ті версії, що в команди.
+   Використовуй `npm ci`.
+3. **Табуляції або зсунутий відступ у YAML** → workflow не запускається чи кроки «з'їхали» в чужий блок.
+   Увімкни в редакторі підсвітку YAML і пробіли замість табів.
+4. **Версія Node «яка є»** → тест проходить у CI, але падає в колеги. Закріпи її через `.nvmrc`
+   (`node-version-file`) або `node-version`.
+5. **Очікування, що файли з одного job-а доступні в іншому** → кожен job на своєму runner-і. Передавати
+   треба через artifacts (урок 3) або outputs.
+6. **Немає `timeout-minutes`** → завислий тест тримає runner до загального ліміту (за замовчуванням — шість годин). Став
+   розумний ліміт на job.
+
+## Документація та ресурси
+
+1. [GitHub Actions: Understanding GitHub Actions](https://docs.github.com/en/actions/learn-github-actions/understanding-github-actions) —
+   офіційний огляд термінів (якщо сторінка переїхала, шукай «Understanding GitHub Actions» на docs.github.com/en/actions).
+2. [GitHub Actions: документація (корінь)](https://docs.github.com/en/actions) — розділи Quickstart, Workflow syntax,
+   Contexts, Expressions.
+3. [Playwright: Setting up CI](https://playwright.dev/docs/ci-intro) — готовий workflow для Playwright; порівняй зі своїм.
+4. [GitHub Marketplace: Actions](https://github.com/marketplace?type=actions) — пошук actions і їхніх актуальних версій.
+
+## Практика
+
+Усе робиш у **портфоліо-репозиторії** ([Портфоліо-проєкт](/track/portfolio/)) або в його теці `playground/`.
+Підставляй команди свого проєкту (`npm test`, `npm run lint` тощо).
+
+### 🟢 Розминка: «Привіт, CI»
+
+Створи `.github/workflows/hello.yml` з прикладу вище (два кроки `run`). Запуш гілку й відкрий вкладку Actions.
+
+**Критерій готовності:** запуск зелений; у логу видно текст «Привіт із CI» і версію Node.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи побачить GitHub файл, якщо він лежить не в `.github/workflows/`?
+2. Розділ «Workflow syntax» → `on`, `jobs.<job_id>.steps`.
+3. Мінімум: `on: push`, `jobs.greet.runs-on: ubuntu-latest`, `steps` з двома елементами `- run: ...`.
+
+</details>
+
+### 🟡 Основне: перевірка на кожен PR
+
+Напиши `.github/workflows/pr-check.yml`: на `pull_request` робить checkout, ставить Node за `.nvmrc`, `npm ci`,
+запускає `npm run lint` і твої швидкі тести. Відкрий тестовий PR.
+
+**Критерій готовності:** у PR внизу з'являється перевірка «Tests/pr-check»; з навмисно зламаним тестом вона червона,
+після виправлення — зелена.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який код виходу має команда, коли тест падає, і що тоді робить крок?
+2. Приклад «Реальний мінімум для тестів на Node» вище, розділ про `setup-node`.
+3. Додай ще один крок після `npm ci`: `- run: npm run lint` — і подивись, у якому порядку вони йдуть у логу.
+
+</details>
+
+### 🟡 Два jobs із залежністю
+
+Розділи workflow на `lint` і `test`, де `test` має `needs: lint`. Зламай lint (зайвий пробіл/неіснуючий імпорт).
+
+**Критерій готовності:** при червоному lint job `test` має статус «skipped», а не «failed».
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи мають jobs спільну файлову систему?
+2. Документація: `jobs.<job_id>.needs`.
+3. Не забудь `checkout` і `npm ci` в **обох** jobs.
+
+</details>
+
+### 🔴 Виклик: прочитай чужий пайплайн
+
+Прочитай `.github/workflows/ci.yml` курсу й письмово (у `docs/ci-notes.md` у портфоліо) поясни своїми словами:
+які в ньому події, jobs, залежності, навіщо `concurrency`, `timeout-minutes`, `if: failure()`. Позначте,
+що б ти змінив для проєкту з API-тестами.
+
+**Критерій готовності:** у нотатці — по одному реченню на кожен ключ верхнього рівня й на кожен крок job-а `check`;
+жодного непоясненого рядка.
+
+### У портфоліо
+
+- `.github/workflows/pr-check.yml` — перша PR-перевірка (checkout, Node за `.nvmrc`, `npm ci`, lint, швидкі тести).
+- Бейдж статусу workflow у `README.md` (в інтерфейсі Actions: меню «...» → «Create status badge»).
+- `docs/ci-notes.md` — нотатки до розбору чужого пайплайна.
+
+## Самоперевірка
+
+<details>
+<summary>Чим job відрізняється від step і де вони виконуються?</summary>
+
+Job — набір кроків на одному runner-і (окрема віртуальна машина). Jobs за замовчуванням паралельні й
+ізольовані. Steps усередині job-а виконуються послідовно на одній машині зі спільною файловою системою.
+</details>
+
+<details>
+<summary>Навіщо `actions/checkout`, якщо workflow лежить у самому репозиторії?</summary>
+
+Runner — чиста машина. Файл workflow GitHub читає сам, але код проєкту на runner не потрапляє, доки
+його не клонує checkout.
+</details>
+
+<details>
+<summary>Що змушує крок вважатися невдалим?</summary>
+
+Ненульовий код виходу команди. Тому тестовий раннер має повертати ненульовий код при падінні тестів.
+</details>
+
+<details>
+<summary>Чим `npm ci` кращий за `npm install` у CI?</summary>
+
+Він ставить точно те, що записано в `package-lock.json`, видаляє `node_modules` перед установкою й падає,
+якщо lock і `package.json` розійшлись. Результат відтворюваний.
+</details>
+
+<details>
+<summary>Що станеться з job-ом, який має `needs`, якщо потрібний job упав?</summary>
+
+Його буде пропущено (`skipped`), якщо в нього немає власної умови `if`, що змінює цю поведінку.
+</details>
+
+<details>
+<summary>Чому не варто посилатися на action через `@main`?</summary>
+
+Гілка може змінитись у будь-який момент і зламати пайплайн або внести небезпечний код. Закріплюй
+мажорну версію або, для максимальної безпеки, SHA коміту.
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+- З чого складається workflow у GitHub Actions? Поясніть workflow, job, step, runner.
+- Чим `run` відрізняється від `uses`?
+- Jobs виконуються паралельно чи послідовно? Як змінити поведінку?
+- Чому на новому runner-і треба робити checkout?
+- Що таке `workflow_dispatch` і коли він корисний?
+- Як зробити, щоб CI і розробник використовували одну версію Node?
+- **З пасткою:** «Job `deploy` залежить від `test` через `needs`. Тест упав, але `deploy` усе одно запустився. Що могло статись?» (Перевірте, чи в `deploy` немає `if: always()` або чи `needs` вказано правильно. Без `if` job пропускається.)
+</TabItem>
+<TabItem label="English">
+- What are the building blocks of a GitHub Actions workflow? Explain workflow, job, step and runner.
+- What is the difference between `run` and `uses`?
+- Do jobs run in parallel or sequentially by default? How do you change that?
+- Why do you need a checkout step on a fresh runner?
+- What is `workflow_dispatch` good for?
+- How do you make sure CI and developers use the same Node version?
+- **Trap:** "`deploy` has `needs: test`. The tests failed but `deploy` ran anyway. What could be going on?" (Look for `if: always()` or a missing/incorrect `needs`. Without a condition, a dependent job is skipped.)
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Запуск на PR | `on` | `on: pull_request` |
+| Запуск на push у main | `on` + фільтр | `on:` → `push:` → `branches: [main]` |
+| Ручний запуск | `workflow_dispatch` | `on: workflow_dispatch` |
+| Клонувати код | action | `- uses: actions/checkout@v7` |
+| Node за `.nvmrc` | `setup-node` | `with: node-version-file: .nvmrc` |
+| Чиста установка | команда | `- run: npm ci` |
+| Залежність між jobs | `needs` | `needs: lint` |
+| Змінна на job | `env` | `env: BASE_URL: http://localhost:3000` |
+| Контекст у виразі | `${{ }}` | `${{ github.ref_name }}` |
+| Страховка від зависання | `timeout-minutes` | `timeout-minutes: 10` |
+
+**Золоті правила:**
+1. Чистий runner: код, Node, залежності — усе ставиш сам.
+2. Червоний крок = ненульовий код виходу. Раннер тестів має його повертати.
+3. Закріплюй версії actions і ставь `timeout-minutes`.
+
+<LessonProgress module="t09-github-actions" lesson="01-actions-basics" />

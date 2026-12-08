@@ -1,0 +1,380 @@
+---
+title: "Документація фреймворку англійською: README і ADR"
+description: "Ти напишеш англомовний README з діаграмою архітектури та короткі ADR, за якими стороння людина запустить і зрозуміє твій фреймворк."
+sidebar:
+  order: 10
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Якість коду: ESLint, Prettier, husky](/track/t07-own-framework/09-lint-hooks/) · [Архітектура: шари](/track/t07-own-framework/01-architecture-layers/) · [Портфоліо-проєкт](/track/portfolio/)
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+- Рекрутер або техлід відкриває твій репозиторій і дає йому **одну-дві хвилини**. Якщо з README не зрозуміло, що це, навіщо й як запустити — він закриває вкладку, хоч би який чудовий код був усередині.
+- Новий колега тиждень не може підняти тести локально, бо «команди були в голові автора». Документація, яку не можна виконати, — не документація.
+- Через пів року ти сам не пам'ятаєш, **чому** вирішив створювати дані через API, а не через БД. Без запису рішення його скасують «бо так простіше» — і повернуться старі флейки.
+
+Документація — частина продукту. Для портфоліо вона ще й **доказ інженерної зрілості**: ти вмієш пояснювати рішення, а не лише писати код. Англійською — бо це мова міжнародних команд.
+
+## Концепція
+
+### Для кого пишемо
+
+| Читач | Що йому треба | Скільки часу має |
+|---|---|---|
+| Рекрутер / менеджер із найму | Що це, що вміє, чи виглядає серйозно | ≈ 1 хвилина |
+| Технічний інтерв'юер | Архітектура, рішення, якість коду | 5–10 хвилин |
+| Колега, що клонує репозиторій | Як запустити й де що лежить | поки не запустить |
+
+README пишеться «зверху вниз»: спершу відповідь для найзайнятішого читача, глибше — для зацікавленого.
+
+### Структура README фреймворку
+
+```text
+1. Title + one-sentence pitch
+2. Badges (later, when CI exists)
+3. What's inside (features)       ← 5–7 bullets, only what really exists
+4. Architecture (diagram)
+5. Quick start                    ← copy-paste commands that work
+6. Configuration (environments, env vars)
+7. Running tests (smoke, regression, by layer)
+8. Reports (Allure)
+9. Project structure
+10. Conventions & quality checks
+11. Design decisions (links to ADRs)
+12. License / contacts (optional)
+```
+
+Каркас (на чотирьох зворотних лапках, бо всередині є блок коду):
+
+````md
+# Movie Club Test Framework
+
+Layered end-to-end test framework (API + UI + DB) built with Playwright and TypeScript,
+with Allure reports and per-environment configuration.
+
+## What's inside
+
+- Typed API clients with response validation (zod)
+- Page objects, components and flows for the UI
+- DB access layer with repositories, seeding and guaranteed cleanup
+- Test data builders and factory fixtures
+- Allure reports with steps and attachments
+- ESLint, Prettier and pre-commit hooks
+
+## Architecture
+
+```mermaid
+flowchart TD
+  tests --> fixtures
+  fixtures --> ui[ui: flows, pages, components]
+  fixtures --> api[api: clients, schemas]
+  fixtures --> db[db: repositories, cleanup]
+  ui --> core
+  api --> core
+  db --> core
+  core --> config
+```
+
+## Quick start
+
+```sh
+git clone <repo-url> && cd <repo>
+npm install
+cp .env.example .env
+npm test -w @club/framework
+```
+
+## Configuration
+
+| Variable | Description | Default |
+|---|---|---|
+| `TEST_ENV` | `dev`, `ci` or `staging` | `dev` |
+| `DATABASE_URL` | Test database (name must end with `_test`) | none |
+````
+
+Це лише початок: у реальному README буде весь список. Зверни увагу на стиль: короткі речення, команди, які можна **скопіювати й виконати**, таблиця змінних.
+
+### Принципи хорошого README
+
+1. **Перевірений Quick start.** Єдиний спосіб знати, що він працює, — виконати його на «чистому» місці: у новій теці після `git clone`. Робиш це перед кожним релізом.
+2. **Лише те, що є.** Не пиши «supports Firefox, Safari, mobile», якщо ганяєш Chromium. Обіцянка без реалізації шкодить більше, ніж мовчання (як і правило всього треку: нічого не обіцяти зайвого).
+3. **Діаграма замість абзацу.** Mermaid рендериться на GitHub прямо з Markdown і зберігається як текст (видно в diff).
+4. **Команди в блоках коду** з відсутністю «магії»: усі передумови (версія Node, база даних) перелічені.
+5. **Скріншот звіту.** Знімок Allure-звіту з кроками й вкладеннями — найкращий «доказ» для рецензента. Поклади його в `docs/images/`.
+6. **Посилання на рішення**, а не їх переказ: README коротко, ADR докладно.
+
+### Англійська для технічної документації
+
+Тобі не потрібна «літературна» англійська. Потрібна **проста, точна, однакова**:
+
+- **Короткі речення**, активний стан: «The api layer sends HTTP requests», а не «HTTP requests are being sent by…».
+- **Накази для команд**: «Install dependencies», «Run the smoke suite».
+- **Один термін — одна назва**: якщо в тексті «fixture», далі не «setup helper».
+- Теперішній час для опису поведінки: «The cleanup registry runs tasks in reverse order».
+- Уникай сленгу й жартів, які не перекладаються.
+
+Словничок до цього модуля:
+
+| Українською | English |
+|---|---|
+| шар | layer |
+| фікстура | fixture |
+| прибирання даних | cleanup, teardown |
+| тестові дані | test data |
+| середовище | environment |
+| межа відповідальності | boundary / separation of concerns |
+| контрактна перевірка | contract check |
+| нестабільний тест | flaky test |
+| звіт | report |
+| залежність | dependency |
+
+Практична порада: пиши чернетку, потім вичитуй у перекладачі чи мовній моделі й **перевіряй, чи зміст не змінився**. Не вставляй чужий README — на співбесіді тебе питатимуть про кожне речення.
+
+### ADR: запис архітектурного рішення
+
+**ADR** (Architecture Decision Record) — короткий документ про **одне** рішення: що було, що обрали, чому. Він відповідає на майбутнє питання «а чому так?».
+
+Формат (варіант MADR/«Nygard», найпростіший):
+
+```md
+# ADR 0003: Create test data through the API, clean it up through the DB
+
+- Status: accepted
+- Date: 2026-01-15
+
+## Context
+
+Tests need isolated data. Creating rows directly in the database is fast but bypasses
+business rules and couples tests to the schema. UI-based setup is slow and flaky.
+
+## Decision
+
+Test data is created through the API clients. Every created entity registers a cleanup
+task, and the cleanup registry deletes the rows through the DB layer after the test,
+including failed tests.
+
+## Consequences
+
+- Positive: data goes through real validation, tests stay independent of the schema.
+- Positive: cleanup runs even when a test fails.
+- Negative: tests depend on the API being available for setup.
+- Negative: cleanup SQL must be kept in sync with the schema.
+```
+
+Правила ADR:
+
+- **Нумерація й незмінність.** `0001-…`, `0002-…`. Старий ADR не переписують: якщо рішення змінилось, пишуть новий зі статусом `supersedes 0003`, а старий стає `superseded`.
+- **Одне рішення — один файл**, 10–30 рядків.
+- **Альтернативи й компроміси.** Сильний ADR згадує, що розглядали й від чого відмовились. Розділ `Consequences` має містити **й мінуси**: це ознака чесності.
+- **Пиши, коли рішення неочевидне**: вибір бібліотеки, межа шарів, стратегія даних. Рішення на кшталт «використовуємо git» не потрібне.
+
+Кандидати на ADR у цьому фреймворку:
+
+| № | Рішення |
+|---|---|
+| 0001 | Layered architecture with a one-way dependency rule |
+| 0002 | Playwright Test as the single runner for API, UI and e2e |
+| 0003 | Test data created through the API, cleaned up through the DB |
+| 0004 | zod schemas as the source of truth for API types |
+| 0005 | Allure as the reporting tool |
+
+### Де що лежить
+
+```text
+README.md                  # вхідна точка (англійською)
+packages/framework/README.md   # опціонально: деталі пакета
+docs/
+├─ architecture.md         # діаграми й опис (повністю — у модулі про архітектуру)
+├─ conventions.md          # теги, імена, правила
+├─ adr/
+│  ├─ 0001-layered-architecture.md
+│  └─ ...
+└─ images/                 # скріншоти звітів
+```
+
+Тримай документацію **поруч із кодом** і оновлюй у тому ж PR, де змінюється поведінка. Окрема вікі «потім оновимо» застаріває першою.
+
+<Aside type="tip" title="Тест для README">
+Попроси знайому людину (або чисту віртуальну машину/теку) пройти Quick start, не підказуючи. Усе, де вона застрягла, — дефект документації. Виправ і повтори.
+</Aside>
+
+## Типові помилки
+
+1. **README-«стіна тексту».** Без структури, діаграм і команд. Рішення: заголовки, таблиці, блоки коду; найважливіше — зверху.
+2. **Quick start, що не працює.** Автор не запускав на чистому місці. Рішення: перевіряти на свіжому клоні перед кожним релізом.
+3. **Обіцянки без реалізації.** «Supports Docker, CI, k6» — а цього ще немає. Рішення: описувати лише наявне, решту — у розділі `Roadmap`.
+4. **Автоматичний переклад без вичитки.** Дивні терміни, змінений зміст. Рішення: вичитати, звірити зі словничком, уніфікувати терміни.
+5. **ADR як щоденник.** Три сторінки історії замість рішення. Рішення: контекст → рішення → наслідки, коротко.
+6. **Переписування старих ADR.** Історія зникає. Рішення: новий ADR зі зв'язком `supersedes`.
+7. **Секрети у прикладах.** Справжній токен або пароль в README. Рішення: заглушки й посилання на `.env.example`.
+
+## Документація та ресурси
+
+- [Architecture Decision Records](https://adr.github.io/) — що таке ADR, формати й шаблони (зокрема MADR).
+- [GitHub Docs: Mermaid в Markdown](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/creating-diagrams) — як вставляти діаграми у README.
+- [Make a README](https://www.makeareadme.com/) — приклади структури й порад для README.
+- [Google developer documentation style guide](https://developers.google.com/style) — стиль технічного письма англійською: короткі речення, активний стан, терміни.
+- [Keep a Changelog](https://keepachangelog.com/) — формат журналу змін, якщо захочеш додати `CHANGELOG.md`.
+
+## Практика
+
+Усе — у портфоліо-репозиторії, англійською.
+
+### 🟢 Розминка: діаграма архітектури
+
+**Що зробити.** Створи `docs/architecture.md` з mermaid-діаграмою шарів фреймворку й коротким описом (3–5 речень) кожного шару англійською.
+
+**Критерій готовності.** Відкрий файл на GitHub (або в Markdown-перегляді з підтримкою mermaid) — діаграма відображається; кожен шар має опис; стрілки відповідають правилам залежностей.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що з кожного шару ти б сказав новому колезі за 10 секунд?
+2. Mermaid docs: flowchart, підписи вузлів у квадратних дужках.
+3. `ui[ui: flows, pages, components]` — вузол із підписом.
+
+</details>
+
+### 🟡 Основне: README
+
+**Що зробити.** Напиши кореневий або `packages/framework` README за структурою вище: pitch, features, architecture, quick start, configuration, running tests, reports, project structure, conventions. Додай скріншот Allure-звіту.
+
+**Критерій готовності.** Запусти Quick start у **чистій теці** (`git clone` у новий каталог, без твого `.env`): усе, окрім заповнення `.env`, працює за README без додаткових підказок. У README немає жодної функції, якої не існує.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що мусить знати людина, щоб запустити тести: версія Node, база, змінні?
+2. `.env.example` — частина документації; на нього посилайся.
+3. Розділ Running tests: таблиця «Goal → Command» (`npm run test:smoke`, `npm run check`…).
+
+</details>
+
+### 🟡 Основне: три ADR
+
+**Що зробити.** Напиши ADR 0001, 0003 і ще один за вибором у `docs/adr/` у форматі «Status / Context / Decision / Consequences». У кожному — мінімум один негативний наслідок.
+
+**Критерій готовності.** Кожен ADR вміщується на екран, має чітке «що вирішили» одним реченням, і ти можеш пояснити його вголос за 1 хвилину.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яке рішення ти приймав би по-іншому, якби не знав того, що знаєш зараз? Саме воно варте ADR.
+2. Сторінка adr.github.io: перегляд шаблонів MADR.
+3. Заголовок: `# ADR 0001: Layered architecture with a one-way dependency rule`.
+
+</details>
+
+### 🔴 Виклик: рев'ю чужими очима
+
+**Що зробити.** Дай README одній людині або моделі з інструкцією «ти рекрутер/техлід, у тебе 2 хвилини; що тобі незрозуміло?». Виправ усі зауваження. Окремо переглянь текст на конфіденційні дані.
+
+**Критерій готовності.** Є щонайменше 3 внесені виправлення за рев'ю; пошук `grep -rniE "password|token|secret" README.md docs/` не показує справжніх значень (лише назви змінних і заглушки).
+
+<details>
+<summary>Підказки</summary>
+
+1. Який перший рядок читач бачить після заголовка й чи відповідає він на «що це»?
+2. Перевір, чи всі посилання в README відкриваються (відносні шляхи).
+3. Проси також перелік слів, які були незрозумілі, — це твої «непояснені терміни».
+
+</details>
+
+### У портфоліо
+
+- `README.md` англійською з діаграмою, Quick start, скріншотом Allure-звіту.
+- `docs/architecture.md`, `docs/conventions.md`, `docs/adr/0001…0003+`.
+- Перевірений «чистий клон»: запиши в `docs/SETUP-CHECK.md` або в нотатки, що саме ти виконував і результат.
+
+## Самоперевірка
+
+<details>
+<summary>Для кого пишеться README і в якому порядку подається інформація?</summary>
+
+Для кількох читачів із різним часом: спершу відповідь для найзайнятішого (що це, навіщо), далі — архітектура й деталі для технічного читача, і команди для того, хто запускає.
+
+</details>
+
+<details>
+<summary>Як перевірити, що Quick start працює?</summary>
+
+Виконати його в чистому місці: свіжий клон у новій теці, без локальних налаштувань, не підглядаючи в голову автора.
+
+</details>
+
+<details>
+<summary>Що таке ADR і чому він незмінний?</summary>
+
+Короткий запис одного рішення (контекст, рішення, наслідки). Історія рішень має зберігатись: при зміні пишуть новий ADR, що замінює старий, а старий отримує статус `superseded`.
+
+</details>
+
+<details>
+<summary>Чому в ADR потрібні негативні наслідки?</summary>
+
+Вони показують, що компроміси усвідомлені. Рішення без мінусів зазвичай означає, що альтернатив не розглядали.
+
+</details>
+
+<details>
+<summary>Чому не варто описувати в README те, чого ще немає?</summary>
+
+Читач вірить документації. Обіцянка без реалізації руйнує довіру й на співбесіді дає незручні питання.
+
+</details>
+
+<details>
+<summary>Чому діаграма у вигляді mermaid-тексту краща за картинку?</summary>
+
+Вона зберігається як текст у git, видно зміни в diff, рендериться самим GitHub і легко оновлюється разом із кодом.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як ти документуєш тестовий фреймворк?** README з quick start і діаграмою, docs/ з архітектурою й конвенціями, ADR для ключових рішень.
+2. **Що таке ADR і навіщо він?** Запис одного архітектурного рішення з контекстом і наслідками; допомагає пояснити «чому» через роки.
+3. **Як переконаєшся, що новачок запустить проєкт?** Перевіряю на чистому клоні, веду `.env.example`, перелічую передумови.
+4. **Як тримаєш документацію актуальною?** Оновлюю в тому ж PR, де змінюється поведінка; ревʼю й перевірка quick start перед релізом.
+5. **Яке рішення у твоєму фреймворку було найскладнішим і чому?** Очікується приклад із компромісом (дані через API, межі шарів) і розуміння мінусів.
+6. **Пастка: «README — це формальність, головне код».** Для оцінки сторонньою людиною README — перше й часто єдине, що прочитають; нечитабельний README ховає хорошу роботу.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you document a test framework?** A README with a quick start and an architecture diagram, a `docs/` folder with architecture and conventions, and ADRs for the key decisions.
+2. **What is an ADR and why use it?** A short record of one architectural decision with its context and consequences; it explains the "why" years later.
+3. **How do you make sure a newcomer can run the project?** I test the quick start on a clean clone, maintain `.env.example` and list all prerequisites.
+4. **How do you keep documentation up to date?** I update it in the same pull request that changes behavior, and re-verify the quick start before each release.
+5. **What was the hardest design decision in your framework and why?** Expect a trade-off example (data via API, layer boundaries) and an honest list of downsides.
+6. **Trap: "A README is a formality, the code matters most."** For an outside reader the README is the first and often the only thing they read; an unreadable one hides good work.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Структура README | pitch → features → architecture → quick start | див. каркас вище |
+| Діаграма в Markdown | mermaid-блок | fenced-блок з мовою `mermaid` і `flowchart TD` |
+| Запис рішення | ADR | `docs/adr/0003-data-via-api.md` |
+| Секції ADR | Status, Context, Decision, Consequences | 10–30 рядків |
+| Змінити рішення | новий ADR | `supersedes 0003` |
+| Перевірити README | чистий клон | `git clone` у нову теку |
+| Приклад змінних | `.env.example` | без секретів |
+
+**Золоті правила**
+
+1. Quick start виконується копіюванням команд на чистому місці.
+2. Документуй лише наявне й записуй *чому*, а не лише *що*.
+3. Одне рішення — один короткий ADR, і мінуси теж.
+
+<LessonProgress module="t07-own-framework" lesson="10-readme-docs" />

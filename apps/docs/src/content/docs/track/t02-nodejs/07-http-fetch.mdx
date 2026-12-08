@@ -1,0 +1,425 @@
+---
+title: "HTTP у Node: fetch, мінімальний http-сервер"
+description: "Ти робиш HTTP-запити через fetch, правильно обробляєш статуси й помилки та піднімаєш мінімальний мок-сервер на node:http."
+sidebar:
+  order: 7
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Async у Node](/track/t02-nodejs/06-async-patterns/) · [Валідація: zod](/track/t01-typescript/11-runtime-validation/) · [Обробка помилок](/track/t01-typescript/09-errors/)
+> **Час:** ≈ 4 год
+>
+> Це **перше знайомство** з HTTP у коді. Модель HTTP, методи, статус-коди й заголовки докладно розбирає наступний модуль треку («HTTP і REST»); тут нам потрібен лише практичний мінімум.
+
+## Навіщо це SDET
+
+**Очікування готовності сервісу.** Перед e2e-тестами треба дочекатись, поки застосунок у Docker відповість на
+`/health`. Це кілька рядків на `fetch`, але саме тут ховаються класичні пастки: `fetch` не кидає помилки на 500.
+
+**Швидка перевірка API без Postman.** Скрипт, що створює тестового користувача й друкує його `id`, — найкращий
+спосіб підготувати стан для UI-тесту.
+
+**Мок-сервер.** Зовнішній платіжний сервіс недоступний у CI. Ти піднімаєш 30 рядків на `node:http`, що
+повертає потрібні відповіді (і помилки на вимогу), і тестуєш свою систему ізольовано.
+
+## Концепція
+
+### `fetch` у Node
+
+`fetch` — глобальна функція (як у браузері), нічого імпортувати не треба. Вона повертає проміс із
+об'єктом **`Response`**.
+
+```ts
+const res = await fetch('https://example.test/api/events');
+
+console.log(res.status);                        // 200
+console.log(res.ok);                            // true для 200–299
+console.log(res.headers.get('content-type'));   // 'application/json; charset=utf-8'
+const body: unknown = await res.json();         // тіло як JSON
+```
+
+Читати тіло можна **лише один раз**: `res.json()`, `res.text()`, `res.arrayBuffer()` — на вибір, а не всі разом.
+
+### Головна пастка: `fetch` не кидає помилку на 404 і 500
+
+| Ситуація | Що робить `fetch` |
+|---|---|
+| Мережа недоступна, DNS не знайдено, з'єднання відхилено | **відхиляє проміс** (`TypeError: fetch failed`) |
+| Сервер відповів `404` / `500` | **успішно резолвиться**; `res.ok === false` |
+| Спрацював `AbortSignal` | відхиляє проміс (`AbortError` / `TimeoutError`) |
+
+Тому статус перевіряють явно:
+
+```ts
+const res = await fetch(`${baseUrl}/events/42`);
+if (!res.ok) {
+  throw new Error(`GET /events/42 → ${res.status} ${res.statusText}`);
+}
+```
+
+### POST із JSON
+
+```ts
+const res = await fetch(`${baseUrl}/members`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ name: 'Оля' }),
+});
+```
+
+- Без заголовка `content-type: application/json` багато серверів не розпарсять тіло.
+- `body` — рядок (`JSON.stringify`), а не об'єкт.
+- Авторизація: заголовок `authorization` зі значенням `Bearer` + токен із конфіга (урок 4), без токена в коді.
+
+### URL і query-параметри
+
+Не склеюй query рядками — використовуй `URL` і `URLSearchParams`:
+
+```ts
+const url = new URL('/events', config.BASE_URL);
+url.searchParams.set('status', 'planned');
+url.searchParams.set('limit', '10');
+console.log(url.toString());    // https://…/events?status=planned&limit=10
+```
+
+Спецсимволи (пробіли, кирилиця, `&`) кодуються автоматично.
+
+### Типізована обгортка: `httpJson`
+
+`res.json()` повертає `Promise<any>`. Не довіряй відповіді: це «межа системи» (урок про zod). Зробимо
+маленький клієнт із перевіркою статусу, таймаутом і валідацією:
+
+```ts
+import { z } from 'zod';
+
+interface Parser<T> {
+  parse(data: unknown): T;   // цьому інтерфейсу відповідає будь-яка схема zod
+}
+
+export class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly url: string,
+    readonly body: string,
+  ) {
+    super(`HTTP ${status} для ${url}`);
+    this.name = 'HttpError';
+  }
+}
+
+export async function httpJson<T>(
+  url: string,
+  schema: Parser<T>,
+  init: RequestInit = {},
+): Promise<T> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000), ...init });
+  const text = await res.text();
+  if (!res.ok) throw new HttpError(res.status, url, text);
+  return schema.parse(JSON.parse(text));
+}
+
+const MemberSchema = z.object({ id: z.number(), name: z.string() });
+const member = await httpJson('http://localhost:3000/members/1', MemberSchema);
+// member: { id: number; name: string }
+```
+
+Що відбувається: статус перевіряється явно → у разі помилки кидаємо власну `HttpError` з тілом (чудово для
+діагностики падіння) → успішне тіло проходить валідацію, і далі в коді типи гарантовані.
+
+### Мережеві помилки: що в `cause`
+
+```ts
+try {
+  await fetch('http://localhost:1/health');
+} catch (err) {
+  if (err instanceof TypeError) {
+    console.log(err.message);            // 'fetch failed'
+    console.log((err as Error).cause);   // деталі: ECONNREFUSED тощо
+  }
+}
+```
+
+Повідомлення `fetch failed` мало що каже — реальну причину шукай у `err.cause`.
+
+### Мінімальний HTTP-сервер: `node:http`
+
+Для мока чи допоміжного сервісу не потрібен фреймворк:
+
+```ts
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+
+interface Member { id: number; name: string }
+const members: Member[] = [];
+
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const raw = Buffer.concat(chunks).toString('utf8');
+  return raw ? JSON.parse(raw) : undefined;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+export const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+
+    if (req.method === 'GET' && url.pathname === '/health') {
+      return sendJson(res, 200, { status: 'ok' });
+    }
+    if (req.method === 'GET' && url.pathname === '/members') {
+      return sendJson(res, 200, members);
+    }
+    if (req.method === 'POST' && url.pathname === '/members') {
+      const body = await readJson(req);
+      if (typeof body !== 'object' || body === null || typeof (body as { name?: unknown }).name !== 'string') {
+        return sendJson(res, 400, { error: 'name is required' });
+      }
+      const member = { id: members.length + 1, name: (body as { name: string }).name };
+      members.push(member);
+      return sendJson(res, 201, member);
+    }
+    sendJson(res, 404, { error: 'not found' });
+  } catch (err) {
+    if (err instanceof SyntaxError) return sendJson(res, 400, { error: 'invalid JSON' });
+    sendJson(res, 500, { error: 'internal error' });
+  }
+});
+```
+
+Розбір:
+
+1. `req` — **Readable stream** (урок 5): тіло приходить порціями, тому збираємо chunks.
+2. `res.writeHead(status, headers)` + `res.end(body)` формують відповідь. Без `res.end()` клієнт чекає вічно.
+3. Маршрутизація тут «вручну» за `method` і `pathname`. Для великого API беруть фреймворк (Express, Fastify,
+   NestJS — він у модулі 5), але принципи ті самі.
+4. `catch` перетворює помилки у коректні статуси: невалідний JSON — `400`, інше — `500`. Без цього необроблена
+   помилка в async-обробнику залишила б запит без відповіді.
+
+### Запуск і порт
+
+```ts
+import { once } from 'node:events';
+
+server.listen(0);                       // 0 = ОС сама обере вільний порт
+await once(server, 'listening');
+const address = server.address();
+const port = typeof address === 'object' && address ? address.port : 0;
+console.log(`мок слухає http://127.0.0.1:${port}`);
+```
+
+Порт `0` у тестах — **найнадійніше**: жодних конфліктів «порт зайнятий» між паралельними прогонами.
+Зупинка: `server.close()` (дочекайся колбека/події `close`).
+
+### Мок з керованими відповідями
+
+Для тестування обробки помилок додаємо «перемикачі»: наприклад, заголовок чи маршрут, що імітує збій.
+
+```ts
+if (url.pathname === '/flaky') {
+  flakyCalls++;
+  return flakyCalls < 3
+    ? sendJson(res, 503, { error: 'try later' })
+    : sendJson(res, 200, { ok: true });
+}
+```
+
+Разом із `retry` з попереднього уроку можна перевірити, що клієнт переживає тимчасовий збій.
+
+### Вбудований тест-клієнт: `fetch` проти свого сервера
+
+Піднімаєш сервер у тесті на порту 0, ходиш `fetch`-ом, закриваєш у `finally` або `after`. Це і є мінімальний
+інтеграційний тест — до нього повернемось в уроці про `node:test`.
+
+## Типові помилки
+
+1. **Не перевіряти `res.ok`.** Тест «проходить», бо `fetch` не кинув помилки на 500. Завжди перевіряй
+   статус або використай обгортку.
+2. **Читати тіло двічі.** `res.json()` після `res.text()` кидає помилку. Читай один раз (або `res.clone()`).
+3. **Забути `content-type` у POST.** Сервер бачить порожнє тіло/не той формат.
+4. **Довіряти `res.json()` без перевірки.** Тип `any` ховає зміну контракту. Валідуй схемою.
+5. **Немає таймаута.** Зависання на вічність. `signal: AbortSignal.timeout(...)`.
+6. **Не викликати `res.end()` у сервері або не ловити помилки в async-обробнику.** Клієнт висить.
+7. **Фіксований порт у тестах.** Конфлікти між паралельними прогонами; порт `0`.
+
+## Документація та ресурси
+
+1. [MDN: Fetch API / Using Fetch](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch) —
+   запити, `Response`, помилки.
+2. [Node.js API: HTTP](https://nodejs.org/docs/latest/api/http.html) — `createServer`, `IncomingMessage`,
+   `ServerResponse`.
+3. [Node.js Learn](https://nodejs.org/en/learn) — у розділі про HTTP знайди статті про fetch і сервер.
+4. [MDN: URL і URLSearchParams](https://developer.mozilla.org/en-US/docs/Web/API/URL) — безпечне складання адрес.
+5. [MDN: HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP) — довідник методів і статусів (до наступного модуля).
+
+## Практика
+
+Усе в `playground/http/` портфоліо.
+
+### 🟢 Розминка: перший запит
+
+Напиши скрипт, що робить `GET` на публічне API (наприклад, `https://jsonplaceholder.typicode.com/todos/1`; сервіс
+безкоштовний, ключ не потрібен) і друкує `status`, `content-type` та тіло.
+**Критерій:** виводиться статус 200 і JSON; на неіснуючий шлях (`/todos/99999`) скрипт виводить статус 404 і не падає
+стеком.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що відбудеться, якщо сервер відповість 404 — `fetch` відхилиться?
+2. Розділ «Checking that the fetch was successful» у MDN Using Fetch.
+3. `if (!res.ok) console.error(res.status)`
+
+</details>
+
+### 🟡 Основне: `httpJson` з валідацією
+
+Реалізуй `httpJson(url, schema, init?)`: таймаут, власний `HttpError` (з тілом відповіді), валідація zod.
+Перевір на трьох випадках: успіх, 404, відповідь неправильної форми.
+**Критерій:** три випадки дають три різні, зрозумілі результати: дані, `HttpError`, `ZodError`.
+
+<details>
+<summary>Підказки</summary>
+
+1. В якому порядку: перевірка статусу, читання тіла, валідація?
+2. Звідки взяти текст тіла для діагностики помилки?
+3. Каркас у розділі «Типізована обгортка» — але спробуй спершу сам.
+
+</details>
+
+### 🟡 Основне: мок-сервер
+
+Напиши `mock-server.ts` із маршрутами `GET /health`, `GET /members`, `POST /members` (валідація тіла → `400`),
+`GET /flaky` (перші 2 виклики `503`, далі `200`). Запуск на порту `0`.
+**Критерій:** `curl`/`fetch` до кожного маршруту дає очікуваний статус; невалідний JSON → `400`, а не зависання;
+невідомий шлях → `404` з JSON.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що буде з запитом, якщо обробник кинув помилку й ти не викликав `res.end`?
+2. Тіло запиту — це stream; як зібрати його в рядок?
+3. Каркас `readJson` — із розділу «Мінімальний HTTP-сервер».
+
+</details>
+
+### 🔴 Виклик: тест проти власного мока
+
+Склади скрипт, що (1) піднімає мок на вільному порту, (2) через `httpJson` + `retry` створює учасника і
+викликає `/flaky`, (3) перевіряє очікування через `node:assert/strict`, (4) зупиняє сервер і виходить з
+кодом 0/1.
+**Критерій:** скрипт стабільно проходить 20 запусків поспіль (`for i in $(seq 20); do ...; done`); після
+завершення жодного висячого процесу.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що має статися з сервером, якщо перевірка впаде?
+2. `try/finally` і `server.close()`.
+3. `process.exitCode = 1` у `catch`, `server.close()` у `finally`.
+
+</details>
+
+### У портфоліо
+
+- `src/utils/http.ts` (`httpJson`, `HttpError`) і `tools/mock-server.ts`.
+- `NOTES.md`: таблиця «що фетч робить при мережевій помилці / 4xx-5xx / таймауті».
+
+## Самоперевірка
+
+<details>
+<summary>Коли `fetch` відхиляє проміс, а коли ні?</summary>
+
+Відхиляє при мережевих помилках і скасуванні. На 4xx/5xx проміс виконується, але `res.ok === false`.
+
+</details>
+
+<details>
+<summary>Чому тіло відповіді можна прочитати лише раз?</summary>
+
+Це потік; після читання він вичерпаний. Для повторного читання — `res.clone()` до читання.
+
+</details>
+
+<details>
+<summary>Навіщо `content-type: application/json` у POST?</summary>
+
+Сервер за ним вирішує, як розпарсити тіло.
+
+</details>
+
+<details>
+<summary>Чому використовують порт `0` у тестах?</summary>
+
+ОС дає вільний порт: нема конфліктів при паралельних запусках.
+
+</details>
+
+<details>
+<summary>Що буде, якщо в обробнику не викликати `res.end()`?</summary>
+
+Клієнт чекатиме відповіді до таймаута.
+
+</details>
+
+<details>
+<summary>Чому `res.json()` потребує валідації?</summary>
+
+Повертає `any`: зміна контракту API мовчки зламає код далі. Схема ловить це на вході.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Чи кидає `fetch` помилку на 500?** Ні, лише на мережеві проблеми й скасування; перевіряй `res.ok`.
+2. **Як зробити таймаут для запиту?** `AbortSignal.timeout(ms)` у `signal`.
+3. **Як передати query-параметри безпечно?** `URL` + `searchParams`.
+4. **Як підняти простий HTTP-мок у Node?** `http.createServer`, маршрутизація за method/path, `res.end`.
+5. **Чому важливо валідувати відповідь API?** Типізація зникає в рантаймі; контракт може змінитись.
+6. **Як перетворити «fetch failed» на діагностику?** Дивитись `err.cause`.
+7. **Пастка:** «Якщо `await fetch()` не кинув помилку, запит успішний». Ні: може бути 4xx/5xx.
+8. **Пастка:** «`res.json()` можна викликати кілька разів». Ні, тіло читається один раз.
+
+</TabItem>
+<TabItem label="English">
+
+1. **Does `fetch` throw on a 500?** No, only on network failures and aborts; check `res.ok`.
+2. **How do you set a request timeout?** Pass `AbortSignal.timeout(ms)` as `signal`.
+3. **How do you build query strings safely?** `URL` with `searchParams`.
+4. **How would you stand up a quick HTTP mock in Node?** `http.createServer`, route by method and path, always end the response.
+5. **Why validate API responses at runtime?** Types vanish at runtime and contracts drift; a schema catches it at the boundary.
+6. **How do you diagnose a bare "fetch failed"?** Inspect `err.cause`.
+7. **Trap: "If `await fetch()` did not throw, the request succeeded."** No: a 4xx or 5xx resolves normally.
+8. **Trap: "You can call `res.json()` twice."** No, the body stream is consumed once.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| GET | `fetch` | `const res = await fetch(url)` |
+| Перевірити статус | `res.ok` | `if (!res.ok) throw new HttpError(...)` |
+| POST JSON | `method`, `headers`, `body` | `fetch(u, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(x) })` |
+| Таймаут | `signal` | `signal: AbortSignal.timeout(5000)` |
+| Query | `URL` | `url.searchParams.set('limit', '10')` |
+| Сервер | `createServer` | `createServer((req, res) => res.end('ok'))` |
+| Вільний порт | `listen(0)` | `server.address()` дає порт |
+| Відповідь | `writeHead` + `end` | `res.writeHead(200, {...}); res.end(json)` |
+
+**Золоті правила:**
+
+1. `fetch` не кидає на 4xx/5xx: статус перевіряй сам.
+2. Кожен запит — з таймаутом, кожна відповідь — через схему.
+3. Сервер завжди закриває відповідь (`res.end`) і слухає порт `0` у тестах.
+
+<LessonProgress module="t02-nodejs" lesson="07-http-fetch" />

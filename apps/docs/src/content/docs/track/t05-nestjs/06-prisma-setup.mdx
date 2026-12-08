@@ -1,0 +1,427 @@
+---
+title: "Prisma: схема, міграції, клієнт"
+description: "Підключиш PostgreSQL через Prisma, опишеш схему клубу, створиш міграції й зрозумієш, як міграції впливають на тестові середовища."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [DTO і валідація](/track/t05-nestjs/05-dto-validation/) · [Реляційна модель і запуск PostgreSQL](/track/t04-sql-postgres/01-relational-setup/) · [Проєктування схеми: типи, ключі, нормалізація](/track/t04-sql-postgres/06-schema-design/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+На CI тести падають із `relation "Member" does not exist`. Причина: хтось змінив схему, але міграція не
+потрапила в репозиторій (або CI не застосував її). SDET, що розуміє міграції, одразу знає, що перевірити:
+чи є файл міграції, чи запускається `migrate deploy` перед тестами, чи збігається схема БД зі схемою в коді.
+
+Другий приклад: два тести одночасно створюють учасника з `email: test@example.com` — і один падає на
+унікальному обмеженні. Це не «флейк», це відсутність ізоляції даних. Знаючи схему (де `UNIQUE`, де `NOT NULL`),
+ти пишеш тести з унікальними даними й розумієш, **чому** вони падають.
+
+Для тебе Prisma — це ще й «вікно» в БД: `prisma studio` показує дані, а схема — документація моделі даних.
+
+## Концепція
+
+### Що таке ORM і чому Prisma
+
+**ORM** (Object-Relational Mapper) дозволяє працювати з таблицями БД як з об'єктами мови. У цьому
+модулі використовуємо **Prisma**. Вона складається з трьох частин:
+
+| Частина | Що робить |
+|---|---|
+| **Prisma Schema** (`schema.prisma`) | Єдиний файл-опис моделей даних і підключення |
+| **Prisma Migrate** | Перетворює зміни схеми на SQL-міграції |
+| **Prisma Client** | Автогенерований типізований клієнт для запитів |
+
+Головна перевага для TypeScript: клієнт **генерується зі схеми**, тож типи моделей і полів відомі компілятору.
+Опечатка в назві поля — помилка компіляції, а не `500` у проді.
+
+<Aside type="caution" title="Версії Prisma">
+Prisma активно розвивається, і в новіших мажорних версіях змінюються деталі налаштування (де задається адреса БД,
+який провайдер клієнта, чи потрібен адаптер драйвера). Ця сторінка дає **ідеї й команди, що стабільні**;
+точний синтаксис конфігурації перевір у [Prisma: Quickstart для NestJS/PostgreSQL](https://www.prisma.io/docs) для своєї версії.
+</Aside>
+
+### Крок 1. PostgreSQL
+
+БД ти піднімав у модулі SQL. Для зручності можна запустити PostgreSQL у контейнері (докладно — модуль Docker, пізніше)
+або використати вже встановлений локально. Тобі потрібен **рядок підключення** (connection string):
+
+```text
+postgresql://USER:PASSWORD@localhost:5432/movieclub?schema=public
+```
+
+Не клади реальні паролі в репозиторій. Адресу тримай у `.env`, а `.env` додай у `.gitignore`.
+У репозиторій коміть лише `.env.example` із заглушками:
+
+```text
+# .env.example
+DATABASE_URL="postgresql://USER:PASSWORD@localhost:5432/movieclub?schema=public"
+```
+
+### Крок 2. Встановлення Prisma
+
+```sh
+npm i -D prisma
+npm i @prisma/client
+npx prisma init
+```
+
+`prisma init` створює теку `prisma/` із `schema.prisma` та файл `.env`. Далі редагуєш схему.
+
+### Крок 3. Схема даних
+
+Файл `prisma/schema.prisma`:
+
+```prisma
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  MEMBER
+  ADMIN
+}
+
+model Member {
+  id           Int      @id @default(autoincrement())
+  email        String   @unique
+  passwordHash String
+  displayName  String?
+  role         Role     @default(MEMBER)
+  createdAt    DateTime @default(now())
+
+  hostedEvents Event[]
+}
+
+model Movie {
+  id    Int    @id @default(autoincrement())
+  title String
+  year  Int?
+}
+
+model Event {
+  id        Int      @id @default(autoincrement())
+  title     String
+  startsAt  DateTime
+  createdAt DateTime @default(now())
+
+  host      Member   @relation(fields: [hostId], references: [id])
+  hostId    Int
+}
+```
+
+Прочитай як мову:
+
+- `model` ≈ таблиця, поле ≈ колонка. `String?` — необов'язкове (`NULL`), без `?` — `NOT NULL`.
+- `@id` — первинний ключ; `@default(autoincrement())` — автонумерація.
+- `@unique` — унікальне обмеження: два учасники з однаковим email неможливі (це те, що ловить тести з дублями).
+- `@default(now())` — значення за замовчуванням на рівні БД/Prisma.
+- `enum Role` — обмежений набір значень.
+- `@relation(fields: [hostId], references: [id])` — зовнішній ключ: подія належить учаснику-ведучому.
+  Зворотний бік — `hostedEvents Event[]` у `Member` (поле лише на рівні клієнта, колонки в БД не створює).
+
+Зв'яжи це з тим, що ти вчив: типи, ключі, `NOT NULL`, `UNIQUE`, `FOREIGN KEY` —
+[Проєктування схеми](/track/t04-sql-postgres/06-schema-design/) і [Обмеження цілісності](/track/t04-sql-postgres/05-dml-constraints/). Prisma — інший спосіб їх описати.
+
+<Aside type="note" title="Назви">
+Моделі в Prisma прийнято називати з великої літери в однині (`Member`). Реальні назви таблиць можна змінити через `@@map`
+(див. документацію), але для початку залишай за замовчуванням.
+</Aside>
+
+### Крок 4. Міграції
+
+**Міграція** — файл із SQL, що переводить схему БД з одного стану в інший. Вона зберігається в git, тож
+усі (і CI) отримують **однакову** схему.
+
+```sh
+npx prisma migrate dev --name init
+```
+
+Що відбувається: Prisma порівнює `schema.prisma` зі станом БД, генерує SQL у `prisma/migrations/<мітка>_init/migration.sql`,
+застосовує його й заново генерує клієнт. Відкрий створений SQL і **прочитай його** — там звичайні `CREATE TABLE`.
+
+Три різні команди для різних ситуацій:
+
+| Команда | Де використовувати | Що робить |
+|---|---|---|
+| `prisma migrate dev` | на машині розробника | створює нову міграцію й застосовує її |
+| `prisma migrate deploy` | CI, staging, prod | лише застосовує вже створені міграції |
+| `prisma migrate reset` | лише локально | **видаляє дані**, перестворює БД, застосовує міграції |
+
+Правило для SDET: у CI й тестових середовищах — `migrate deploy` (а не `dev`, який інтерактивний і може пропонувати скидання).
+`migrate reset` — зручний спосіб отримати чисту БД локально, але **ніколи** не запускай його проти спільної чи продакшн-БД.
+
+Інші корисні команди:
+
+```sh
+npx prisma generate     # перегенерувати клієнт (після зміни схеми)
+npx prisma studio       # веб-інтерфейс для перегляду даних
+npx prisma validate     # перевірити схему
+```
+
+### Крок 5. `PrismaService` у Nest
+
+Prisma Client створюється один раз і використовується як provider (урок 3). Типовий шаблон:
+
+```ts
+import { Injectable, OnModuleInit } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
+
+@Injectable()
+export class PrismaService extends PrismaClient implements OnModuleInit {
+  async onModuleInit() {
+    await this.$connect();
+  }
+}
+```
+
+І глобальний модуль, щоб усі могли його просити:
+
+```ts
+import { Global, Module } from '@nestjs/common';
+import { PrismaService } from './prisma.service';
+
+@Global()
+@Module({
+  providers: [PrismaService],
+  exports: [PrismaService],
+})
+export class PrismaModule {}
+```
+
+<Aside type="caution" title="Перевір актуальний синтаксис">
+У новіших версіях Prisma шлях імпорту клієнта, генератор і спосіб створення клієнта (наприклад, потреба передати
+адаптер драйвера в конструктор) можуть відрізнятися. Звір цей шаблон з офіційною сторінкою про
+[використання Prisma з NestJS](https://docs.nestjs.com/recipes/prisma) і документацією Prisma для твоєї версії.
+</Aside>
+
+### Перший запит
+
+```ts
+@Injectable()
+export class MoviesService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  findAll() {
+    return this.prisma.movie.findMany();
+  }
+
+  create(title: string, year?: number) {
+    return this.prisma.movie.create({ data: { title, year } });
+  }
+}
+```
+
+`this.prisma.movie` — це **модель із твоєї схеми**; методи `findMany`, `create` типізовані. Спробуй
+передати в `data` неіснуюче поле — компілятор не пропустить.
+
+### Seed: початкові дані
+
+Для розробки й тестів корисні початкові дані (**seed**). Prisma підтримує скрипт seed, що запускається командою
+`npx prisma db seed` (його налаштовують у `package.json`/конфігу — деталі в документації Prisma «Seeding»).
+Приклад ідеї:
+
+```ts
+// prisma/seed.ts
+import { PrismaClient } from '@prisma/client';
+
+const prisma = new PrismaClient();
+
+async function main() {
+  await prisma.movie.createMany({
+    data: [
+      { title: 'Сталкер', year: 1979 },
+      { title: 'Відчуття', year: 2001 },
+    ],
+    skipDuplicates: true,
+  });
+}
+
+main().finally(() => prisma.$disconnect());
+```
+
+Для SDET seed — основа **відтворюваного стану** БД: тест починається з відомих даних.
+
+## Типові помилки
+
+1. **Закомітити `.env` з реальними даними.** Пароль у публічному репозиторії. Лише `.env.example` із заглушками; `.env` в `.gitignore`.
+2. **Змінити `schema.prisma`, але не створити міграцію.** Код і БД розходяться. Після змін: `migrate dev` — і коміт файлу міграції.
+3. **Редагувати вже застосовану міграцію вручну.** Ламає історію в інших середовищах. Потрібна зміна — нова міграція.
+4. **Запустити `migrate reset` не на тій БД.** Видаляє дані. Перед скиданням перевір `DATABASE_URL`.
+5. **Не перегенерувати клієнт після зміни схеми.** Типи старі, TS «не бачить» нових полів. `npx prisma generate` (його робить і `migrate dev`).
+6. **Використовувати `migrate dev` у CI.** Він для розробки; у CI — `migrate deploy`.
+7. **Створювати `new PrismaClient()` у кожному сервісі.** Багато з'єднань із БД. Один `PrismaService` як provider.
+
+## Документація та ресурси
+
+- [Prisma: документація](https://www.prisma.io/docs) — розділи Getting started, Prisma schema, Prisma Migrate. Почни з Quickstart для PostgreSQL.
+- [Nest: Prisma recipe](https://docs.nestjs.com/recipes/prisma) — інтеграція з Nest; перевір відповідність версії Prisma.
+- [Prisma: Seeding](https://www.prisma.io/docs) — знайди розділ про seed через пошук по документації.
+- [PostgreSQL: documentation](https://www.postgresql.org/docs/) — якщо треба зазирнути в SQL, який згенерувала міграція.
+
+## Практика
+
+Працюй у `apps/api` ([Портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: підключення
+
+Підніми PostgreSQL (локально або в контейнері), створи `.env` з `DATABASE_URL`, `.env.example` із заглушками,
+додай `.env` у `.gitignore`. Встанови Prisma, виконай `prisma init`.
+
+**Критерій готовності:** `npx prisma validate` проходить; `git status` не показує `.env`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як переконатись, що файл ігнорується git-ом?
+2. Команда `git check-ignore -v .env`.
+3. Додай рядок `.env` у `.gitignore` у корені `apps/api` або репозиторію.
+
+</details>
+
+### 🟡 Основне: схема й перша міграція
+
+Опиши моделі `Member`, `Movie`, `Event` як у прикладі, виконай `npx prisma migrate dev --name init`.
+Відкрий створений `migration.sql` і знайди в ньому `UNIQUE INDEX` на email і `FOREIGN KEY` на `hostId`.
+
+**Критерій готовності:** у БД є три таблиці (перевір `prisma studio` або `psql`); у репозиторії є тека міграції; ти вказуєш у SQL рядки, що відповідають `@unique` і `@relation`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який SQL-оператор створює обмеження унікальності?
+2. Відкрий файл у `prisma/migrations/...`.
+3. Шукай `CREATE UNIQUE INDEX` і `ADD CONSTRAINT ... FOREIGN KEY`.
+
+</details>
+
+### 🟡 Основне: `PrismaService` і перший ендпоінт
+
+Створи `PrismaModule`/`PrismaService`, перепиши `MoviesService` так, щоб `GET /movies` віддавав дані з БД, а `POST /movies` створював фільм.
+Додай seed на 3–5 фільмів.
+
+**Критерій готовності:** після `npx prisma db seed` `GET /movies` повертає фільми; `POST /movies` зберігає новий; після перезапуску застосунку дані лишаються.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який скоуп має провайдер `PrismaService`, і чому це добре?
+2. Prisma docs: розділ про seed і розділ CRUD.
+3. `this.prisma.movie.findMany()` / `this.prisma.movie.create({ data })`.
+
+</details>
+
+### 🔴 Виклик: міграція зміни схеми
+
+Додай до `Movie` обов'язкове поле `genre String`, але в БД уже є рядки. Створи міграцію так, щоб вона не втратила дані
+(наприклад, спершу зроби поле необов'язковим або задай `@default`). Опиши, чому одразу обов'язкове поле зламало б міграцію.
+
+**Критерій готовності:** міграція застосовується на БД із наявними даними; дані фільмів не зникли; у `README` 3–4 речення про вибір стратегії.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що БД робить із `NOT NULL`-колонкою, коли в таблиці вже є рядки без значення?
+2. Prisma docs: Prisma Migrate → розділ про customizing migrations.
+3. Зроби поле `genre String @default("unknown")` або `String?` — а потім окремою міграцією зроби обов'язковим.
+
+</details>
+
+### У портфоліо
+
+- `prisma/schema.prisma`, тека `prisma/migrations/`, `prisma/seed.ts`.
+- `.env.example` без секретів і запис про `.env` у `.gitignore`.
+- У `apps/api/README.md` — розділ «Як підняти БД і застосувати міграції» (3–5 команд).
+
+## Самоперевірка
+
+<details>
+<summary>З яких частин складається Prisma?</summary>
+
+Schema (опис моделей), Migrate (міграції), Client (типізований клієнт запитів).
+
+</details>
+
+<details>
+<summary>Чим `migrate dev` відрізняється від `migrate deploy`?</summary>
+
+`dev` — для розробника: створює й застосовує нові міграції, може скидати БД. `deploy` — для CI/prod: лише застосовує вже створені міграції.
+
+</details>
+
+<details>
+<summary>Чому `migrate reset` небезпечний?</summary>
+
+Видаляє всі дані в БД. Запускати можна лише локально, на розробницькій базі.
+
+</details>
+
+<details>
+<summary>Що буде, якщо змінити схему й не створити міграцію?</summary>
+
+Код (клієнт) очікує одну схему, а в БД інша. Запити падають, у CI — теж, бо там немає тієї зміни.
+
+</details>
+
+<details>
+<summary>Чому клієнт Prisma як provider, а не `new PrismaClient()` у кожному сервісі?</summary>
+
+Один екземпляр — одне керування з'єднаннями; зручна підміна в тестах через DI.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Що таке ORM і які компроміси він має?
+2. Які три частини складають Prisma?
+3. Що таке міграція й чому вона зберігається в git?
+4. Яку команду запускають у CI для застосування міграцій і чому не `migrate dev`?
+5. Як `@unique` і `@relation` у схемі проявляються в БД?
+6. **З пасткою.** Ти додав поле в `schema.prisma`, але тест не бачить його в типах. Що пропущено?
+   (Не перегенеровано клієнт: `prisma generate`/`migrate dev`.)
+
+</TabItem>
+<TabItem label="English">
+
+1. What is an ORM and what trade-offs does it bring?
+2. What are the three parts of Prisma?
+3. What is a migration and why is it kept in git?
+4. Which command applies migrations in CI and why not `migrate dev`?
+5. How do `@unique` and `@relation` in the schema show up in the database?
+6. **Trap.** You added a field to `schema.prisma` but your code doesn't see it in the types. What did you miss?
+   (The client wasn't regenerated: `prisma generate` / `migrate dev`.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Команда |
+|---|---|
+| Ініціалізація | `npx prisma init` |
+| Створити й застосувати міграцію | `npx prisma migrate dev --name <імʼя>` |
+| Застосувати в CI/prod | `npx prisma migrate deploy` |
+| Чиста локальна БД | `npx prisma migrate reset` (видаляє дані!) |
+| Згенерувати клієнт | `npx prisma generate` |
+| Подивитися дані | `npx prisma studio` |
+| Seed | `npx prisma db seed` |
+
+**Золоті правила**
+
+1. Схема й міграції в git; `.env` ніколи.
+2. Застосовану міграцію не редагують: нова зміна — нова міграція.
+3. У CI — `migrate deploy`; `reset` — лише на своїй локальній БД.
+
+<LessonProgress module="t05-nestjs" lesson="06-prisma-setup" />

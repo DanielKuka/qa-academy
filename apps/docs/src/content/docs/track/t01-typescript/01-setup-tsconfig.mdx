@@ -1,0 +1,386 @@
+---
+title: "Проєкт на TS: tsconfig, strict, запуск (tsx, tsc)"
+description: "Після уроку ти створиш TypeScript-проєкт з нуля, увімкнеш strict і зрозумієш, чим відрізняється запуск через tsx від перевірки через tsc."
+sidebar:
+  order: 1
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Змінні, значення і типи](/modules/01-javascript/01-variables-types/) · [Модулі](/modules/01-javascript/13-modules/) (досить загального розуміння `import`/`export`).
+> **Час:** ≈ 3 год
+
+## Навіщо це SDET
+
+Типовий день інженера якості без TypeScript:
+
+- Тест падає в CI з `Cannot read properties of undefined (reading 'id')`. Причина: API повернув `null`
+  замість об'єкта, а в коді ніхто цього не передбачив. Знайшли лише о 23:00 у логах.
+- Хтось перейменував поле `memberId` на `member_id` у відповіді API. Усі 40 тестів, що читали
+  `memberId`, мовчки отримали `undefined` і перевіряють не те.
+
+TypeScript ловить обидва випадки **до запуску**: редактор підкреслює помилку, а `tsc` у CI не пропустить
+зламаний код. Але лише якщо проєкт налаштований правильно. Поганий `tsconfig` дає ілюзію безпеки:
+код «на TypeScript», а типи не перевіряють нічого. Цей урок — про те, щоб фундамент був чесним.
+
+## Концепція
+
+### Що таке TypeScript простими словами
+
+TypeScript (TS) — це JavaScript плюс **описи типів**. Ти додаєш підказки («це число», «це рядок або
+`null`»), а спеціальна програма — **компілятор** (`tsc`) — читає код і перевіряє, чи узгоджуються ці
+підказки. Потім типи **стираються**, і лишається звичайний JS.
+
+```ts
+function double(n: number): number {
+  return n * 2;
+}
+
+double(21);      // ок
+double('21');    // помилка ще до запуску: рядок не є числом
+```
+
+Важлива думка, яку варто запам'ятати: **типи існують лише під час написання коду.** Під час
+запуску програма про них нічого не знає. Тому TS не захистить від неправильних даних, що прийшли
+з мережі (до цього ми дійдемо в [уроці про валідацію](/track/t01-typescript/11-runtime-validation/)).
+
+### Два різні дії: перевірити і запустити
+
+Це найчастіше плутають, тож розділимо чітко.
+
+| Дія | Інструмент | Що робить |
+|---|---|---|
+| **Перевірити типи** | `tsc --noEmit` | Читає код, показує помилки типів, нічого не створює |
+| **Запустити код** | `tsx` (або Node) | Прибирає типи й виконує JS, **не перевіряючи** їх |
+
+`tsx` швидкий, бо не думає про типи. Тому TS-проєкт завжди має **обидві** команди: запуск для
+розробки й `tsc --noEmit` як перевірку (її ставлять у CI та перед комітом).
+
+### Створюємо проєкт крок за кроком
+
+Потрібен Node.js (з курсу — 24). Усі команди — у порожній теці майбутнього портфоліо-репозиторію:
+
+```sh
+npm init -y
+npm install --save-dev typescript tsx @types/node
+npx tsc --init
+```
+
+- `typescript` — компілятор `tsc`.
+- `tsx` — запускач TS-файлів.
+- `@types/node` — описи типів для вбудованих модулів Node (`node:fs`, `process` тощо).
+  Без нього TS не знає, що таке `process.env`.
+- `npx tsc --init` створює `tsconfig.json` із купою закоментованих опцій.
+
+У `package.json` додай `"type": "module"` (працюємо з ES-модулями, як у курсі) і скрипти:
+
+```json
+{
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  }
+}
+```
+
+Створи `src/index.ts`:
+
+```ts
+const club: string = 'Кіноклуб';
+console.log(`Вітаємо в клубі: ${club}`);
+```
+
+Запусти `npm run dev` і `npm run typecheck`. Перше друкує текст, друге мовчить, тобто помилок немає.
+
+### `tsconfig.json`: мінімальний робочий варіант
+
+Файл `tsconfig.json` — це налаштування компілятора. Замість сотні опцій з `--init` візьмемо
+короткий осмислений набір:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src"]
+}
+```
+
+Розберемо, що тут навіщо:
+
+| Опція | Що означає простою мовою |
+|---|---|
+| `target` | У яку версію JS «перекладати». `ES2022` підходить для сучасного Node |
+| `module`, `moduleResolution` | Як шукати й розуміти `import`. `NodeNext` повторює правила самого Node |
+| `strict` | **Головний перемикач суворості** (див. нижче) |
+| `noUncheckedIndexedAccess` | `arr[0]` має тип «елемент або `undefined`», бо елемента може не бути |
+| `noImplicitReturns` | Якщо функція десь повертає значення, то має повертати на всіх шляхах |
+| `skipLibCheck` | Не перевіряти `.d.ts` чужих бібліотек: швидше, менше шуму |
+| `noEmit` | Не створювати `.js`-файли: збірку й запуск робить `tsx` |
+| `include` | Які теки дивитись |
+
+<Aside type="note" title="Версія TypeScript">
+Значення за замовчуванням змінюються між версіями (в нових версіях `strict` може бути вже
+увімкнений за замовчуванням). Ми вказуємо важливі опції явно, щоб проєкт поводився однаково
+всюди. Перевір примітки до релізу своєї версії на typescriptlang.org.
+</Aside>
+
+### `strict`: що саме він вмикає
+
+`"strict": true` — це «пакет» з кількох прапорців. Щоб розуміти повідомлення компілятора, знай
+головні:
+
+| Прапорець | Що вимагає | Приклад помилки без нього |
+|---|---|---|
+| `noImplicitAny` | Не лишати параметри без типу «за мовчанням `any`» | `function f(x)` приймає що завгодно |
+| `strictNullChecks` | `null` і `undefined` — окремі типи, а не «частина кожного» | `user.name` ламається, коли `user` дорівнює `null` |
+| `strictFunctionTypes` | Строга перевірка типів параметрів функцій-аргументів | Підсунули callback не з тими параметрами |
+| `strictPropertyInitialization` | Поле класу має отримати значення в конструкторі | Поле лишилось `undefined` |
+| `useUnknownInCatchVariables` | У `catch (e)` змінна `e` має тип `unknown`, а не `any` | Читаєш `e.message`, а кинули рядок |
+| `noImplicitThis` | `this` має відомий тип | `this` «загубився» в callback |
+
+Найважливіший для тебе — **`strictNullChecks`**. Подивись на різницю:
+
+```ts
+function findMember(id: number): { name: string } | undefined {
+  return id === 1 ? { name: 'Оля' } : undefined;
+}
+
+const m = findMember(2);
+console.log(m.name);   // помилка: "m" можливо дорівнює undefined
+```
+
+Без `strict` цей рядок скомпілювався б і впав би під час тесту. З `strict` компілятор змушує
+подумати про випадок «не знайшли». Це і є та вбудована перевірка контрактів, заради якої ми вчимо TS.
+
+### Що таке `any` і чому з ним обережно
+
+`any` вимикає перевірку для значення: «роби що хочеш». Це аварійний вихід, а не інструмент.
+
+```ts
+let data: any = 'рядок';
+data.toFixed(2);   // TS мовчить, а під час запуску впаде
+```
+
+Правило модуля: **без `any`**. Коли тип невідомий, є кращі інструменти (`unknown`, generics), їх
+вивчимо в наступних уроках.
+
+### `import` і розширення `.js`
+
+З `module: NodeNext` та `"type": "module"` Node вимагає в імпортах **вказувати розширення**.
+Дивина: пишемо `.js`, хоча файл називається `.ts`:
+
+```ts
+// src/index.ts
+import { greet } from './greet.js';   // файл на диску: src/greet.ts
+```
+
+Чому так: TS не переписує шляхи, а в рантаймі існуватиме саме `.js`. Це частий подив новачків, тож
+відразу запам'ятай.
+
+### Помилки компілятора: як читати
+
+```text
+src/index.ts:7:13 - error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
+```
+
+Читай справа наліво по суті: що передали (`string`), що чекали (`number`). Код `TS2345` корисно
+гуглити. Перший рядок помилки зазвичай найінформативніший; довгі «хвости» нижче — деталі.
+
+## Типові помилки
+
+1. **Запускають через `tsx` і думають, що типи перевірено.** `tsx` типи ігнорує. Завжди
+   запускай також `npm run typecheck`, а в CI став його окремим кроком.
+2. **Вимкнений `strict`.** Тоді `null`/`undefined` «вільні», а `any` з'являється непомітно. Лишай
+   `"strict": true` з першої хвилини; увімкнути його пізніше в великому проєкті значно болючіше.
+3. **Імпорт без розширення.** `import './greet'` у режимі `NodeNext` дає помилку. Пиши `./greet.js`.
+4. **Забули `@types/node`.** Помилка `Cannot find name 'process'`. Встанови пакет у `devDependencies`.
+5. **Гасять помилку через `// @ts-ignore` або `as any`.** Це ховає проблему, а не лікує її. Якщо
+   зовсім не можна обійтись, пиши `// @ts-expect-error` із коментарем-поясненням: він сам
+   нагадає прибрати рядок, коли помилка зникне.
+6. **`tsconfig.json` не бачить файли.** Перевір `include`: файл поза `src` не перевірятиметься.
+
+## Документація та ресурси
+
+1. [TypeScript Handbook: The Basics](https://www.typescriptlang.org/docs/handbook/2/basic-types.html) — перші сторінки: що таке статична типізація й `tsc`.
+2. [TSConfig Reference](https://www.typescriptlang.org/tsconfig/) — довідник усіх опцій; шукай `strict`, `noUncheckedIndexedAccess` і читай пояснення до кожної.
+3. [tsx](https://tsx.is/) — офіційний сайт запускача: як запускати файли й режим `watch`.
+4. [TypeScript for JavaScript Programmers](https://www.typescriptlang.org/docs/handbook/typescript-in-5-minutes.html) — швидкий огляд для тих, хто знає JS.
+5. [typescript-eslint: Getting Started](https://typescript-eslint.io/getting-started/) — підключення ESLint до TS-проєкту (знадобиться в практиці).
+
+## Практика
+
+Усе робимо в **портфоліо-репозиторії** ([опис](/track/portfolio/)) або в теці `playground/`.
+
+### 🟢 Розминка: перший TS-проєкт
+
+Створи теку, виконай кроки з розділу «Створюємо проєкт», додай `tsconfig.json` із цього уроку й файл
+`src/index.ts`.
+
+**Готово, коли:** `npm run dev` друкує привітання, `npm run typecheck` завершується без помилок.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка команда ставить пакети лише для розробки? Що означає прапорець `--save-dev`?
+2. Подивись у `package.json`: чи є розділ `scripts`? Чи збігається назва скрипта з тим, що ти запускаєш?
+3. Мінімальний скрипт: `"dev": "tsx src/index.ts"`.
+
+</details>
+
+### 🟡 Основне: відчути `strict`
+
+1. У `src/index.ts` напиши функцію `findMember(id: number)`, яка повертає `{ name: string }` або `undefined`,
+   і звернись до `.name` результату без перевірки.
+2. Подивись на помилку. Потім виправ код: перевірка через `if`.
+3. Тимчасово постав `"strict": false`, перевір, що помилка зникла (і подумай, чому це небезпечно). Поверни `true`.
+4. Створи другий файл `src/greet.ts` з експортованою функцією й імпортуй її в `index.ts`.
+
+**Готово, коли:** при `strict: true` `npm run typecheck` показує помилку на кроці 1 і мовчить після
+виправлення; імпорт із `./greet.js` працює в `npm run dev`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме компілятор вважає типом змінної, яка може бути `undefined`?
+2. Розділ уроку про `strictNullChecks`; у Handbook шукай «Narrowing».
+3. Перевірка: `if (m === undefined) return;` або `if (m) console.log(m.name)`.
+
+</details>
+
+### 🔴 Виклик: ESLint і CI-готовність
+
+Підключи ESLint із `typescript-eslint` за інструкцією з Getting Started. Додай скрипт `lint`.
+Додай загальний скрипт `check`, що послідовно запускає `typecheck` і `lint`.
+
+**Готово, коли:** `npm run check` проходить на чистому коді й падає, якщо ти навмисно напишеш
+`const x: any = 1` (увімкни правило `no-explicit-any` — воно є в рекомендованому наборі) або
+залишиш неіснуючу змінну.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який файл конфігурації використовує сучасний ESLint (flat config)?
+2. Інструкція на typescript-eslint.io/getting-started — синтаксис залежить від версії, тож копіюй актуальний.
+3. Скрипт: `"check": "npm run typecheck && npm run lint"`.
+
+</details>
+
+### У портфоліо
+
+- Репозиторій з `package.json`, `tsconfig.json` (зі `strict`) і скриптами `dev`, `typecheck`, `lint`, `check`.
+- Файл `README.md` з двома реченнями: як запустити проєкт і як перевірити типи.
+- Теку `src/` з `index.ts`.
+
+## Самоперевірка
+
+<details>
+<summary>Чим відрізняється запуск через `tsx` від `tsc --noEmit`?</summary>
+
+`tsx` прибирає типи й виконує код без перевірки. `tsc --noEmit` лише перевіряє типи й нічого не
+запускає та не створює. Потрібні обидва.
+
+</details>
+
+<details>
+<summary>Що станеться з типами під час виконання програми?</summary>
+
+Їх уже немає: типи стираються при компіляції. Тому TS не перевіряє дані, що прийшли ззовні
+(відповідь API, файл, env).
+
+</details>
+
+<details>
+<summary>Навіщо `strictNullChecks`?</summary>
+
+Робить `null` і `undefined` окремими типами. Компілятор змушує перевіряти їх до використання,
+тож зникає цілий клас помилок «Cannot read properties of undefined».
+
+</details>
+
+<details>
+<summary>Чому в імпорті пишемо `./greet.js`, коли файл `greet.ts`?</summary>
+
+TS не змінює шляхи в коді. Під час запуску існуватиме `.js`, а `NodeNext` вимагає явне розширення.
+
+</details>
+
+<details>
+<summary>Для чого `@types/node`?</summary>
+
+Містить описи типів вбудованих API Node (`process`, `node:fs`…). Без нього TS не знає про них.
+
+</details>
+
+<details>
+<summary>Чим `@ts-expect-error` кращий за `@ts-ignore`?</summary>
+
+Він вимагає, щоб у наступному рядку **була** помилка. Коли її виправлять, компілятор сам підкаже
+прибрати коментар.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Що робить `strict: true`?** Вмикає групу суворих перевірок: `noImplicitAny`, `strictNullChecks`,
+   `strictFunctionTypes` та інші. Найважливіша — `strictNullChecks`.
+2. **Чим `tsc` відрізняється від `tsx`?** `tsc` — компілятор і перевіряльник типів; `tsx` — швидкий запускач,
+   що типи ігнорує.
+3. **Чому типи не захищають від поганих даних із API?** Бо стираються після компіляції. Потрібна
+   валідація під час виконання.
+4. **Навіщо `skipLibCheck`?** Пропускає перевірку `.d.ts` залежностей: швидше й менше чужого шуму.
+5. **Що таке `noUncheckedIndexedAccess`?** Робить `arr[i]` типу «елемент або `undefined`».
+6. **З пасткою: «У нас код на TS, значить помилок типів у проді не буде». Чи так?** Ні. Типи стираються;
+   дані з мережі можуть не відповідати очікуваному, а `any`, `as` і `@ts-ignore` обходять перевірку.
+   Додатково `tsx` запускає код без перевірки типів.
+
+</TabItem>
+<TabItem label="English">
+
+1. **What does `strict: true` do?** It turns on a bundle of strict checks such as `noImplicitAny`,
+   `strictNullChecks` and `strictFunctionTypes`. `strictNullChecks` matters most.
+2. **How is `tsc` different from `tsx`?** `tsc` is the compiler and type checker. `tsx` is a fast runner that
+   strips types without checking them.
+3. **Why don't types protect you from bad API data?** They are erased at runtime. You need runtime validation.
+4. **What is `skipLibCheck` for?** It skips type checking of dependency `.d.ts` files: faster builds, less noise.
+5. **What does `noUncheckedIndexedAccess` change?** `arr[i]` becomes "element or `undefined`".
+6. **Trap: "Our code is TypeScript, so there can be no type errors in production." True?** No. Types are erased,
+   network data may not match expectations, and `any`, `as` or `@ts-ignore` bypass the checks. Also, `tsx`
+   runs code without type checking.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Команда / налаштування |
+|---|---|
+| Створити проєкт | `npm init -y` → `npm i -D typescript tsx @types/node` |
+| Згенерувати конфіг | `npx tsc --init` |
+| Запустити файл | `npx tsx src/index.ts` |
+| Перевірити типи | `npx tsc --noEmit` |
+| Режим спостереження | `npx tsx watch src/index.ts` |
+| Імпорт локального файлу | `import { x } from './file.js'` |
+| Тимчасово погасити помилку | `// @ts-expect-error причина` |
+
+**Золоті правила**
+
+1. `"strict": true` з першого дня.
+2. Запуск і перевірка типів — це дві різні команди; CI запускає `typecheck`.
+3. `any` — не інструмент; `unknown` і generics ми вивчимо далі.
+
+<LessonProgress module="t01-typescript" lesson="01-setup-tsconfig" />

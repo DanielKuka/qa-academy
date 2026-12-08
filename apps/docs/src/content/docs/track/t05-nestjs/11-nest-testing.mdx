@@ -1,0 +1,488 @@
+---
+title: "Тести бекенду: unit, e2e з supertest"
+description: "Напишеш unit-тести сервісів із підміненими залежностями й e2e-тести API на справжній БД з ізоляцією даних, і знатимеш, що покривати."
+sidebar:
+  order: 11
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Конфіг і документація: @nestjs/config, OpenAPI/Swagger](/track/t05-nestjs/10-config-swagger/) · [Providers і dependency injection](/track/t05-nestjs/03-providers-di/) · [БД у тестах: node-postgres, seed, очищення, ізоляція](/track/t04-sql-postgres/09-db-in-tests/)
+> **Час:** ≈ 7 год
+
+## Навіщо це SDET
+
+Це урок, заради якого ми будували API: тепер ти тестуєш систему, яку **знаєш зсередини**. Ти бачиш, чим відрізняється
+тест, що б'є у вигадану заглушку, від тесту, який справді перевіряє поведінку; чому e2e без чистки даних стає лотереєю;
+чому моки, що повторюють реалізацію, нічого не доводять.
+
+Типові історії з практики:
+
+- E2E-набір зелений локально й червоний на CI, бо тести залежать від порядку виконання: перший створює учасника, другий його «знаходить».
+- Unit-тест із повним моком Prisma проходить, а реальний запит падає — мок не знає про унікальне обмеження в БД.
+- Тест реєстрації «лікують» `sleep(2000)`, бо `bcrypt` повільний, замість зменшити вартість хешування в тестовому середовищі.
+
+Різні рівні тестів ловлять різні баги. Задача — розподілити їх свідомо.
+
+## Концепція
+
+### Що де тестувати
+
+| Рівень | Що піднято | Що перевіряє | Швидкість |
+|---|---|---|---|
+| **Unit** | один клас, залежності підмінені | логіка сервісу, гілки, помилки | мілісекунди |
+| **Integration** | сервіс + справжня БД | запити Prisma, обмеження, зв'язки | десятки мс |
+| **E2E** (end-to-end для API) | увесь застосунок + БД, виклики по HTTP | контракт: статуси, тіла, guard-и, валідація | сотні мс |
+
+Правило: **бізнес-правила** — найдешевше перевіряти unit-тестами; **контракт і взаємодію шарів** — e2e. Не намагайся
+покрити все e2e: повільно. Не намагайся покрити все unit: пропустиш інтеграційні баги (унікальність, зв'язки, guard-и).
+
+### Інструменти з коробки
+
+Проєкт, створений `nest new`, уже містить **Jest** (тестовий раннер) і **supertest** (HTTP-клієнт для тестів без запуску сервера на порту).
+
+```sh
+npm run test        # unit: файли *.spec.ts поряд із кодом
+npm run test:e2e    # e2e: файли *.e2e-spec.ts у теці test/
+npm run test:cov    # покриття
+```
+
+<Aside type="note" title="Версії шаблону">
+Раннер, формат імпорту `supertest` (`import request from 'supertest'` чи `import * as request`) і конфіг залежать від версії
+шаблону Nest CLI. Дотримуйся того, що згенерував твій проєкт, і документації [Nest: Testing](https://docs.nestjs.com/fundamentals/testing).
+</Aside>
+
+### Unit-тест сервісу з підміненими залежностями
+
+Ось де окупається DI з уроку 3. Перевіримо правило «неіснуюча подія → `NotFoundException`» без БД:
+
+```ts
+import { Test } from '@nestjs/testing';
+import { NotFoundException } from '@nestjs/common';
+import { EventsService } from './events.service';
+import { PrismaService } from '../prisma/prisma.service';
+
+describe('EventsService', () => {
+  let service: EventsService;
+  const prismaMock = {
+    event: { findUnique: jest.fn() },
+  };
+
+  beforeEach(async () => {
+    jest.resetAllMocks();
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        EventsService,
+        { provide: PrismaService, useValue: prismaMock },
+      ],
+    }).compile();
+
+    service = moduleRef.get(EventsService);
+  });
+
+  it('кидає NotFoundException, якщо події немає', async () => {
+    prismaMock.event.findUnique.mockResolvedValue(null);
+
+    await expect(service.findOne(42)).rejects.toBeInstanceOf(NotFoundException);
+    expect(prismaMock.event.findUnique).toHaveBeenCalledWith({ where: { id: 42 } });
+  });
+
+  it('повертає подію, якщо вона є', async () => {
+    const event = { id: 1, title: 'Вечір Кубрика' };
+    prismaMock.event.findUnique.mockResolvedValue(event);
+
+    await expect(service.findOne(1)).resolves.toEqual(event);
+  });
+});
+```
+
+Розбір:
+
+- `Test.createTestingModule` збирає **мінімальний** модуль для тесту.
+- `{ provide: PrismaService, useValue: prismaMock }` — підміна залежності фейком (так само, як ми робили вручну в уроці 3).
+- `jest.fn()` — функція-шпигун; `mockResolvedValue` задає, що вона «поверне» проміс зі значенням.
+- Перевіряємо **поведінку** (результат/виняток), а не кожен внутрішній виклик. `toHaveBeenCalledWith` доречний там, де аргумент — суть поведінки.
+
+Скільки мокати? Мок має спрощувати, а не відтворювати реалізацію. Якщо тест складається здебільшого з налаштування моків, його вартість більша за користь, і
+це сигнал перенести перевірку на рівень інтеграції.
+
+### E2E: застосунок, база й HTTP
+
+Принцип: піднімаємо **справжній** застосунок із **тестовою БД** і б'ємо по ньому як клієнт.
+
+#### Крок 1. Спільна конфігурація застосунку
+
+Щоб тест бачив той самий застосунок, що й прод, винеси налаштування з `main.ts` у функцію:
+
+```ts
+// src/app.setup.ts
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { AllExceptionsFilter } from './common/all-exceptions.filter';
+
+export function configureApp(app: INestApplication): void {
+  app.useGlobalPipes(
+    new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }),
+  );
+  app.useGlobalFilters(new AllExceptionsFilter());
+}
+```
+
+І в `main.ts`, і в тесті викликай `configureApp(app)`. Так ти не отримаєш «в тесті працює, а в проді ні» (див. урок 1).
+
+#### Крок 2. Каркас e2e-тесту
+
+```ts
+import { Test } from '@nestjs/testing';
+import type { INestApplication } from '@nestjs/common';
+import request from 'supertest';
+import { AppModule } from '../src/app.module';
+import { configureApp } from '../src/app.setup';
+
+describe('Events (e2e)', () => {
+  let app: INestApplication;
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    app = moduleRef.createNestApplication();
+    configureApp(app);
+    await app.init();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  it('GET /health -> 200', async () => {
+    const res = await request(app.getHttpServer()).get('/health');
+    expect(res.status).toBe(200);
+  });
+});
+```
+
+`request(app.getHttpServer())` дозволяє робити запити без відкриття порту. `app.close()` обов'язковий: інакше Jest повідомить про «відкриті хендли» і не завершиться.
+
+#### Крок 3. Окрема БД і міграції
+
+- Окремий `DATABASE_URL` для тестів (`.env.test`, база `movieclub_test`). **Ніколи** не запускай e2e на БД розробки.
+- Перед запуском застосуй міграції: `npx prisma migrate deploy` (урок 6). Зручно як npm-скрипт, що виконується перед тестами.
+- Запускай тести послідовно, якщо вони ділять одну БД: `jest --runInBand` (опція Jest `-i`). Паралельні воркери на одній БД створять гонки.
+
+Приклад скриптів `package.json` (адаптуй до свого проєкту; зміну змінної середовища на Windows і macOS роби переносимим способом, наприклад пакетом `cross-env`):
+
+```json
+{
+  "scripts": {
+    "test:e2e": "jest --config ./test/jest-e2e.json --runInBand",
+    "pretest:e2e": "cross-env NODE_ENV=test prisma migrate deploy"
+  }
+}
+```
+
+#### Крок 4. Ізоляція даних
+
+Кожен тест має **починати з відомого стану** й не залежати від сусідів. Є два підходи, комбінуй їх:
+
+1. **Очищення між тестами.** `beforeEach` чистить таблиці у порядку, що поважає зовнішні ключі, або одним запитом:
+
+```ts
+import { PrismaService } from '../src/prisma/prisma.service';
+
+async function resetDb(prisma: PrismaService) {
+  await prisma.$executeRawUnsafe(
+    'TRUNCATE TABLE "Vote", "Event", "Movie", "Member" RESTART IDENTITY CASCADE',
+  );
+}
+```
+
+   Імена таблиць Prisma за замовчуванням збігаються з назвами моделей (у лапках, бо регістр). Перевір у БД. `Unsafe` у назві методу означає, що ти відповідаєш за те, що
+   у рядок не потрапляє користувацький ввід; тут це константа, тож безпечно.
+
+2. **Унікальні дані в кожному тесті.** Генеруй email із унікальним суфіксом, щоб тести не конфліктували навіть без очищення:
+
+```ts
+let counter = 0;
+export const uniqueEmail = (prefix = 'user') => `${prefix}-${Date.now()}-${counter++}@example.test`;
+```
+
+#### Крок 5. Хелпери, щоб тести читались
+
+```ts
+async function registerAndLogin(app: INestApplication, email: string): Promise<string> {
+  const password = 'S3cret-pass!';
+  await request(app.getHttpServer()).post('/auth/register').send({ email, password }).expect(201);
+  const res = await request(app.getHttpServer()).post('/auth/login').send({ email, password }).expect(201);
+  return res.body.accessToken as string;
+}
+```
+
+(Статус логіну — `201` чи `200` — залежить від твоєї реалізації; для `POST` Nest за замовчуванням дає `201`. Зафіксуй свій вибір і дотримуйся.)
+
+Тест, що користується хелпером:
+
+```ts
+it('другий голос того ж учасника -> 409', async () => {
+  const token = await registerAndLogin(app, uniqueEmail());
+  const movie = await prisma.movie.create({ data: { title: 'Сталкер' } });
+  const event = await createEvent(app, token); // ще один хелпер
+
+  await request(app.getHttpServer())
+    .post(`/events/${event.id}/votes`)
+    .set('Authorization', `Bearer ${token}`)
+    .send({ movieId: movie.id })
+    .expect(201);
+
+  const second = await request(app.getHttpServer())
+    .post(`/events/${event.id}/votes`)
+    .set('Authorization', `Bearer ${token}`)
+    .send({ movieId: movie.id });
+
+  expect(second.status).toBe(409);
+});
+```
+
+Бачиш, що тут працює все, що ми будували: валідація, guard, зв'язки, унікальне обмеження, перетворення помилок.
+
+### Підміна на рівні e2e: `overrideProvider`
+
+Іноді в e2e треба підмінити зовнішнє (поштовий сервіс, годинник). Це робиться при складанні модуля:
+
+```ts
+const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+  .overrideProvider(CLOCK)
+  .useValue({ now: () => new Date('2030-01-01T00:00:00Z') })
+  .compile();
+```
+
+Так ти контролюєш час у e2e — той самий принцип «недетерміноване загортаємо в провайдер» з уроку 3.
+
+### Що покривати: перелік для нашого API
+
+З попередніх уроків у тебе вже є готові матриці. Збери їх у тести:
+
+| Область | Приклади тестів |
+|---|---|
+| Автентифікація | реєстрація, дубль email (`409`), нормалізація регістру, поганий пароль (`400`), вхід, однакова помилка для неіснуючого email і неправильного пароля |
+| Авторизація | матриця «маршрут × роль» з уроку 8; прострочений токен; чужа подія |
+| Валідація | таблиця негативних випадків з уроку 5: відсутнє поле, не той тип, межа, зайве поле |
+| Події | CRUD, `404`, формат помилки |
+| Голосування | один голос на подію, голос за неіснуючий фільм, паралельні голоси (`Promise.all`) |
+| Список | пагінація без дублів/пропусків, фільтри в комбінації, `total` |
+| Витоки | відповідь не містить `passwordHash`; у `500` немає стеку |
+
+### Швидкість і стабільність
+
+- Зменши вартість `bcrypt` у тестовому середовищі (наприклад, окрема змінна конфігу), інакше кожна реєстрація гальмує набір. Це **налаштування**, а не `sleep`.
+- Не покладайся на порядок тестів і на дані, створені іншими тестами.
+- Тримай e2e **небагато, але змістовно**: контрактні перевірки й критичні сценарії. Детальні гілки логіки — в unit.
+- Для діагностики падіння має бути видно запит і відповідь: у повідомленні `expect` додавай тіло відповіді, коли статус не збігся.
+
+```ts
+function expectStatus(res: { status: number; body: unknown }, expected: number): void {
+  if (res.status !== expected) {
+    throw new Error(`Expected ${expected}, got ${res.status}: ${JSON.stringify(res.body)}`);
+  }
+}
+```
+
+Такий хелпер замість голого `expect(res.status).toBe(201)` одразу показує тіло помилки, і причину падіння видно без повторного запуску.
+
+## Типові помилки
+
+1. **E2E на БД розробки.** Тести стирають або «забруднюють» дані. Окрема БД і окремий `.env.test`.
+2. **Тести залежать від порядку й спільних даних.** Падають при перестановці чи паралельному запуску. Кожен тест готує свої дані й очищає.
+3. **Не повторити конфігурацію з `main.ts`.** У тесті немає `ValidationPipe`/фільтра, і тест перевіряє не той API. Винеси `configureApp`.
+4. **Мокати все.** Unit-тест із повним моком БД не знає про обмеження, зв'язки й помилки Prisma. Для цього — e2e/інтеграційні.
+5. **Забути `app.close()` і `prisma.$disconnect()`.** Jest не завершується, з'єднання лишаються відкритими.
+6. **«Лікувати» флейк `sleep`.** Причина — повільний хеш, гонка чи спільні дані; шукай і виправляй її, а не чекай.
+7. **Перевіряти лише статус.** Додавай перевірку тіла й відсутності витоків (`passwordHash`, стек). Статус `200` із неправильним тілом — також баг.
+8. **Очікувати, що паралельні воркери Jest безпечні на одній БД.** Використовуй `--runInBand` або окрему схему/БД на воркер.
+
+## Документація та ресурси
+
+- [Nest: Testing](https://docs.nestjs.com/fundamentals/testing) — `Test.createTestingModule`, `overrideProvider`, e2e із supertest. Прочитай повністю.
+- [Jest: Getting started](https://jestjs.io/docs/getting-started) і [Mock functions](https://jestjs.io/docs/mock-functions) — `jest.fn`, `mockResolvedValue`.
+- [supertest на GitHub](https://github.com/ladjs/supertest) — API `request(...).get().set().send().expect()`.
+- [Prisma: документація](https://www.prisma.io/docs) — знайди розділ про unit/integration-тестування з Prisma Client.
+- [Full Stack Open, частина 4](https://fullstackopen.com/en/part4) — тестування бекенду з окремою тестовою БД на іншому стеку; ідеї ті самі.
+
+## Практика
+
+Працюй у `apps/api` ([Портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: перший unit-тест
+
+Напиши `events.service.spec.ts` з двома тестами для `findOne` (знайдено/не знайдено) на мокнутому `PrismaService`.
+
+**Критерій готовності:** `npm run test` зелений; якщо в сервісі зламати умову `if (!event)`, один із тестів стає червоним.
+
+<details>
+<summary>Підказки</summary>
+
+1. Які залежності потрібні сервісу і чим їх підмінити?
+2. Nest: Testing, розділ про unit tests.
+3. `{ provide: PrismaService, useValue: { event: { findUnique: jest.fn() } } }`
+
+</details>
+
+### 🟡 Основне: інфраструктура e2e
+
+Створи `configureApp`, `.env.test` (окрема БД), скрипт `pretest:e2e` із `prisma migrate deploy`, `resetDb` у `beforeEach`.
+Напиши e2e-тест `GET /health` і перший тест `POST /auth/register`.
+
+**Критерій готовності:** `npm run test:e2e` запускається з чистої БД, тест реєстрації проходить двічі поспіль (чистка працює), БД розробки не змінюється (перевір `prisma studio`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому тест реєстрації може впасти вдруге без чистки?
+2. Нагадай собі обмеження `@unique` на `email`.
+3. Підключи `.env.test` через `NODE_ENV=test` та `envFilePath`; `cross-env` для переносимості Windows/macOS.
+
+</details>
+
+### 🟡 Основне: матриця доступу в тестах
+
+Реалізуй хелпери `registerAndLogin`, `createAdmin` (через Prisma) і напиши тести для 5–6 комірок матриці з уроку 8 (мінімум: без токена → `401`, звичайний учасник на `DELETE` → `403`, адмін → `204`, чужа подія).
+
+**Критерій готовності:** усі тести зелені; якщо прибрати `@Roles('ADMIN')` із `DELETE`, відповідний тест червоніє.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як створити адміна, якщо реєстрація не дозволяє задати роль?
+2. Подумай про прямий запис у БД через `PrismaService` у тесті.
+3. `app.get(PrismaService)` дає той самий екземпляр, що використовує застосунок.
+
+</details>
+
+### 🟡 Основне: голосування й пагінація
+
+Напиши тести: дубль голосу → `409`; голос за неіснуючий фільм → `404`; три сторінки по 10 покривають 25 подій без дублів.
+
+**Критерій готовності:** зелені; для пагінації тест збирає id з усіх сторінок і порівнює з очікуваною множиною.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як створити 25 подій швидко?
+2. Prisma `createMany` або цикл із хелпером.
+3. `new Set(ids).size` і `toBe(25)`.
+
+</details>
+
+### 🔴 Виклик: гонка й «мутаційна» перевірка
+
+(1) Тест із `Promise.all`: 10 одночасних голосів одного учасника → рівно один `201`. (2) Зроби «ручну мутацію»: тимчасово зламай код
+(прибери `@@unique`, поміняй `403` на `401`, прибери `whitelist`) і перевір, що **принаймні один** тест червоніє для кожної поломки. Якщо ні —
+знайдено дірку в тестах.
+
+**Критерій готовності:** таблиця «мутація → який тест її впіймав» у `README` (мінімум 4 мутації), без жодної непійманої.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який інваріант порушує кожна мутація?
+2. Це ручна форма «mutation testing» — ідея, що тести мають ловити зламаний код.
+3. Не забудь повертати код у початковий стан після кожної мутації (`git restore`).
+
+</details>
+
+### У портфоліо
+
+- Unit-тести сервісів і e2e-набір у `apps/api/test`, що запускається однією командою `npm run test:e2e` з чистої БД.
+- Хелпери (`registerAndLogin`, `resetDb`, фабрики) — зародок data-шару, який ти розвинеш у модулі власного фреймворку.
+- Таблиця «мутація → тест» у `apps/api/README.md`.
+
+## Самоперевірка
+
+<details>
+<summary>Чим unit відрізняється від e2e для API?</summary>
+
+Unit перевіряє клас ізольовано з підміненими залежностями; e2e піднімає застосунок із БД й перевіряє контракт по HTTP, включно з guard-ами, валідацією й БД.
+
+</details>
+
+<details>
+<summary>Навіщо `configureApp` спільна для `main.ts` і тестів?</summary>
+
+Щоб e2e тестував застосунок із тими самими pipes і фільтрами, що й справжній.
+
+</details>
+
+<details>
+<summary>Як забезпечити ізоляцію даних між тестами?</summary>
+
+Окрема тестова БД, очищення (`TRUNCATE`) або унікальні дані на тест, відсутність залежності від порядку, `--runInBand` для спільної БД.
+
+</details>
+
+<details>
+<summary>Чому повний мок Prisma не замінює e2e?</summary>
+
+Мок не знає про унікальні обмеження, зв'язки, реальні помилки БД, транзакції та поведінку запитів.
+
+</details>
+
+<details>
+<summary>Як перевірити, що набір тестів справді щось ловить?</summary>
+
+Зламати код навмисно (мутація) й переконатися, що тест червоніє; непійманий злам означає прогалину в тестах.
+
+</details>
+
+<details>
+<summary>Чому в тестах не використовують `sleep` для «лікування» повільних запитів?</summary>
+
+Причина повільності чи нестабільності лишається (хеш, гонка, дані). `sleep` лише ховає її й збільшує час прогону.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Які рівні тестів у бекенді й що кожен ловить?
+2. Як у Nest замінити залежність у тесті?
+3. Як налаштуєш e2e-тести з БД, щоб вони були стабільними й відтворюваними?
+4. Чому e2e-тести не можна запускати паралельно на одній БД?
+5. Що ти перевіриш крім статус-коду у відповіді API?
+6. **З пасткою.** Усі тести зелені, покриття 95%. Чи можна вважати систему протестованою?
+   (Ні: покриття показує виконаний код, а не перевірені правила; потрібні осмислені перевірки, негативні сценарії й, наприклад, мутаційна перевірка.)
+
+</TabItem>
+<TabItem label="English">
+
+1. What test levels exist for a backend and what does each catch?
+2. How do you replace a dependency in a Nest test?
+3. How do you set up DB-backed e2e tests to be stable and reproducible?
+4. Why can't e2e tests run in parallel against one database?
+5. Besides the status code, what do you assert on an API response?
+6. **Trap.** All tests are green with 95% coverage. Is the system tested?
+   (No — coverage measures executed code, not verified rules; you need meaningful assertions, negative cases and, for example, a mutation check.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як |
+|---|---|
+| Unit-модуль | `Test.createTestingModule({ providers: [S, { provide: Dep, useValue: fake }] }).compile()` |
+| Мок-функція | `jest.fn()`, `.mockResolvedValue(x)` |
+| E2E-застосунок | `createNestApplication()` → `configureApp(app)` → `await app.init()` |
+| Запит | `request(app.getHttpServer()).post('/x').set('Authorization', 'Bearer ' + t).send(body)` |
+| Підмінити провайдер у e2e | `.overrideProvider(TOKEN).useValue(fake)` |
+| Очистити БД | `TRUNCATE TABLE ... RESTART IDENTITY CASCADE` |
+| Міграції для тестів | `prisma migrate deploy` (з `NODE_ENV=test`) |
+| Послідовний запуск | `jest --runInBand` |
+| Завершення | `await app.close()` |
+
+**Золоті правила**
+
+1. Бізнес-правила — unit, контракт і взаємодія — e2e; кожен тест сам готує свої дані.
+2. Тестуй той самий застосунок, що й у проді (`configureApp`), на окремій БД.
+3. Червоніє при поломці — єдиний доказ, що тест чогось вартий.
+
+<LessonProgress module="t05-nestjs" lesson="11-nest-testing" />

@@ -1,0 +1,544 @@
+---
+title: "Шар API: типізовані клієнти й схеми відповідей"
+description: "Ти збудуєш шар api: базовий HTTP-клієнт, типізовані клієнти ресурсів і zod-схеми, що ловлять зміну контракту."
+sidebar:
+  order: 3
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Конфіги під середовища](/track/t07-own-framework/02-config-environments/) · [API-тести з request](/track/t06-playwright-architecture/04-api-testing/) · [Generics](/track/t01-typescript/05-generics/) · [Валідація: zod](/track/t01-typescript/11-runtime-validation/)
+> **Час:** ≈ 6 год
+
+## Навіщо це SDET
+
+- Бекенд-розробник перейменував поле `startsAt` на `startAt`. У тестах, що роблять `expect(body.startsAt).toBeTruthy()`, нічого не падає: `undefined` теж «не те, що очікували», але повідомлення — «Expected: truthy, Received: undefined» без жодної підказки. А ще 30 тестів у різних місцях звертаються до цього поля напряму.
+- У кожному тесті свій `request.post('/events', { data: {...}, headers: { Authorization: ... } })`. Змінилась схема авторизації — правки в усіх файлах.
+- Тест падає з «Expected 201, received 500», і ти не бачиш ні тіла відповіді, ні URL, ні що саме надсилали.
+
+Шар API вирішує все це одночасно: **один клієнт на ресурс, типи на вхід і вихід, схема на відповідь, зрозумілі помилки**.
+
+## Концепція
+
+### Що ми будуємо
+
+```text
+src/api/
+├─ http/
+│  ├─ http-client.ts     # тонка обгортка над APIRequestContext
+│  └─ api-error.ts       # помилка з контекстом
+├─ schemas/
+│  ├─ event.schema.ts    # zod-схеми + виведені типи
+│  └─ common.schema.ts   # пагінація, помилка API
+├─ clients/
+│  ├─ auth.client.ts
+│  ├─ events.client.ts
+│  └─ members.client.ts
+└─ index.ts
+```
+
+Три рівні, кожен має одну роботу:
+
+| Рівень | Робота | Знає про |
+|---|---|---|
+| `HttpClient` | відправити запит, отримати статус і тіло | HTTP, нічого про домен |
+| `*Client` (ресурс) | методи домену: `events.create(...)` | ендпоінти, схеми |
+| Схеми (zod) | описати форму даних, перевірити в рантаймі | структуру JSON |
+
+### Крок 1. Схеми як контракт
+
+Розробники й тестувальники сперечаються, що повертає API. Схема — це відповідь у коді. З неї виводиться і **тип**, і **перевірка**:
+
+```ts
+// src/api/schemas/event.schema.ts
+import { z } from 'zod';
+
+export const EventSchema = z.object({
+  id: z.string().uuid(),
+  title: z.string().min(1),
+  startsAt: z.string().datetime(),
+  status: z.enum(['draft', 'open', 'closed']),
+  movies: z.array(z.object({ id: z.string().uuid(), title: z.string() })),
+});
+
+export type EventDto = z.infer<typeof EventSchema>;
+
+export interface CreateEventInput {
+  title: string;
+  startsAt: string;
+  movieIds?: string[];
+}
+```
+
+```ts
+// src/api/schemas/common.schema.ts
+import { z } from 'zod';
+
+export function pagedSchema<T extends z.ZodTypeAny>(item: T) {
+  return z.object({
+    items: z.array(item),
+    total: z.number().int().nonnegative(),
+  });
+}
+
+export const ApiErrorBodySchema = z.object({
+  statusCode: z.number(),
+  message: z.union([z.string(), z.array(z.string())]),
+});
+```
+
+Дві речі, варті уваги:
+
+- `z.infer<typeof EventSchema>` — тип **не пишеться вручну**, тож не розходиться зі схемою (принцип із [T01](/track/t01-typescript/11-runtime-validation/)).
+- `pagedSchema` — приклад generics: функція, що будує схему «сторінки» для будь-якого елемента.
+
+Форма помилок у прикладі — як у типової відповіді NestJS (`statusCode`, `message`). Підстав те, що реально повертає **твій** API.
+
+<Aside type="note" title="Строгість схеми">
+За замовчуванням zod **відкидає невідомі поля** при розборі: нове поле в API не ламає тест. Якщо хочеш, щоб будь-яка зміна контракту червоніла, використай `.strict()` на потрібних схемах. Обирай свідомо: для contract-тестів — строго, для звичайних сценаріїв — лояльніше.
+</Aside>
+
+### Крок 2. Помилка з контекстом
+
+Коли відповідь не така, як очікували, помилка має сама пояснити, що сталось:
+
+```ts
+// src/api/http/api-error.ts
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly method: string,
+    readonly url: string,
+    readonly status: number,
+    readonly responseBody: string,
+  ) {
+    super(
+      `${message}\n  ${method} ${url} -> ${status}\n  body: ${responseBody.slice(0, 500)}`,
+    );
+    this.name = 'ApiError';
+  }
+}
+```
+
+Тіло обрізається, щоб не завалити лог величезним HTML. **Ніколи не додавай заголовки `Authorization` чи паролі** в текст помилки.
+
+### Крок 3. Базовий `HttpClient`
+
+```ts
+// src/api/http/http-client.ts
+import type { APIRequestContext, APIResponse } from '@playwright/test';
+import type { z } from 'zod';
+import { ApiError } from './api-error';
+
+export interface ApiResult {
+  status: number;
+  body: unknown;
+  response: APIResponse;
+}
+
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+export class HttpClient {
+  constructor(private readonly context: APIRequestContext) {}
+
+  /** Відправляє запит і повертає статус та розібране тіло, не кидаючи помилку за статусом. */
+  async send(method: Method, path: string, data?: unknown): Promise<ApiResult> {
+    const response = await this.context.fetch(path, { method, data });
+    const text = await response.text();
+    let body: unknown = text;
+    try {
+      body = text.length > 0 ? JSON.parse(text) : undefined;
+    } catch {
+      // не JSON — залишаємо рядок
+    }
+    return { status: response.status(), body, response };
+  }
+
+  /** Очікує один зі статусів і розбирає тіло за схемою. */
+  async expect<S extends z.ZodTypeAny>(
+    method: Method,
+    path: string,
+    schema: S,
+    options: { data?: unknown; status?: number } = {},
+  ): Promise<z.infer<S>> {
+    const expected = options.status ?? 200;
+    const result = await this.send(method, path, options.data);
+    const raw = typeof result.body === 'string' ? result.body : JSON.stringify(result.body);
+
+    if (result.status !== expected) {
+      throw new ApiError(`Expected status ${expected}`, method, path, result.status, raw ?? '');
+    }
+    const parsed = schema.safeParse(result.body);
+    if (!parsed.success) {
+      const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`);
+      throw new ApiError(
+        `Response does not match schema:\n    ${issues.join('\n    ')}`,
+        method,
+        path,
+        result.status,
+        raw ?? '',
+      );
+    }
+    return parsed.data;
+  }
+}
+```
+
+Розберімо головне:
+
+- `send` **не кидає** за статусом — це потрібно для негативних тестів («очікуємо 400»).
+- `expect` — для «щасливого шляху»: перевіряє статус і форму відповіді та повертає **типізовані** дані. Тип виводиться з переданої схеми: `Promise<z.infer<S>>`.
+- Опціональний `data` і `JSON.stringify`: Playwright сам серіалізує об'єкт у JSON, якщо передати його в `data`.
+- Метод `fetch` на `APIRequestContext` приймає `method` — перевір сигнатуру в документації своєї версії Playwright.
+
+### Крок 4. Клієнт ресурсу
+
+```ts
+// src/api/clients/events.client.ts
+import { z } from 'zod';
+import type { HttpClient, ApiResult } from '../http/http-client';
+import { EventSchema, type CreateEventInput, type EventDto } from '../schemas/event.schema';
+import { pagedSchema } from '../schemas/common.schema';
+
+export class EventsClient {
+  constructor(private readonly http: HttpClient) {}
+
+  create(input: CreateEventInput): Promise<EventDto> {
+    return this.http.expect('POST', '/events', EventSchema, { data: input, status: 201 });
+  }
+
+  getById(id: string): Promise<EventDto> {
+    return this.http.expect('GET', `/events/${id}`, EventSchema);
+  }
+
+  list(): Promise<{ items: EventDto[]; total: number }> {
+    return this.http.expect('GET', '/events', pagedSchema(EventSchema));
+  }
+
+  vote(eventId: string, movieId: string): Promise<void> {
+    return this.http
+      .expect('POST', `/events/${eventId}/votes`, z.unknown(), { data: { movieId }, status: 201 })
+      .then(() => undefined);
+  }
+
+  /** Негативні сценарії: повертає статус і тіло, без перевірки. */
+  createRaw(input: unknown): Promise<ApiResult> {
+    return this.http.send('POST', '/events', input);
+  }
+
+  getRaw(id: string): Promise<ApiResult> {
+    return this.http.send('GET', `/events/${id}`);
+  }
+}
+```
+
+Конвенція: **`create`/`getById` — щасливий шлях з типами; `*Raw` — для перевірки помилок**. Параметр `input: unknown` у `createRaw` навмисний — у негативних тестах ти надсилаєш те, що **не** відповідає типу.
+
+Шляхи й форми тіл тут — приклад. Твій API з [модуля NestJS](/track/t05-nestjs/) може мати інші; підлаштуй, але збережи структуру.
+
+### Крок 5. Автентифікація
+
+Авторизований клієнт — це той самий `HttpClient`, але над контекстом із заголовком:
+
+```ts
+// src/api/clients/auth.client.ts
+import { z } from 'zod';
+import type { HttpClient } from '../http/http-client';
+
+const TokenSchema = z.object({ accessToken: z.string().min(1) });
+
+export class AuthClient {
+  constructor(private readonly http: HttpClient) {}
+
+  async login(email: string, password: string): Promise<string> {
+    const { accessToken } = await this.http.expect('POST', '/auth/login', TokenSchema, {
+      data: { email, password },
+      status: 201,
+    });
+    return accessToken;
+  }
+}
+```
+
+А збирання — у фабриці (її викликатиме fixture):
+
+```ts
+// src/api/index.ts
+import type { APIRequestContext, Playwright } from '@playwright/test';
+import { HttpClient } from './http/http-client';
+import { AuthClient } from './clients/auth.client';
+import { EventsClient } from './clients/events.client';
+
+export { EventsClient, AuthClient, HttpClient };
+export type { EventDto, CreateEventInput } from './schemas/event.schema';
+
+export interface ApiClients {
+  auth: AuthClient;
+  events: EventsClient;
+}
+
+export function createApiClients(context: APIRequestContext): ApiClients {
+  const http = new HttpClient(context);
+  return { auth: new AuthClient(http), events: new EventsClient(http) };
+}
+
+export async function createAuthorizedContext(
+  playwright: Playwright,
+  baseURL: string,
+  credentials: { email: string; password: string },
+): Promise<APIRequestContext> {
+  const anonymous = await playwright.request.newContext({ baseURL });
+  const token = await new AuthClient(new HttpClient(anonymous)).login(
+    credentials.email,
+    credentials.password,
+  );
+  await anonymous.dispose();
+  return playwright.request.newContext({
+    baseURL,
+    extraHTTPHeaders: { Authorization: `Bearer ${token}` },
+  });
+}
+```
+
+Fixture (місце збирання — [повтор про fixtures у T06](/track/t06-playwright-architecture/03-fixtures/)):
+
+```ts
+// src/fixtures/index.ts (фрагмент)
+import { test as base } from '@playwright/test';
+import { createApiClients, createAuthorizedContext, type ApiClients } from '../api';
+import { loadConfig, type FrameworkConfig } from '../config';
+
+export const test = base.extend<{ config: FrameworkConfig; api: ApiClients }>({
+  config: async ({}, use) => use(loadConfig()),
+  api: async ({ playwright, config }, use) => {
+    const context = await createAuthorizedContext(playwright, config.apiUrl, config.user);
+    await use(createApiClients(context));
+    await context.dispose();
+  },
+});
+
+export { expect } from '@playwright/test';
+```
+
+І тест виглядає так, як ми хотіли:
+
+```ts
+import { test, expect } from '../../src/fixtures';
+
+test('creates an event @api', async ({ api }) => {
+  const event = await api.events.create({ title: 'Friday movie night', startsAt: '2030-01-01T19:00:00.000Z' });
+  expect(event.status).toBe('draft');
+});
+```
+
+Ні URL-ів, ні заголовків, ні `JSON.parse`. Якщо відповідь не збігається зі схемою — тест упаде з повідомленням, яке називає поле.
+
+### Негативні тести
+
+```ts
+test('rejects event without title @api', async ({ api }) => {
+  const result = await api.events.createRaw({ startsAt: '2030-01-01T19:00:00.000Z' });
+  expect(result.status, 'API має відхиляти подію без title').toBe(400);
+});
+```
+
+Для тіла помилки можна додатково звіряти `ApiErrorBodySchema`, щоб **формат помилок** теж був контрактом.
+
+### Де межа відповідальності клієнта
+
+| Робить клієнт | НЕ робить клієнт |
+|---|---|
+| URL, метод, тіло, заголовки | `expect` бізнес-логіки (це справа тесту) |
+| Перевірка статусу «щасливого шляху» | створення даних «на льоту» (це builders) |
+| Розбір за схемою | знання про UI чи БД |
+| Помилка з контекстом | тихі повтори запитів (ретраї — окреме рішення) |
+
+## Типові помилки
+
+1. **`any` у відповідях.** `const body = await res.json()` дає `any`, і опечатка в полі нікого не лякає. Рішення: розбір через схему, тип із `z.infer`.
+2. **Тип руками + схема руками.** Два описи одного й того ж розійдуться. Рішення: один — із другого (`z.infer`).
+3. **Клієнт містить `expect`.** Тоді один метод підходить лише для одного сценарію. Рішення: клієнт перевіряє лише «технічну» успішність (статус, схема), бізнес-перевірки — у тесті.
+4. **Помилка без контексту.** «Expected 201, received 500» — і далі гадання. Рішення: `ApiError` з методом, URL, статусом і тілом.
+5. **Секрети в повідомленнях.** У лог потрапив токен чи пароль із тіла запиту. Рішення: не логуй заголовки й тіла запитів автентифікації; обрізай і маскуй.
+6. **Один «god-client» на 80 методів.** Рішення: клієнт на ресурс (events, members, votes), спільна логіка — в `HttpClient`.
+
+## Документація та ресурси
+
+- [Playwright: API testing](https://playwright.dev/docs/api-testing) — `APIRequestContext`, `newContext`, заголовки, авторизація.
+- [Playwright: APIRequestContext](https://playwright.dev/docs/api/class-apirequestcontext) — повний перелік методів (`fetch`, `get`, `post`, `dispose`) і їхніх опцій.
+- [zod: документація](https://zod.dev/) — `z.infer`, `safeParse`, `strict`, `union`.
+- [TypeScript Handbook: Generics](https://www.typescriptlang.org/docs/handbook/2/generics.html) — згадати, як працюють параметри типів.
+- [MDN: Using the Fetch API](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch) — модель відповіді (статус, тіло), на якій тримається `ApiResult`.
+
+## Практика
+
+### 🟢 Розминка: схема з відповіді
+
+**Що зробити.** Виклич будь-який GET-ендпоінт свого API (через Swagger/curl), скопіюй відповідь і опиши її zod-схемою в `src/api/schemas/`. Виведи тип через `z.infer`.
+
+**Критерій готовності.** Невеликий тест `tests/unit/schema.spec.ts` розбирає збережений приклад JSON схемою успішно, а зіпсований (видалене поле, змінений тип) — з помилкою, що називає поле.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яке поле у відповіді може бути відсутнім, а яке — `null`? Чим це відрізняється в схемі?
+2. zod: `.optional()`, `.nullable()`, `z.array`, `z.enum`.
+3. `const result = EventSchema.safeParse(sample); expect(result.success).toBe(true);`
+
+</details>
+
+### 🟡 Основне: `HttpClient` і `ApiError`
+
+**Що зробити.** Реалізуй `HttpClient` із методами `send` і `expect` та `ApiError`. Підключи в fixture `api` (поки без авторизації або з нею, якщо вона у твого API є).
+
+**Критерій готовності.** Тест із навмисно неправильним очікуваним статусом падає повідомленням, що містить метод, шлях, статус і початок тіла відповіді.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому `send` не має кидати помилку за статусом, а `expect` — має?
+2. Playwright: `APIRequestContext.fetch`, `APIResponse.status()`, `.text()`.
+3. Відповідь може не бути JSON (наприклад, HTML 502) — загорни `JSON.parse` в `try/catch`.
+
+</details>
+
+### 🟡 Основне: клієнти ресурсів
+
+**Що зробити.** Створи `AuthClient` та клієнтів для 2 ресурсів твого API (наприклад, `EventsClient`, `MembersClient`) з методами щасливого шляху й `*Raw` для негативних. Експортуй їх через `src/api/index.ts`.
+
+**Критерій готовності.** Є щонайменше 3 тести: створення, читання за id, негативний (невалідне тіло → 400). У файлах тестів немає жодного URL-рядка й жодного `request.`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який шлях і яке тіло очікує твій ендпоінт? Звірся зі Swagger свого NestJS-застосунку.
+2. Як повернути з методу тип, що залежить від схеми? Згадай generics.
+3. `create(input: CreateEventInput): Promise<EventDto> { return this.http.expect('POST', '/events', EventSchema, { data: input, status: 201 }); }`
+
+</details>
+
+### 🟡 Основне: авторизація
+
+**Що зробити.** Реалізуй `createAuthorizedContext` (логін один раз → `Authorization`-заголовок) і підключи в fixture. Додай негативний тест «без токена → 401».
+
+**Критерій готовності.** Тест на захищений ендпоінт проходить із fixture `api`, а запит через неавторизований контекст отримує 401.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де зручніше один раз отримати токен: у кожному тесті чи при створенні контексту?
+2. Playwright: `request.newContext({ extraHTTPHeaders })`, і не забудь `dispose()`.
+3. Для 401-тесту створи окремий контекст без заголовка через `playwright.request.newContext({ baseURL })`.
+
+</details>
+
+### 🔴 Виклик: контрактний тест із `strict`
+
+**Що зробити.** Для однієї ключової відповіді зроби дві схеми: звичайну (лояльну) й `.strict()`-версію. Напиши тест `tests/api/contract.spec.ts` (тег `@contract`), що перевіряє відповіді строгою схемою. Змоделюй дрейф: тимчасово додай зайве поле у відповідь свого API.
+
+**Критерій готовності.** Контрактний тест червоніє на зайвому полі з повідомленням «Unrecognized key», а звичайні сценарні тести лишаються зеленими.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому зайве поле — це зміна контракту, хоч і «непомітна»?
+2. zod: `.strict()` на об'єкті; різниця між `strict`, `passthrough` і за замовчуванням.
+3. `export const EventStrictSchema = EventSchema.strict();`
+
+</details>
+
+### У портфоліо
+
+- `src/api/` із `HttpClient`, `ApiError`, схемами й щонайменше двома клієнтами.
+- Fixture `api` у `src/fixtures/index.ts`.
+- `tests/api/` — позитивні, негативні й один контрактний тест.
+
+## Самоперевірка
+
+<details>
+<summary>Чому тип відповіді виводять зі схеми (`z.infer`), а не пишуть вручну?</summary>
+
+Бо тип і рантайм-перевірка мають бути одним описом. Ручний тип може розійтись зі схемою, і компілятор цього не помітить.
+
+</details>
+
+<details>
+<summary>Навіщо два методи — `send` і `expect`?</summary>
+
+`send` повертає статус і тіло без вердикту — для негативних тестів. `expect` перевіряє статус і схему та повертає типізовані дані — для щасливого шляху.
+
+</details>
+
+<details>
+<summary>Що не повинен робити клієнт ресурсу?</summary>
+
+Бізнес-перевірки (`expect` логіки), створення даних на льоту, звернення до UI чи БД, приховані ретраї.
+
+</details>
+
+<details>
+<summary>Чим схема краща за `expect(body.title).toBeTruthy()`?</summary>
+
+Вона описує **всю** форму відповіді, повідомляє, яке саме поле не збіглось, і одночасно дає тип для TypeScript.
+
+</details>
+
+<details>
+<summary>Навіщо `ApiError` містить метод, URL, статус і тіло?</summary>
+
+Щоб падіння було зрозумілим без повторного запуску: видно, що надсилали, куди і що відповів сервер.
+
+</details>
+
+<details>
+<summary>Коли обирати `.strict()` для схеми?</summary>
+
+Для контрактних тестів, де будь-яка зміна форми має червоніти. Для звичайних сценаріїв лояльна схема зручніша.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як ти організовуєш API-тести у великому проєкті?** Клієнт на ресурс над спільним `HttpClient`, типи й схеми для запитів/відповідей, fixtures для збирання, тести без URL-ів.
+2. **Навіщо валідувати відповіді схемою?** Ловить дрейф контракту, дає типи, точні повідомлення про помилки.
+3. **Де має жити авторизація?** У створенні контексту/клієнта (один раз), а не в кожному тесті.
+4. **Як тестуєш негативні сценарії, якщо клієнт «кидає» на неочікуваний статус?** Окремі методи (`*Raw`) або `send`, що повертає статус без вердикту.
+5. **Що таке contract test і чим він відрізняється від звичайного API-тесту?** Перевіряє форму і правила відповіді (поля, типи, формат помилок), а не бізнес-логіку сценарію.
+6. **Пастка: «Чому б не використати згенерований із OpenAPI клієнт?»** Можна, і це добрий варіант; але потрібно розуміти, що він дає і що ні: контракт зі специфікації може відставати від реальної поведінки, тож перевірка відповідей усе одно потрібна, а клієнт варто обернути у свій шар.
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you organize API tests in a large project?** One client per resource on top of a shared HTTP client, types and schemas for requests and responses, fixtures for wiring, and no URLs in tests.
+2. **Why validate responses against a schema?** It catches contract drift, gives static types and produces precise failure messages.
+3. **Where should authentication live?** In client or context creation, done once, not repeated in each test.
+4. **How do you test negative cases if the client throws on unexpected status?** Separate raw methods that return status and body without a verdict.
+5. **What is a contract test and how is it different from a normal API test?** It checks the shape and rules of a response (fields, types, error format), not a business scenario.
+6. **Trap: "Why not just use a client generated from OpenAPI?"** It is a valid option, but a spec can lag behind real behavior, so you still validate responses, and you usually wrap the generated client in your own layer so tests do not depend on its shape.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Тип зі схеми | `z.infer` | `type EventDto = z.infer<typeof EventSchema>` |
+| Розібрати без винятку | `safeParse` | `schema.safeParse(body)` |
+| Строга схема | `.strict()` | `EventSchema.strict()` |
+| Схема сторінки | generic-фабрика | `pagedSchema(EventSchema)` |
+| Авторизований контекст | `extraHTTPHeaders` | `newContext({ baseURL, extraHTTPHeaders })` |
+| Прибрати контекст | `dispose` | `await context.dispose()` |
+| Негативний тест | `*Raw` метод | `api.events.createRaw({})` |
+
+**Золоті правила**
+
+1. Тест не знає URL-ів і заголовків — тільки методи клієнта.
+2. Тип і перевірка — з однієї схеми.
+3. Помилка сама розповідає, що, куди і що відповіло (але без секретів).
+
+<LessonProgress module="t07-own-framework" lesson="03-api-client-layer" />

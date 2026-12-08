@@ -1,0 +1,373 @@
+---
+title: "DTO і валідація: pipes, class-validator"
+description: "Вмітимеш описувати вхідні дані DTO-класами, вмикати ValidationPipe і знати, які негативні тести на валідацію писати."
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Модулі: структура застосунку й кордони](/track/t05-nestjs/04-modules/) · [Utility types: Partial, Pick, Omit](/track/t01-typescript/06-utility-types/) · [Статус-коди](/track/t03-http-rest/03-status-codes/)
+> **Час:** ≈ 5 год
+
+## Навіщо це SDET
+
+Реєстрація учасника: `POST /auth/register` з `{"email": "not-an-email", "password": "1"}`. Якщо валідації
+немає, у БД потрапить сміття, а пізніше «вигорить» щось зовсім в іншому місці. Валідація — перша лінія
+захисту, і **найбагатше джерело негативних тестів**: порожнє поле, надто довге, зайве поле, не той тип,
+`null` замість значення.
+
+Другий приклад — «mass assignment». Клієнт надсилає `{"email": "...", "password": "...", "role": "ADMIN"}`.
+Якщо сервіс бездумно записує все тіло в БД, звичайний користувач стає адміном. Це реальна вразливість, і
+перевірка «зайві поля відкидаються» — стандартний тест безпеки.
+
+## Концепція
+
+### Що таке DTO
+
+**DTO** (Data Transfer Object) — клас, що описує **форму даних**, які приходять у запит (або йдуть у відповідь).
+
+```ts
+export class CreateEventDto {
+  title!: string;
+  startsAt!: string;
+  description?: string;
+}
+```
+
+Це лише форма. Валідації тут ще нема: типи TypeScript, як ти пам'ятаєш з уроку 2, у runtime не існують.
+Щоб перевіряти, потрібні дві речі: **декоратори-правила** й **pipe, який їх виконає**.
+
+Чому DTO — це **клас**, а не `interface`? Бо декоратори й метадані працюють лише з класами, які існують у runtime.
+
+### Установка
+
+```sh
+npm i class-validator class-transformer
+```
+
+- `class-validator` — набір декораторів-правил (`@IsString`, `@IsEmail` тощо).
+- `class-transformer` — перетворює «сирий» об'єкт у екземпляр DTO (і рядки в числа за потреби).
+
+### Правила на полях
+
+```ts
+import { IsDateString, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+
+export class CreateEventDto {
+  @IsString()
+  @MinLength(3)
+  @MaxLength(100)
+  title!: string;
+
+  @IsDateString()
+  startsAt!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  description?: string;
+}
+```
+
+Читається майже як речення: `title` — рядок довжиною 3–100; `startsAt` — дата-рядок; `description` — необов'язкова.
+Повний каталог декораторів — у репозиторії `class-validator` (посилання нижче). Не заучуй: знаходь за потребою.
+
+Типові: `@IsString`, `@IsInt`, `@IsNumber`, `@IsBoolean`, `@IsEmail`, `@IsEnum`, `@IsArray`, `@Min`, `@Max`,
+`@MinLength`, `@MaxLength`, `@IsOptional`, `@IsNotEmpty`, `@IsDateString`.
+
+### Вмикаємо валідацію: `ValidationPipe`
+
+Pipe — це клас, що перетворює або перевіряє вхід перед handler-ом. Найпростіше ввімкнути глобально в `main.ts`:
+
+```ts
+import { ValidationPipe } from '@nestjs/common';
+
+const app = await NestFactory.create(AppModule);
+app.useGlobalPipes(
+  new ValidationPipe({
+    whitelist: true,            // викинути поля, яких немає в DTO
+    forbidNonWhitelisted: true, // а якщо такі були, відповісти 400
+    transform: true,            // перетворювати вхід у екземпляр DTO та типи
+  }),
+);
+await app.listen(3000);
+```
+
+Тепер у контролері:
+
+```ts
+@Post()
+create(@Body() dto: CreateEventDto) {
+  return this.eventsService.create(dto);
+}
+```
+
+Якщо тіло не відповідає правилам, Nest відповість `400 Bad Request` з масивом повідомлень, а handler **не
+викликатиметься**. Приблизна відповідь (точний формат перевір у своїй версії):
+
+```json
+{
+  "message": ["title must be longer than or equal to 3 characters"],
+  "error": "Bad Request",
+  "statusCode": 400
+}
+```
+
+### Що роблять три опції
+
+| Опція | Без неї | З нею |
+|---|---|---|
+| `whitelist` | зайві поля проходять далі | зайві поля мовчки видаляються |
+| `forbidNonWhitelisted` | (потрібен `whitelist`) | зайві поля дають `400` |
+| `transform` | `@Query('limit')` залишається рядком | значення перетворюються за типами DTO |
+
+Для безпеки рекомендовано `whitelist: true` мінімум. З `forbidNonWhitelisted` API жорсткіше: клієнт одразу
+дізнається про зайве поле. Який варіант обрати — **рішення команди**; ти як SDET маєш його знати й
+зафіксувати в тестах.
+
+### Query-DTO: числа з рядків
+
+```ts
+import { Type } from 'class-transformer';
+import { IsInt, IsOptional, Max, Min } from 'class-validator';
+
+export class ListEventsQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number = 10;
+}
+```
+
+`@Type(() => Number)` каже `class-transformer`: це число, перетвори рядок `'10'`. Використання:
+
+```ts
+@Get()
+findAll(@Query() query: ListEventsQueryDto) { /* query.limit — вже число */ }
+```
+
+`transform: true` у `ValidationPipe` обов'язковий, інакше перетворення не відбудеться.
+
+### Часткове оновлення: `PartialType`
+
+Для `PATCH` потрібен той самий DTO, але з усіма необов'язковими полями. Замість копіювання:
+
+```ts
+import { PartialType } from '@nestjs/mapped-types';
+
+export class UpdateEventDto extends PartialType(CreateEventDto) {}
+```
+
+`PartialType` залишає правила валідації, але робить поля необов'язковими. Пакет `@nestjs/mapped-types`
+ставиться окремо (`nest g resource` додає його сам); коли підключиш Swagger (урок 10), імпорт зміниться на
+`@nestjs/swagger` — перевір актуальний варіант у документації.
+
+### Вкладені об'єкти й масиви (коротко)
+
+```ts
+import { IsArray, IsInt, ArrayMinSize } from 'class-validator';
+
+export class CreatePollDto {
+  @IsArray()
+  @ArrayMinSize(2)
+  @IsInt({ each: true })
+  movieIds!: number[];
+}
+```
+
+`each: true` застосовує правило до кожного елемента масиву. Для вкладених DTO знадобляться
+`@ValidateNested()` і `@Type(() => Inner)` — шукай у документації.
+
+### Власний pipe (знайомство)
+
+Pipe — це клас із методом `transform(value, metadata)`:
+
+```ts
+import { ArgumentMetadata, PipeTransform } from '@nestjs/common';
+
+export class TrimPipe implements PipeTransform<unknown, unknown> {
+  transform(value: unknown, _meta: ArgumentMetadata) {
+    if (typeof value === 'string') return value.trim();
+    return value;
+  }
+}
+```
+
+Власні pipes пишуться рідко — часто достатньо `ValidationPipe` і вбудованих (`ParseIntPipe`, `ParseUUIDPipe`).
+Але знати механізм корисно: це **той самий принцип**, що й у guard-ів та interceptor-ів.
+
+### Валідація ≠ бізнес-правила
+
+DTO перевіряє **форму**: є `title`, він рядок, коректна дата. А «подія має бути в майбутньому» або «учасник уже
+проголосував» — **бізнес-правило**, його перевіряє сервіс і кидає `409`/`422` (урок 9). Різницю між
+`400` (форма) і `409`/`422` (змістовна невідповідність) варто тримати в голові, коли проєктуєш тести.
+
+## Типові помилки
+
+1. **Використати `interface` замість класу для DTO.** Декоратори не працюють, валідація мовчки відсутня. Лише клас.
+2. **Створити DTO, але не ввімкнути `ValidationPipe`.** Усе «компілюється», перевірки немає. Перевір: невалідний запит має повертати `400`.
+3. **Забути `transform: true` (або `@Type`) для query/params.** Число лишається рядком; `@IsInt` падає на валідне значення.
+4. **Не вмикати `whitelist`.** Зайві поля (`role`, `isAdmin`) доходять до сервісу — відкрита вразливість mass assignment.
+5. **Змішувати валідацію форми з бізнес-логікою.** Складні правила в декораторах стають нечитабельними. Форма — в DTO, зміст — у сервісі.
+6. **Тестувати лише «щасливий» шлях.** Для кожного поля обов'язкові: відсутнє, порожнє, не той тип, межа, зайве поле.
+
+## Документація та ресурси
+
+- [Nest: Validation](https://docs.nestjs.com/techniques/validation) — `ValidationPipe`, опції, трансформація. Прочитай повністю.
+- [Nest: Pipes](https://docs.nestjs.com/pipes) — що таке pipe, вбудовані pipes.
+- [class-validator на GitHub](https://github.com/typestack/class-validator) — повний перелік декораторів.
+- [class-transformer на GitHub](https://github.com/typestack/class-transformer) — `@Type`, `@Transform`, `@Exclude`.
+- [Nest: Mapped types](https://docs.nestjs.com/openapi/mapped-types) — `PartialType`, `PickType`, `OmitType`; перевір актуальний імпорт для своєї версії.
+
+## Практика
+
+Працюй у `apps/api` ([Портфоліо](/track/portfolio/)).
+
+### 🟢 Розминка: ввімкни валідацію
+
+Встанови `class-validator` і `class-transformer`, додай глобальний `ValidationPipe` з `whitelist` і
+`forbidNonWhitelisted` та `transform`. Створи `CreateEventDto` із правилами для `title` і `startsAt`.
+
+**Критерій готовності:** `curl -i -X POST localhost:3000/events -H 'Content-Type: application/json' -d '{}'`
+повертає `400` із переліком помилок; валідний запит — `201`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Де саме в застосунку реєструють глобальний pipe?
+2. Nest: Validation, розділ «Auto-validation».
+3. `app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));` у `main.ts`.
+
+</details>
+
+### 🟡 Основне: DTO для реєстрації
+
+Створи `RegisterDto` для `POST /auth/register`: `email` (формат email), `password` (8–64 символи), `displayName` (необов'язковий,
+до 50 символів). Заглушка `AuthController` просто повертає `{ ok: true }`.
+
+**Критерій готовності:** запит із поганим email → `400`, пароль з 7 символів → `400`, пароль з 8 → `201`/`200`, зайве поле `role` → `400`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Який декоратор перевіряє довжину рядка і які межі в нього включно?
+2. README `class-validator`: пошук за словом «length».
+3. `@IsEmail() email!: string;` `@MinLength(8) @MaxLength(64) password!: string;`
+
+</details>
+
+### 🟡 Основне: query-DTO і PATCH
+
+Додай `ListEventsQueryDto` (`limit`, `offset`, необов'язковий `status` з enum) і `UpdateEventDto` через `PartialType`.
+
+**Критерій готовності:** `?limit=abc` → `400`, `?limit=101` → `400`, `?limit=5` працює й `typeof limit === 'number'` (перевір `console.log`); `PATCH` лише з `title` проходить.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому потрібен `@Type(() => Number)`, якщо є `@IsInt`?
+2. class-transformer: розділ про `@Type`.
+3. `@IsOptional() @IsEnum(EventStatus) status?: EventStatus;` — `EventStatus` оголоси як TS `enum` або об'єкт із `as const`.
+
+</details>
+
+### 🔴 Виклик: матриця негативних тестів
+
+Для `RegisterDto` і `CreateEventDto` склади таблицю: поле × (відсутнє / `null` / порожній рядок / не той тип / занадто
+довге / межа / зайве поле) із очікуваним статусом. Перевір усі комірки `curl`-ом або Postman-колекцією (з курсу
+[API-тестування](/modules/08-api-testing/)). Знайди хоча б одну комірку, де поведінка тебе здивувала.
+
+**Критерій готовності:** таблиця в `apps/api/README.md` заповнена фактичними результатами; для кожного «сюрпризу» є пояснення.
+
+### У портфоліо
+
+- DTO-класи для `events`, `auth` (register), query-DTO.
+- Таблиця негативних випадків валідації — готовий план тестів для уроку 11 і модуля Playwright.
+
+## Самоперевірка
+
+<details>
+<summary>Чому DTO — клас, а не interface?</summary>
+
+Декоратори й метадані потребують об'єкта в runtime. Інтерфейси стираються при компіляції, тому валідувати за ними неможливо.
+
+</details>
+
+<details>
+<summary>Що роблять `whitelist` і `forbidNonWhitelisted`?</summary>
+
+`whitelist` викидає поля, яких немає в DTO, а `forbidNonWhitelisted` замість мовчазного видалення повертає `400`.
+
+</details>
+
+<details>
+<summary>Навіщо `transform: true`?</summary>
+
+Щоб вхід став екземпляром DTO й значення перетворювалися за типами (`@Type`), наприклад query `'10'` у число `10`.
+
+</details>
+
+<details>
+<summary>Чим відрізняється помилка валідації від порушення бізнес-правила?</summary>
+
+Валідація перевіряє форму даних (`400`). Бізнес-правило (дубль голосу, подія в минулому) перевіряє сервіс і відповідає `409` або `422`.
+
+</details>
+
+<details>
+<summary>Що таке mass assignment і як `whitelist` від нього захищає?</summary>
+
+Коли клієнт передає поля, яких не мав би (наприклад `role`), а сервіс записує їх у БД. `whitelist` відкидає поля поза DTO.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Що таке DTO і навіщо він потрібен?
+2. Як у Nest ввімкнути валідацію тіла запиту?
+3. Яка різниця між `whitelist` і `forbidNonWhitelisted`?
+4. Які негативні тести ти напишеш для поля `email`?
+5. Де закінчується валідація DTO й починаються бізнес-правила?
+6. **З пасткою.** Ти додав `@IsInt()` на `limit` у query-DTO, але валідний `?limit=5` повертає `400`. Чому?
+   (Query приходить рядком; не вистачає `transform`/`@Type(() => Number)`.)
+
+</TabItem>
+<TabItem label="English">
+
+1. What is a DTO and why do you need one?
+2. How do you enable request body validation in Nest?
+3. What is the difference between `whitelist` and `forbidNonWhitelisted`?
+4. Which negative tests would you write for an `email` field?
+5. Where does DTO validation end and business rules begin?
+6. **Trap.** You put `@IsInt()` on a query `limit`, yet a valid `?limit=5` returns `400`. Why?
+   (Query values are strings; `transform` / `@Type(() => Number)` is missing.)
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як |
+|---|---|
+| Встановити | `npm i class-validator class-transformer` |
+| Увімкнути глобально | `app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }))` |
+| Рядок 3–100 | `@IsString() @MinLength(3) @MaxLength(100)` |
+| Необов'язкове | `@IsOptional()` |
+| Число з query | `@Type(() => Number) @IsInt()` |
+| PATCH-DTO | `PartialType(CreateDto)` |
+| Масив чисел | `@IsArray() @IsInt({ each: true })` |
+
+**Золоті правила**
+
+1. DTO — клас; без `ValidationPipe` він нічого не перевіряє.
+2. Завжди `whitelist`: клієнт не вирішує, які поля потраплять у систему.
+3. Для кожного поля тестуй: відсутнє, не той тип, межа, зайве.
+
+<LessonProgress module="t05-nestjs" lesson="05-dto-validation" />

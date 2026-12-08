@@ -1,27 +1,69 @@
 ---
 import { findModule, lessonKey, levels } from '../data/curriculum';
+import { findTrackModule, trackHours, weekStart, scheduleTrack, phases } from '../data/track';
 import { ui } from '../data/ui';
-import { lessonUrl, localeOf, writtenLessons } from '../lib/site';
+import { lessonUrl, localeOf, moduleUrl, writtenLessons } from '../lib/site';
 import ProgressBar from './ProgressBar.astro';
 
 interface Props {
 	id: string;
 }
 
-const mod = findModule(Astro.props.id);
+const trackMod = findTrackModule(Astro.props.id);
+const mod = trackMod ?? findModule(Astro.props.id);
 if (!mod) throw new Error(`Unknown module: ${Astro.props.id}`);
 
 const locale = localeOf(Astro.url);
 const t = ui[locale];
 const written = await writtenLessons();
 const keys = mod.lessons.map((ls) => lessonKey(mod.id, ls.id));
+
+// Для модулів треку: години, тижні, передумови, портфоліо, ресурси.
+const fmt = new Intl.DateTimeFormat(locale === 'en' ? 'en-GB' : 'uk-UA', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+const weeks = trackMod ? scheduleTrack().filter((s) => s.moduleId === trackMod.id).map((s) => s.week) : [];
+const prereqLink = (id: string) => {
+	const m = findTrackModule(id) ?? findModule(id);
+	return m ? { id, title: m.title[locale] } : { id, title: id };
+};
 ---
 
 <div class="module not-content">
 	<p class="meta">
-		<span class="level" data-level={mod.level}>{levels[mod.level][locale]}</span>
+		{trackMod ? (
+			<span class="level">{`${locale === 'en' ? 'Step' : 'Крок'} ${trackMod.step}`}</span>
+		) : (
+			<span class="level" data-level={mod.level}>{levels[mod.level][locale]}</span>
+		)}
 		<span><strong>{t.outcome}:</strong> {mod.outcome[locale]}</span>
 	</p>
+
+	{
+		trackMod && (
+			<div class="track-meta">
+				<p><strong>{locale === 'en' ? 'Why it matters' : 'Навіщо в цьому шляху'}:</strong> {trackMod.goal[locale]}</p>
+				<p>
+					<strong>{locale === 'en' ? 'Time' : 'Час'}:</strong> {trackHours(trackMod)} {locale === 'en' ? 'h' : 'год'}
+					{' · '}
+					{locale === 'en' ? 'weeks' : 'тижні'} {Math.min(...weeks)}–{Math.max(...weeks)}
+					{' · '}
+					{locale === 'en' ? 'from' : 'орієнтовно з'} {fmt.format(weekStart(Math.min(...weeks)))}
+				</p>
+				<p><strong>{locale === 'en' ? 'Phase' : 'Етап'}:</strong> {phases[trackMod.phase].title[locale]}</p>
+				<p>
+					<strong>{locale === 'en' ? 'Before you start' : 'Перед стартом'}:</strong>{' '}
+					{trackMod.prereqs.map((id, i) => {
+						const p = prereqLink(id);
+						return (
+							<>
+								{i > 0 && ', '}
+								<a href={moduleUrl(locale, p.id)}>{p.title}</a>
+							</>
+						);
+					})}
+				</p>
+			</div>
+		)
+	}
 
 	<ProgressBar moduleId={mod.id} keys={keys} />
 
@@ -38,6 +80,7 @@ const keys = mod.lessons.map((ls) => lessonKey(mod.id, ls.id));
 						) : (
 							<span class="soon-title">{ls.title[locale]}</span>
 						)}
+						{'hours' in ls && <span class="hours">{String(ls.hours)} {locale === 'en' ? 'h' : 'год'}</span>}
 						{ready ? (
 							<span class="badge" data-lesson-badge={key} data-module={mod.id} data-status="todo">
 								{t.status.todo}
@@ -52,6 +95,23 @@ const keys = mod.lessons.map((ls) => lessonKey(mod.id, ls.id));
 			})
 		}
 	</ol>
+
+	{
+		trackMod && (
+			<>
+				<h2 id="module-portfolio">{locale === 'en' ? 'Portfolio mini-task' : 'Міні-завдання для портфоліо'}</h2>
+				<p>{trackMod.portfolio[locale]}</p>
+				<h2 id="module-resources">{locale === 'en' ? 'Free resources' : 'Безкоштовні ресурси'}</h2>
+				<ul>
+					{trackMod.resources.map((r) => (
+						<li>
+							<a href={r.url} rel="noopener">{r.title}</a>
+						</li>
+					))}
+				</ul>
+			</>
+		)
+	}
 
 	<section class="skip" data-module-skip={mod.id} data-known="false">
 		<h2>{t.skipTitle}</h2>
@@ -96,6 +156,9 @@ const keys = mod.lessons.map((ls) => lessonKey(mod.id, ls.id));
 	h2 { margin-top: 2rem; font-size: var(--sl-text-h3); }
 	.lessons { padding-inline-start: 1.5rem; }
 	.lessons li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem; padding: 0.35rem 0; border-bottom: 1px solid var(--sl-color-hairline); }
+	.track-meta { margin-top: 1rem; padding: 0.75rem 1rem; border-inline-start: 3px solid var(--sl-color-accent); background: var(--sl-color-bg-nav); }
+	.track-meta p { margin: 0.25rem 0; }
+	.hours { color: var(--sl-color-gray-3); font-size: var(--sl-text-sm); margin-inline-start: auto; }
 	.soon-title { color: var(--sl-color-gray-3); }
 	.skip { margin-top: 2rem; padding: 1rem 1.25rem; border: 1px solid var(--sl-color-hairline-shade); border-radius: 0.5rem; background: var(--sl-color-bg-nav); }
 	.skip ul { list-style: none; padding: 0; }

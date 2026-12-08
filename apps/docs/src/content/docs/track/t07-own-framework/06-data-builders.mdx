@@ -1,0 +1,397 @@
+---
+title: "Builders і фабрики тестових даних"
+description: "Ти навчишся будувати валідні унікальні тестові дані через builders і фабрики та створювати їх у fixtures із автоматичним прибиранням."
+sidebar:
+  order: 6
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Шар БД](/track/t07-own-framework/05-db-layer/) · [Тестові дані: фабрики, ізоляція, очищення](/track/t06-playwright-architecture/09-test-data/) · [Generics і utility types](/track/t01-typescript/06-utility-types/)
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+- Додали обов'язкове поле `city` до учасника. У 60 тестах є літерал `{ email: '...', displayName: '...' }`, і всі падають з «validation failed». Правити треба 60 місць.
+- Тест «закрита подія» створює подію, потім викликає ще три запити, щоб її закрити. Таких тестів десять, і кожен має власну копію цих трьох запитів.
+- Два паралельні тести створюють подію з назвою «Test event» і плутають одна одну.
+
+Builders і фабрики вирішують це: **валідні значення за замовчуванням в одному місці, тест вказує лише те, що для нього важливо**.
+
+## Концепція
+
+### Проблема літералів
+
+```ts
+// було: тест змушений знати всі поля, навіть неважливі
+await api.events.create({
+  title: 'Friday movie night',
+  startsAt: '2030-01-01T19:00:00.000Z',
+  movieIds: [],
+});
+```
+
+Тест «назва не може бути порожньою» цікавить лише `title`. Решта полів — шум, який ламається при кожній зміні моделі. Нам потрібен спосіб сказати: «усе валідне, крім ось цього».
+
+### Фабрика з перекриттям (overrides)
+
+Найпростіша форма — функція, що повертає валідний об'єкт і приймає часткові зміни:
+
+```ts
+// src/data/unique.ts
+import { randomUUID } from 'node:crypto';
+
+export const unique = (prefix = ''): string =>
+  `${prefix}${randomUUID().slice(0, 8)}`;
+```
+
+```ts
+// src/data/event.factory.ts
+export interface EventData {
+  title: string;
+  startsAt: string;
+  movieIds: string[];
+}
+
+export function makeEvent(overrides: Partial<EventData> = {}): EventData {
+  return {
+    title: `Movie night ${unique()}`,
+    startsAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    movieIds: [],
+    ...overrides,
+  };
+}
+```
+
+Використання:
+
+```ts
+makeEvent();                       // усе за замовчуванням
+makeEvent({ title: '' });          // лише назва порожня
+```
+
+Що відбувається: `Partial<EventData>` (див. [utility types](/track/t01-typescript/06-utility-types/)) дозволяє передати будь-яку підмножину полів, а `...overrides` у кінці **перекриває** значення за замовчуванням. Для більшості випадків цього достатньо.
+
+### Builder: коли фабрики замало
+
+Builder — клас із ланцюжком методів, що читається як речення:
+
+```ts
+// src/data/event.builder.ts
+import { unique } from './unique';
+
+export interface EventData {
+  title: string;
+  startsAt: string;
+  movieIds: string[];
+}
+
+const daysFromNow = (days: number): string =>
+  new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+
+export class EventBuilder {
+  private data: EventData = {
+    title: `Movie night ${unique()}`,
+    startsAt: daysFromNow(7),
+    movieIds: [],
+  };
+
+  withTitle(title: string): this {
+    this.data = { ...this.data, title };
+    return this;
+  }
+
+  startingInDays(days: number): this {
+    this.data = { ...this.data, startsAt: daysFromNow(days) };
+    return this;
+  }
+
+  withMovies(...movieIds: string[]): this {
+    this.data = { ...this.data, movieIds };
+    return this;
+  }
+
+  build(): EventData {
+    return { ...this.data, movieIds: [...this.data.movieIds] };
+  }
+}
+
+export const anEvent = (): EventBuilder => new EventBuilder();
+```
+
+Використання:
+
+```ts
+const event = anEvent().withTitle('Sci-fi Friday').withMovies(arrivalId, duneId).build();
+```
+
+Розберімо деталі:
+
+- **Валідні значення за замовчуванням.** `anEvent().build()` — завжди коректна подія. Тест, що перевіряє помилки, ламає рівно одне поле.
+- **Унікальність** (`unique()`): назва містить випадковий суфікс, тож паралельні тести не конфліктують.
+- **Метод `build()` повертає копію**, щоб подальші зміни builder не змінили вже побудований об'єкт.
+- **Тип `this`** як результат методів дозволяє успадкованим builder-ам зберігати ланцюжок.
+- Функція `anEvent()` — просто читабельніша назва, ніж `new EventBuilder()`.
+
+### Фабрика чи builder?
+
+| Ситуація | Що обрати |
+|---|---|
+| Об'єкт з 2–5 простими полями | фабрика з `overrides` |
+| Багато полів, вкладені структури, «пресети» (закрита подія, подія з 3 фільмами) | builder |
+| Потрібна готова доменна поведінка («подія, за яку вже проголосували») | builder із методами-пресетами |
+
+Не змішуй: обери один підхід у проєкті, а другий додавай, коли перший явно не справляється.
+
+### Пресети — мова домену
+
+Builder стає особливо корисним, коли має методи, названі мовою домену:
+
+```ts
+  /** Подія, що почнеться в минулому, тобто голосування закрите. */
+  inThePast(): this {
+    this.data = { ...this.data, startsAt: daysFromNow(-1) };
+    return this;
+  }
+```
+
+Тест: `anEvent().inThePast().build()` читається без коментарів.
+
+### Builders не створюють нічого в системі
+
+Дуже важливе розмежування:
+
+| Builder / фабрика | Створює дані в системі? |
+|---|---|
+| `anEvent().build()` | **ні**, лише об'єкт у пам'яті |
+| `createEvent(builder)` (fixture) | **так**, через API/БД, і реєструє прибирання |
+
+Чому розділяти? Builder у шарі `data` залежить лише від `core` і `config`, тому він працює скрізь, і його легко тестувати. А «створити в системі» — це робота fixture, яка знає про `api` і `cleanup`.
+
+<Aside type="note" title="Розв'язання конфлікту з правилом залежностей">
+Шар `data` не має імпортувати `api` ([урок 1](/track/t07-own-framework/01-architecture-layers/)), тож builder визначає **свій** тип `EventData`. Він структурно сумісний із вхідним типом клієнта (TypeScript порівнює форму, а не ім'я), тому `api.events.create(builder.build())` компілюється без імпорту між шарами.
+</Aside>
+
+### Factory-fixtures: створення з прибиранням
+
+```ts
+// src/fixtures/index.ts (фрагмент)
+type DataFixtures = {
+  createEvent: (builder?: EventBuilder) => Promise<EventDto>;
+};
+
+export const test = base.extend</* ... */ DataFixtures>({
+  createEvent: async ({ api, db, cleanup }, use) => {
+    await use(async (builder = anEvent()) => {
+      const event = await api.events.create(builder.build());
+      cleanup.add(`event ${event.id}`, async () => {
+        await db.query('DELETE FROM events WHERE id = $1', [event.id]);
+      });
+      return event;
+    });
+  },
+});
+```
+
+Тепер тест:
+
+```ts
+test('closed event rejects votes @api', async ({ api, createEvent }) => {
+  const event = await createEvent(anEvent().inThePast());
+  const result = await api.events.voteRaw(event.id, someMovieId);
+  expect(result.status, 'Голосування в минулій події має бути заборонене').toBe(409);
+});
+```
+
+Два рядки — і подія створена, прибирання зареєстроване. Саме така «фікстура-фабрика» зазвичай і є найзручнішою формою (знайомий патерн із [T06](/track/t06-playwright-architecture/09-test-data/)).
+
+### Реалістичні й відтворювані значення
+
+Для імен і email можна взяти бібліотеку `@faker-js/faker`: вона генерує правдоподібні рядки (`faker.person.fullName()`, `faker.internet.email()` — перевір актуальні назви в документації). Але випадковість має бути **відтворюваною**: якщо тест упав на дивних даних, ти повинен мати змогу повторити прогін. Тому:
+
+- задавай `faker.seed(...)` значенням, яке береш зі змінної середовища або генеруєш і **друкуєш у лог** на старті прогону;
+- для даних, де потрібна лише унікальність, достатньо `randomUUID()` без бібліотек.
+
+Не став faker «заради краси»: залежність потрібна, коли реалістичність даних справді впливає на тест (наприклад, пошук за ім'ям).
+
+### Правила хорошого builder
+
+1. Значення за замовчуванням **завжди валідні** та **унікальні**.
+2. Методи описують **намір**, а не поле: `inThePast()`, а не `withStartsAt(...)` (останній теж корисний як «аварійний люк»).
+3. `build()` повертає плоский об'єкт без прихованих побічних ефектів.
+4. Builder не звертається до мережі, БД чи файлів.
+5. У самих builders — мінімум логіки; їх варто покрити кількома unit-тестами.
+
+## Типові помилки
+
+1. **Спільний об'єкт-«константа».** `const defaultEvent = {...}` змінюють у одному тесті — ламаються інші. Рішення: функція, що щоразу повертає новий об'єкт.
+2. **Однакові дані в паралельних тестах.** «Test event» двічі → конфлікти. Рішення: унікальні суфікси.
+3. **Builder, що ходить в API.** Тоді його не використаєш у unit-тесті й він залежить від шару api. Рішення: builder чистий, створення — у fixture.
+4. **Випадкові дані без seed.** Падіння не відтворити. Рішення: зафіксований або надрукований seed.
+5. **Занадто розумний builder.** Він сам вирішує, скільки голосів додати, і тест читається як чорна скринька. Рішення: явні методи; тест має бачити, що важливе для нього.
+6. **Дата «зараз + 1 день» без часової зони.** Тест падає в інший час доби. Рішення: працюй з ISO-рядками в UTC й уникай залежності від «поточної години».
+
+## Документація та ресурси
+
+- [TypeScript Handbook: Utility Types](https://www.typescriptlang.org/docs/handbook/utility-types.html) — `Partial` та інші, на яких тримаються overrides.
+- [Playwright: Fixtures](https://playwright.dev/docs/test-fixtures) — як створювати fixture-функції, що повертають фабрику.
+- [Faker: документація](https://fakerjs.dev/) — модулі `person`, `internet`, `seed`; перевір назви методів для своєї версії.
+- [Node.js: crypto.randomUUID](https://nodejs.org/api/crypto.html#cryptorandomuuidoptions) — вбудований генератор унікальних значень.
+- [Martin Fowler: Object Mother](https://martinfowler.com/bliki/ObjectMother.html) — історичний фон патерну тестових даних, коротко.
+
+## Практика
+
+### 🟢 Розминка: `unique` і фабрика
+
+**Що зробити.** Реалізуй `unique()` і `makeMember(overrides)` для учасника (email, displayName).
+
+**Критерій готовності.** Unit-тест перевіряє: два виклики `makeMember()` дають різні email; `makeMember({ displayName: 'X' }).displayName === 'X'`; email містить `@example.test` (безпечний тестовий домен).
+
+<details>
+<summary>Підказки</summary>
+
+1. Що саме має бути різним у двох об'єктів, щоб вони не конфліктували в БД?
+2. Node: `randomUUID` з `node:crypto`.
+3. `{ ...defaults, ...overrides }` — порядок розгортання має значення.
+
+</details>
+
+### 🟡 Основне: builders для двох сутностей
+
+**Що зробити.** Реалізуй `EventBuilder` та `MemberBuilder` (або `VoteBuilder`) із 3–4 методами кожен, включно з 1–2 «доменними пресетами». Не імпортуй нічого з `api`/`db`/`ui`.
+
+**Критерій готовності.** Unit-тести (без мережі): `build()` двічі дає різні унікальні значення; зміна builder після `build()` не змінює вже отриманий об'єкт; `grep "from '../api" src/data` порожній.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чому `build()` має повертати копію масиву, а не посилання?
+2. TS Handbook: «this types» — метод повертає `this`, а не конкретний клас.
+3. `build(): EventData { return { ...this.data, movieIds: [...this.data.movieIds] }; }`
+
+</details>
+
+### 🟡 Основне: factory fixture із прибиранням
+
+**Що зробити.** Створи fixture `createEvent` (і ще одну за потреби), що приймає builder, створює сутність через API та реєструє прибирання. Перепиши 2–3 наявні тести, щоб вони використовували її.
+
+**Критерій готовності.** У тестах немає літералів з полями сутностей; після прогону в БД не лишається записів; тест із навмисно хибним `expect` теж не лишає сміття.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка fixture відповідає за прибирання і в якому порядку Playwright запускає teardown?
+2. Playwright: fixture може віддавати функцію (`await use(async () => ...)`).
+3. Тип: `createEvent: (builder?: EventBuilder) => Promise<EventDto>`.
+
+</details>
+
+### 🔴 Виклик: відтворювані випадкові дані
+
+**Що зробити.** Додай `@faker-js/faker` (за бажанням) і зроби так, щоб seed брався зі змінної `DATA_SEED` або генерувався й друкувався на початку прогону. Продемонструй: два прогони з однаковим `DATA_SEED` дають однакові значення.
+
+**Критерій готовності.** У виводі видно рядок із seed; повторний запуск із тим самим seed повторює дані (перевір unit-тестом на builder).
+
+<details>
+<summary>Підказки</summary>
+
+1. Звідки зазвичай бере seed тест-фреймворк, щоб відтворити падіння з CI?
+2. Faker docs: розділ «Reproducible results» (назва може відрізнятись; пошукай `seed`).
+3. Додай `DATA_SEED` в `envSchema` з [уроку про конфіг](/track/t07-own-framework/02-config-environments/) як `z.coerce.number().optional()`.
+
+</details>
+
+### У портфоліо
+
+- `src/data/` із `unique.ts`, мінімум двома builders та `index.ts`.
+- Factory-fixtures у `src/fixtures/index.ts`.
+- Unit-тести builders у `tests/unit/`.
+
+## Самоперевірка
+
+<details>
+<summary>Яку проблему розв'язує builder?</summary>
+
+Тест вказує лише важливі для нього поля, решта — валідні значення за замовчуванням в одному місці. Зміна моделі правиться в builder, а не в десятках тестів.
+
+</details>
+
+<details>
+<summary>Чому builder не повинен створювати дані в системі?</summary>
+
+Тоді він залежав би від api/db, не годився б для unit-тестів і порушував би правило шарів. Створення — справа fixture.
+
+</details>
+
+<details>
+<summary>Навіщо унікальні суфікси в даних?</summary>
+
+Щоб паралельні тести не конфліктували через однакові значення (унікальні поля, пошук за назвою).
+
+</details>
+
+<details>
+<summary>Чим фабрика з overrides відрізняється від builder?</summary>
+
+Фабрика — одна функція з часткою змін, зручна для простих об'єктів. Builder — ланцюжок методів і пресети, зручний для складних об'єктів і доменної мови.
+
+</details>
+
+<details>
+<summary>Чому випадкові дані мають бути відтворюваними?</summary>
+
+Щоб повторити падіння: seed друкується або задається, і той самий прогін дає ті самі значення.
+
+</details>
+
+<details>
+<summary>Що повертає `build()` і чому саме копію?</summary>
+
+Плоский об'єкт. Копія гарантує, що наступні зміни builder або тесту не зачеплять вже побудовані дані.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. **Як ти керуєш тестовими даними?** Builders/фабрики з валідними значеннями за замовчуванням, унікальність, створення через fixtures із автоматичним прибиранням.
+2. **Builder проти фабрики: що обереш?** Фабрика для простих об'єктів, builder — для складних і коли потрібні пресети на мові домену.
+3. **Чому дані мають бути унікальними?** Паралельність і повторні прогони: без унікальності тести впливають один на одного.
+4. **Хто створює дані: тест, builder чи fixture?** Builder формує об'єкт; fixture створює в системі й реєструє прибирання; тест лише декларує, що йому потрібно.
+5. **Як зробити випадкові дані відтворюваними?** Seed із змінної середовища або друк згенерованого seed у лог.
+6. **Пастка: «Чи не краще один спільний набір даних для всіх тестів?»** Ні: спільний змінюваний стан робить тести залежними від порядку й паралельності. Спільним може бути лише незмінний довідник (seed).
+
+</TabItem>
+<TabItem label="English">
+
+1. **How do you manage test data?** Builders or factories with valid defaults, unique values, and fixtures that create data and clean it up automatically.
+2. **Builder versus factory: which one do you pick?** A factory for simple objects, a builder for complex ones or when you want presets in domain language.
+3. **Why must test data be unique?** Parallel and repeated runs: without uniqueness tests interfere with each other.
+4. **Who creates data: the test, the builder or the fixture?** The builder shapes the object, the fixture creates it in the system and registers cleanup, the test only declares what it needs.
+5. **How do you make random data reproducible?** Use a seed from an environment variable, or print a generated seed to the log.
+6. **Trap: "Wouldn't one shared dataset for all tests be simpler?"** It is simpler at first, but shared mutable state makes tests order-dependent and unsafe for parallel runs. Only an immutable reference dataset (seed) should be shared.
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Унікальне значення | `randomUUID` | `unique('member-')` |
+| Часткова зміна | фабрика + `Partial` | `makeMember({ displayName: 'X' })` |
+| Читабельний ланцюжок | builder | `anEvent().inThePast().build()` |
+| Створити й прибрати | factory fixture | `await createEvent(anEvent())` |
+| Не мутувати | `build()` повертає копію | `{ ...data, ids: [...data.ids] }` |
+| Відтворити випадковість | seed | `DATA_SEED=42 npm test` |
+
+**Золоті правила**
+
+1. Значення за замовчуванням завжди валідні й унікальні.
+2. Builder чистий; створення в системі — тільки в fixture.
+3. Тест вказує лише те, що для нього важливо.
+
+<LessonProgress module="t07-own-framework" lesson="06-data-builders" />

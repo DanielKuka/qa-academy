@@ -1,0 +1,322 @@
+---
+title: "Паралельність і конфіг: workers, projects, sharding"
+description: "Ти налаштовуєш паралельний запуск, проєкти й шардинг, розумієш вимоги до ізоляції тестів і збираєш робочий playwright.config.ts."
+sidebar:
+  order: 7
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** [Авторизація: storageState, setup-проєкти, ролі](/track/t06-playwright-architecture/06-auth-storage-state/) · [Фікстури](/track/t06-playwright-architecture/03-fixtures/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Повний прогін 300 тестів іде 40 хвилин, і розробники перестали чекати на CI та мерджать «на довіру». Ти вмикаєш
+паралельність, і прогін скорочується до 8 хвилин, але **з'являються нові червоні тести**, яких не було в
+послідовному режимі. Паралельність нічого не зламала: вона **виявила** приховані залежності між тестами
+(спільні дані, порядок). Урок про те, як прискорювати й водночас не плодити флейки.
+
+## Концепція
+
+### Як Playwright розпаралелює
+
+- Тестові **файли** за замовчуванням запускаються паралельно в різних worker-процесах.
+- **Тести всередині одного файлу** йдуть послідовно, у тому ж воркері.
+- З `fullyParallel: true` паралельними стають і тести всередині файлу.
+
+Кожен воркер має **власний браузер**, а кожен тест нову сторінку (browser context). Звідси ізоляція стану
+браузера «з коробки». Але **сервер і БД спільні**, і це головне джерело проблем.
+
+| Рівень | Ізольований автоматично? |
+|---|---|
+| cookie, localStorage, сторінка | так (новий context на тест) |
+| дані в БД бекенду | **ні** |
+| файли на диску | **ні** |
+| глобальні змінні процесу | між воркерами так, всередині воркера ні |
+
+### Налаштування workers
+
+```ts
+export default defineConfig({
+  fullyParallel: true,
+  workers: process.env.CI ? 2 : undefined, // undefined: Playwright обирає сам (≈ половина ядер)
+  forbidOnly: !!process.env.CI,            // test.only на CI = помилка
+});
+```
+
+Прапорці CLI мають пріоритет: `npx playwright test --workers=1` це швидкий спосіб перевірити, чи паралельність
+винна в падінні. Також є значення у відсотках, наприклад `'50%'`.
+
+Скільки воркерів брати? Більше не завжди швидше: CI-машина з 2 ядрами й 6 воркерами лише гальмує, а ще й
+дає таймаути. Рахуй ядра, а також **пропускну здатність твого API й БД** (вони теж навантажуються).
+
+### Послідовні блоки, коли ізоляції немає
+
+Якщо кроки справді залежні (рідкісний випадок), познач блок послідовним:
+
+```ts
+test.describe.configure({ mode: 'serial' });
+```
+
+Це **виняток**, а не стиль: у serial-режимі після першого падіння решта тестів блоку пропускається, а
+діагностика гірша. Перша спроба завжди така: зробити тести незалежними.
+
+### Проєкти: різні «режими» одного набору
+
+Проєкт (project) це іменована конфігурація запуску: свій набір файлів, браузер, опції. Вже знайомі нам
+`setup`, `api`, ролі це теж проєкти.
+
+```ts
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './tests/e2e',
+  fullyParallel: true,
+  forbidOnly: !!process.env.CI,
+  retries: process.env.CI ? 1 : 0,
+  workers: process.env.CI ? 2 : undefined,
+  reporter: process.env.CI ? [['blob'], ['list']] : [['html', { open: 'never' }], ['list']],
+
+  timeout: 30_000,
+  expect: { timeout: 5_000 },
+
+  use: {
+    baseURL: process.env.BASE_URL ?? 'http://localhost:3000',
+    trace: 'on-first-retry',
+    screenshot: 'only-on-failure',
+    video: 'retain-on-failure',
+  },
+
+  webServer: {
+    command: 'npm run start --prefix apps/api',   // свій скрипт запуску API
+    url: 'http://localhost:3000/events',
+    reuseExistingServer: !process.env.CI,
+    timeout: 120_000,
+  },
+
+  projects: [
+    { name: 'setup', testMatch: /auth\.setup\.ts/ },
+    { name: 'api', testMatch: /.*\.api\.spec\.ts/ },
+    {
+      name: 'chromium',
+      testMatch: /.*\.ui\.spec\.ts/,
+      use: { ...devices['Desktop Chrome'] },
+      dependencies: ['setup'],
+    },
+  ],
+});
+```
+
+Розберемо ключові поля:
+
+| Поле | Навіщо |
+|---|---|
+| `timeout` | ліміт на **весь тест** (за замовчуванням 30 с) |
+| `expect.timeout` | скільки чекає **один** web-first асерт |
+| `retries` | перезапуски упалих тестів (див. [урок 8](/track/t06-playwright-architecture/08-retries-flakiness/)) |
+| `forbidOnly` | не пропустити `test.only` у CI |
+| `webServer` | Playwright сам підніме API перед тестами й вимкне після |
+| `reuseExistingServer` | локально використає вже запущений сервер, на CI запустить свій |
+| `reporter` | формат звіту (докладно в [уроці 10](/track/t06-playwright-architecture/10-traces-reports/)) |
+
+Числа в `timeout: 30_000` це звичайний числовий роздільник TypeScript, що робить літерал читабельним.
+
+<Aside type="note" title="Версії">
+Набір опцій `webServer`, `reporter` і параметри CLI дещо змінюються між версіями Playwright. Перед
+копіюванням перевір документацію Test configuration для встановленої в тебе версії.
+</Aside>
+
+### Запуск потрібних проєктів і тестів
+
+```sh
+npx playwright test --project=api            # лише API-тести (залежності проєкту теж запустяться)
+npx playwright test --project=chromium -g "vote"  # за назвою
+npx playwright test tests/e2e/events.api.spec.ts  # за файлом
+npx playwright test --workers=1 --repeat-each=10  # перевірка стабільності послідовно
+```
+
+### Sharding: розбити прогін між машинами
+
+Паралельність підвищує швидкість на **одній** машині. Коли й цього мало, прогін ділять між кількома
+CI-джобами (шардами):
+
+```sh
+npx playwright test --shard=1/3   # перша третина
+npx playwright test --shard=2/3
+npx playwright test --shard=3/3
+```
+
+Кожен шард виконує свою частину тестів. Звіти шардів потім зливають: з `reporter: 'blob'` кожен шард
+видає blob-звіт, а команда `npx playwright merge-reports` збирає єдиний HTML. Реалізацію в CI розберемо в модулі про GitHub Actions
+([Т09](/track/t09-github-actions/)); зараз важливо, що шардинг працює лише з незалежними тестами та тестовими даними, що не
+перетинаються між машинами.
+
+### Дані й паралельність: правило
+
+Кожен тест працює з **власними даними** з унікальними ідентифікаторами. Не покладайся на «у списку рівно
+три події»: сусідній тест уже додав четверту. Замість `toHaveCount(3)` шукай *свою* подію за унікальною
+назвою. Повністю цю тему розкриває [урок про тестові дані](/track/t06-playwright-architecture/09-test-data/). Для діагностики
+воркер видно як `testInfo.workerIndex`, а `testInfo.parallelIndex` це стабільний номер слота.
+
+## Типові помилки
+
+1. **Увімкнули `fullyParallel` і отримали флейки.** Причина не в Playwright, а в спільних даних. Знайди тести,
+   що читають чи міняють одні й ті самі записи.
+2. **Забагато воркерів на слабкій CI-машині.** Таймаути, повільно, нестабільно. Почни з 2 і заміряй.
+3. **`mode: 'serial'` як ліки від флейків.** Ховає проблему й подовжує прогін; після першого падіння решта блоку пропускається.
+4. **Один великий `timeout: 120000` «щоб не падало».** Тест, що висить дві хвилини, це не стабільність. Зменш причину, не збільшуй ліміт.
+5. **`reuseExistingServer: true` на CI.** Можна випадково тестувати старий сервер. Лише `!process.env.CI`.
+6. **Шардинг без незалежності тестів.** Шарди беруть тести в довільному розподілі, і залежності між ними ламаються.
+
+## Документація та ресурси
+
+1. [Playwright: Parallelism](https://playwright.dev/docs/test-parallel): workers, `fullyParallel`, serial-режим.
+2. [Playwright: Test configuration](https://playwright.dev/docs/test-configuration): поля конфіга; `use`, `expect`, `timeout`.
+3. [Playwright: Projects](https://playwright.dev/docs/test-projects): `dependencies`, `testMatch`.
+4. [Playwright: Sharding](https://playwright.dev/docs/test-sharding): `--shard` і злиття blob-звітів.
+5. [Playwright: webServer](https://playwright.dev/docs/test-webserver): автозапуск сервера перед тестами.
+
+## Практика
+
+### 🟢 1. Зберіть повний конфіг
+Склади `playwright.config.ts` за зразком: проєкти `setup`, `api`, `chromium`, `webServer`, `reporter`.
+**Готово, коли:** `npx playwright test --list` показує тести в потрібних проєктах, а `npx playwright test` запускає API сам (зупини локальний сервер, щоб перевірити).
+
+<details>
+<summary>Підказки</summary>
+
+1. Який вивід дає `--list` і навіщо?
+2. Розділи про webServer і Projects.
+3. `url` у `webServer` має відповідати ендпоінту, що повертає 2xx.
+
+</details>
+
+### 🟡 2. Знайди приховану залежність
+Додай тест, що очікує «в списку рівно N подій», і запусти набір із `--workers=1`, а потім із `--workers=4 --fully-parallel`
+(див. `npx playwright test --help` для актуального прапорця). Що змінилося? Виправ тест так, щоб він не залежав від чужих даних.
+**Готово, коли:** тест проходить в обох режимах 5 разів поспіль.
+
+<details>
+<summary>Підказки</summary>
+
+1. Хто ще, крім твого тесту, пише в ту саму БД одночасно?
+2. Урок про дані: унікальні назви.
+3. Замість підрахунку всього списку, шукай `card(унікальна назва)`.
+
+</details>
+
+### 🟡 3. Заміряй воркери
+Запусти повний набір із `--workers=1`, `2`, `4`. Запиши час у таблицю й знайди точку, після якої виграш зникає.
+**Готово, коли:** у `docs/parallel-notes.md` є таблиця, висновок і одне речення «чому».
+
+<details>
+<summary>Підказки</summary>
+
+1. Що обмежує швидкість, окрім числа воркерів?
+2. Звіт у консолі показує загальний час.
+3. Для шуму повтори вимір двічі й візьми кращий.
+
+</details>
+
+### 🔴 4. Шардинг локально
+Запусти `--shard=1/2` і `--shard=2/2` по черзі. Переконайся, що сума тестів двох шардів дорівнює повному
+набору, і що жодне падіння не залежить від шарда. Поясни письмово, чому шардинг вимагає незалежних тестів.
+**Готово, коли:** кількості тестів сходяться, тести зелені в обох шардах, пояснення записане.
+
+<details>
+<summary>Підказки</summary>
+
+1. Як порахувати тести кожного шарда без запуску?
+2. `--list` разом із `--shard`.
+3. Подумай: що, якщо тест B розраховує на дані тесту A, а вони в різних шардах?
+
+</details>
+
+### У портфоліо
+
+- Фінальний `playwright.config.ts` із проєктами, `webServer`, `reporter`, таймаутами й коментарями «чому».
+- `docs/parallel-notes.md`: таблиця вимірів і висновки про кількість воркерів.
+- npm-скрипти: `test:api`, `test:ui`, `test:e2e` у `package.json`.
+
+## Самоперевірка
+
+<details>
+<summary>Що запускається паралельно за замовчуванням?</summary>
+
+Тестові файли, у різних воркерах. Тести всередині файлу йдуть послідовно, поки не ввімкнено `fullyParallel`.
+
+</details>
+
+<details>
+<summary>Що ізольовано між паралельними тестами, а що ні?</summary>
+
+Стан браузера (context) ізольований. БД, файли й зовнішні сервіси спільні, тож дані мають бути унікальними.
+
+</details>
+
+<details>
+<summary>Чим `timeout` відрізняється від `expect.timeout`?</summary>
+
+Перший обмежує весь тест; другий скільки чекає один web-first асерт.
+
+</details>
+
+<details>
+<summary>Навіщо `reuseExistingServer: !process.env.CI`?</summary>
+
+Локально не перезапускати вже запущений сервер, а на CI завжди стартувати свіжий, щоб не тестувати застарілий.
+
+</details>
+
+<details>
+<summary>Чим шардинг відрізняється від воркерів?</summary>
+
+Воркери це паралельність на одній машині; шарди розбивають набір між кількома машинами/джобами.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Як Playwright розпаралелює тести і що таке worker?
+2. Що ізольовано автоматично, а що ні?
+3. Для чого проєкти в конфігу? Наведи приклади.
+4. Що таке sharding і яка в нього умова?
+5. Тести зелені з `--workers=1` і червоні з 4. Що ти робитимеш?
+6. Навіщо `forbidOnly` і `webServer`?
+7. **З пасткою:** «Збільшимо workers до 16, і CI стане втричі швидшим». Чому не обов'язково? (Підказка: ядра CI, пропускна здатність API й БД.)
+
+</TabItem>
+<TabItem label="English">
+
+1. How does Playwright parallelise tests, and what is a worker?
+2. What is isolated automatically and what is not?
+3. What are projects for? Give examples.
+4. What is sharding and what does it require?
+5. Tests pass with `--workers=1` but fail with 4. What do you do?
+6. What are `forbidOnly` and `webServer` for?
+7. **Trap:** "Let's raise workers to 16 and CI will be three times faster." Why might it not?
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Паралельно всередині файлу | конфіг | `fullyParallel: true` |
+| Кількість воркерів | конфіг/CLI | `workers: 2` · `--workers=1` |
+| Послідовний блок | `describe.configure` | `test.describe.configure({ mode: 'serial' })` |
+| Один проєкт | CLI | `--project=api` |
+| Шард | CLI | `--shard=1/3` |
+| Автозапуск API | `webServer` | `{ command, url, reuseExistingServer }` |
+| Перевірка стабільності | CLI | `--repeat-each=10` |
+
+**Золоті правила:** (1) тести незалежні: кожен має власні дані; (2) спершу `--workers=1`, щоб відрізнити
+флейк від гонки даних; (3) не збільшуй таймаути замість виправлення причини.
+
+<LessonProgress module="t06-playwright-architecture" lesson="07-parallel-config" />

@@ -1,0 +1,422 @@
+---
+title: "Повторення: локатори, auto-wait, web-first assertions"
+description: "Ти швидко перевіриш базу Playwright на власному API-стенді й зрозумієш, які прогалини треба закрити до архітектурних тем."
+sidebar:
+  order: 1
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import LessonProgress from '~/components/LessonProgress.astro';
+
+> **Передумови:** основи Playwright з курсу — [Playwright Core](/modules/06-playwright-core/) і [Advanced Playwright](/modules/09-advanced-playwright/); TypeScript з [Т01](/track/t01-typescript/); HTTP з [Т03](/track/t03-http-rest/).
+> **Час:** ≈ 4 год
+
+## Навіщо це SDET
+
+Типова історія: тест-сьют «працює», але раз на кілька прогонів червоніє на різних тестах. Розбір показує три
+причини, і всі вони з бази:
+
+- локатор `page.locator('div > div:nth-child(3) button')` зламався, коли дизайнер додав банер;
+- замість очікування стоїть `await page.waitForTimeout(2000)`: на CI повільніше, і двох секунд не вистачає;
+- асерт `expect(await el.isVisible()).toBe(true)` перевіряє стан **один раз** і не чекає.
+
+Архітектура (Page Object, фікстури) стоїть на цих трьох речах. Якщо основа хитка, то гарний Page Object
+лише акуратно упакує нестабільні тести. Тому цей урок: коротке повторення з **діагностикою**: ти побачиш, що
+вже знаєш, а що треба підтягнути.
+
+## Концепція
+
+### Стенд, на якому ми працюємо весь модуль
+
+Об'єкт тестування: твій `apps/api` (NestJS з [Т05](/track/t05-nestjs/)) і дуже проста сторінка поверх нього.
+Swagger UI теж є UI, але для практики сторінки з `data-testid` значно зручніше.
+
+Нижче очікуваний **контракт API**. Якщо маршрути чи поля в тебе інші, просто адаптуй приклади; ідеї від цього не
+змінюються.
+
+| Метод і шлях | Доступ | Тіло / відповідь |
+|---|---|---|
+| `POST /auth/login` | публічно | тіло: email, password → `201`, поле `accessToken` |
+| `GET /events` | публічно | масив подій: `id`, `title`, `startsAt`, `votesCount` |
+| `POST /events` | роль admin | тіло: `title`, `startsAt` → `201` і створена подія |
+| `DELETE /events/:id` | роль admin | `204` (або `200`) |
+| `POST /events/:id/votes` | будь-який залогінений | `201`; повторний голос → `409` |
+
+Створи в `apps/api/public/index.html` мінімальну сторінку (це навчальний стенд, не продакшн-код):
+
+```html
+<!doctype html>
+<html lang="uk">
+<head><meta charset="utf-8"><title>Клуб переглядів</title></head>
+<body>
+  <h1>Клуб переглядів</h1>
+  <form data-testid="login-form">
+    <label>Email <input name="email" type="email"></label>
+    <label>Пароль <input name="password" type="password"></label>
+    <button type="submit">Увійти</button>
+  </form>
+  <p data-testid="login-error" hidden></p>
+  <p data-testid="current-user" hidden></p>
+  <form data-testid="event-form" hidden>
+    <label>Назва події <input name="title"></label>
+    <button type="submit">Створити подію</button>
+  </form>
+  <p data-testid="action-error" hidden></p>
+  <h2>Події</h2>
+  <p data-testid="events-status">Завантаження…</p>
+  <ul data-testid="events-list"></ul>
+<script>
+const $ = (id) => document.querySelector(`[data-testid="${id}"]`);
+const auth = () => ({ 'Content-Type': 'application/json',
+  Authorization: `Bearer ${localStorage.getItem('token')}` });
+const show = (el, text) => { el.textContent = text; el.hidden = !text; };
+
+function renderUser() {
+  const email = localStorage.getItem('email');
+  show($('current-user'), email ? `Ви увійшли як ${email}` : '');
+  $('event-form').hidden = !email;
+}
+
+async function loadEvents() {
+  const res = await fetch('/events');
+  const events = await res.json();
+  const list = $('events-list');
+  list.replaceChildren();
+  for (const ev of events) {
+    const li = document.createElement('li');
+    li.dataset.testid = 'event-card';
+    li.innerHTML = '<h3></h3><p>Голосів: <span data-testid="event-votes"></span></p>' +
+      '<p>Рейтинг: <span data-testid="event-rating">—</span></p><button>Проголосувати</button>';
+    li.querySelector('h3').textContent = ev.title;
+    li.querySelector('[data-testid="event-votes"]').textContent = String(ev.votesCount ?? 0);
+    li.querySelector('button').onclick = async () => {
+      const r = await fetch(`/events/${ev.id}/votes`, { method: 'POST', headers: auth() });
+      show($('action-error'), r.ok ? '' : `Помилка ${r.status}`);
+      if (r.ok) await loadEvents();
+    };
+    list.append(li);
+    fetch(`https://ratings.example.test/rating?title=${encodeURIComponent(ev.title)}`)
+      .then((r) => r.json())
+      .then((d) => { li.querySelector('[data-testid="event-rating"]').textContent = String(d.score); })
+      .catch(() => {});
+  }
+  show($('events-status'), events.length ? '' : 'Подій немає');
+}
+
+$('login-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const r = await fetch('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: f.get('email'), password: f.get('password') }) });
+  if (!r.ok) return show($('login-error'), 'Невірний email або пароль');
+  localStorage.setItem('token', (await r.json()).accessToken);
+  localStorage.setItem('email', String(f.get('email')));
+  show($('login-error'), '');
+  renderUser();
+};
+
+$('event-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const title = new FormData(e.target).get('title');
+  const r = await fetch('/events', { method: 'POST', headers: auth(),
+    body: JSON.stringify({ title, startsAt: new Date().toISOString() }) });
+  show($('action-error'), r.ok ? '' : `Помилка ${r.status}`);
+  if (r.ok) await loadEvents();
+};
+
+renderUser();
+loadEvents();
+</script>
+</body>
+</html>
+```
+
+Віддавати її можна статикою з Nest. У `main.ts` (для `NestExpressApplication`) додай `app.useStaticAssets(join(__dirname, '..', 'public'))`
+з `node:path`; точну назву пакета й налаштування перевір у розділі Serving static content документації
+NestJS для своєї версії. Після `npm run start:dev` сторінка відкривається на `http://localhost:3000/`.
+
+<Aside type="note" title="Що в цьому стенді навмисне">
+Залогінений користувач бачить форму створення події навіть без ролі admin: сервер відповість `403`, і UI
+покаже «Помилка 403». Це знадобиться в уроці про ролі. Рейтинг тягнеться із зовнішнього «сервісу» (адреса
+вигадана): його ми замокаємо в уроці про мережу.
+</Aside>
+
+### Налаштування проєкту
+
+У портфоліо-репозиторії (`/track/portfolio/`) постав Playwright і створи мінімальний конфіг:
+
+```sh
+npm i -D @playwright/test
+npx playwright install chromium
+```
+
+```ts
+// playwright.config.ts
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './tests/e2e',
+  use: {
+    baseURL: process.env.BASE_URL ?? 'http://localhost:3000',
+    trace: 'on-first-retry',
+  },
+  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+});
+```
+
+### Локатори: за що чіпляємось
+
+Локатор (locator) описує **як знайти** елемент у момент дії. Він лінивий: пошук відбувається під час `click()`
+чи `expect`, а не під час створення. Порядок вибору такий:
+
+| Пріоритет | Локатор | Коли |
+|---|---|---|
+| 1 | `getByRole('button', { name: 'Увійти' })` | усе, що має роль і назву, як бачить користувач |
+| 2 | `getByLabel('Email')` | поля форм |
+| 3 | `getByText(...)` | неінтерактивний текст |
+| 4 | `getByTestId('events-list')` | коли роль/текст нестабільні (динамічні списки, іконки) |
+| останній | CSS/XPath | лише коли нічого іншого немає |
+
+Чому роль на першому місці: тест, що знаходить кнопку за роллю й назвою, одночасно перевіряє доступність, а не
+розвалюється від зміни верстки. `data-testid` стабільний, але нічого не каже про те, що бачить користувач.
+
+Звужування й комбінування:
+
+```ts
+const card = page.getByTestId('event-card').filter({ hasText: 'Ніч Нолана' });
+await card.getByRole('button', { name: 'Проголосувати' }).click();
+await expect(card.getByTestId('event-votes')).toHaveText('1');
+```
+
+Локатор у локаторі читається як шлях: «картка цієї події → її кнопка». Strictness: якщо локатор знаходить
+**більше одного** елемента, дія кидає помилку. Це користь, а не незручність. Не лікуй її `.first()` навмання;
+спершу звузь локатор.
+
+### Auto-wait і actionability
+
+Перед `click()` Playwright сам чекає, поки елемент стане: присутнім у DOM, видимим, стабільним (не рухається),
+здатним отримати подію (не перекритий) і увімкненим. Тому `waitForTimeout` майже ніколи не потрібен: ти даєш
+**умову**, а не час.
+
+| Хочеш дочекатися | Як (без sleep) |
+|---|---|
+| появи елемента | `await expect(locator).toBeVisible()` |
+| відповіді мережі | `const resp = page.waitForResponse(...)` **до** кліку, `await resp` після |
+| зміни URL | `await expect(page).toHaveURL(/events/)` |
+| довільної умови | `await expect.poll(() => api.count()).toBe(3)` |
+| блоку перевірок з повторами | `await expect(async () => { ... }).toPass()` |
+
+### Web-first assertions
+
+Web-first assert **повторюється**, поки умова не виконається або не мине таймаут. Порівняй:
+
+```ts
+// Було: перевірка один раз. Список ще не відрендерився → червоний тест
+expect(await page.getByTestId('event-card').count()).toBe(3);
+
+// Стало: Playwright повторює перевірку до таймауту
+await expect(page.getByTestId('event-card')).toHaveCount(3);
+```
+
+Правило: усередині `expect(...)` лежить **локатор** (або сторінка), а не вже отримане значення. Значення
+(`await locator.textContent()`) знімає «знімок» і втрачає очікування.
+
+## Типові помилки
+
+1. **`waitForTimeout(N)` «для стабільності».** Це ставка на швидкість машини. Заміни умовою:
+   `await expect(...)` або `waitForResponse`.
+2. **Асерт на отримане значення.** `expect(await el.innerText()).toBe('1')` не чекає. Пиши
+   `await expect(el).toHaveText('1')`.
+3. **Забутий `await` перед `expect` або дією.** Тест «зелений», бо перевірка ще не виконалась. Увімкни правило
+   ESLint `@typescript-eslint/no-floating-promises`.
+4. **Хиткий CSS-шлях** (`div:nth-child(3) > span`). Зламається від будь-якої верстки. Користуйся роллю, лейблом, testid.
+5. **`.first()` замість розуміння.** Якщо на сторінці кілька збігів, питай, який із них потрібен, і звужуй `filter`.
+6. **`click()` перед `waitForResponse` на ту саму відповідь.** Відповідь може прийти раніше, ніж ти почав слухати.
+   Створи проміс до кліку.
+
+## Документація та ресурси
+
+1. [Playwright: Locators](https://playwright.dev/docs/locators): прочитай розділи про `getByRole`, `filter` і strictness.
+2. [Playwright: Auto-waiting](https://playwright.dev/docs/actionability): список перевірок перед дією.
+3. [Playwright: Assertions](https://playwright.dev/docs/test-assertions): які матчери повторюються, а які ні; `expect.poll`, `toPass`.
+4. [Playwright: Best Practices](https://playwright.dev/docs/best-practices): короткий список «роби / не роби», перечитуй після кожного модуля.
+
+## Практика
+
+Усе робиш у портфоліо-репозиторії в теці `tests/e2e/`.
+
+### 🟢 1. Підніми стенд і перший тест
+Створи сторінку зі стенду, запусти API й напиши `smoke.spec.ts`: гість відкриває `/`, бачить заголовок
+«Клуб переглядів» і секцію подій.
+**Готово, коли:** `npx playwright test` зелений, а в тесті немає жодного `waitForTimeout`.
+
+<details>
+<summary>Підказки</summary>
+
+1. Яка роль у заголовка `h1`? Що поверне `getByRole('heading', { name: ... })`?
+2. Розділ Locators → «Locate by role».
+3. `await expect(page.getByRole('heading', { level: 1 })).toHaveText('Клуб переглядів');`
+
+</details>
+
+### 🟡 2. Діагностика: знайди проблему
+Нижче п'ять фрагментів. Для кожного напиши в `docs/recap-notes.md`: що не так, чому це флейк або
+пропущений баг, і виправлений варіант.
+
+```ts
+// A
+await page.goto('/');
+await page.waitForTimeout(3000);
+expect(await page.getByTestId('event-card').count()).toBeGreaterThan(0);
+
+// B
+await page.getByRole('button', { name: 'Проголосувати' }).click();
+
+// C
+page.getByTestId('login-error').isVisible();
+
+// D
+await page.getByRole('button', { name: 'Проголосувати' }).click();
+const resp = await page.waitForResponse('**/votes');
+expect(resp.status()).toBe(201);
+
+// E
+await page.locator('ul > li:nth-child(2) > button').click();
+```
+
+**Готово, коли:** для кожного фрагмента є пояснення «чому» й виправлення, а виправлені версії ти запустив.
+
+<details>
+<summary>Підказки</summary>
+
+1. A: що саме в ньому чекає, а що перевіряє один раз? B: скільки кнопок на сторінці з подіями?
+2. Розділи Assertions, Locators (strictness), `page.waitForResponse`.
+3. D: проміс треба створити так, щоб він існував до кліку: `const respPromise = page.waitForResponse(...)`, потім `click`, потім `await respPromise`.
+
+</details>
+
+### 🟡 3. Логін і голосування
+Тест: користувач логіниться через форму (email/пароль із seed-даних твоєї БД; бери з `process.env`, не з коду),
+голосує за подію, і лічильник голосів стає на 1 більший.
+**Готово, коли:** тест проходить 5 разів поспіль (`npx playwright test --repeat-each=5`).
+
+<details>
+<summary>Підказки</summary>
+
+1. Як порахувати «стало більше», не знаючи початкового значення? Прочитай його перед дією.
+2. `expect(...).toHaveText` приймає рядок або регулярний вираз.
+3. `const before = Number(await votes.textContent());` потім після кліку `await expect(votes).toHaveText(String(before + 1));`
+
+</details>
+
+### 🔴 4. Негативний сценарій і власна оцінка
+Напиши тест: повторне голосування показує «Помилка 409» у `action-error`. Потім у `docs/recap-notes.md`
+склади таблицю «тема → впевнено / хитко / не знаю» для: ролі, filter, waitForResponse, toPass, trace.
+Хитке й невідоме перечитай у документації до наступного уроку.
+**Готово, коли:** тест стабільний на `--repeat-each=5`, а таблиця заповнена чесно.
+
+<details>
+<summary>Підказки</summary>
+
+1. Чи вистачить одного кліку, щоб отримати 409? А другого?
+2. Матчер для рядка в елементі, що спершу прихований: `toBeVisible` + `toHaveText`.
+3. Другий клік працює, бо після першого `loadEvents` перемальовує список. Локатор ліниво знайде нову кнопку.
+
+</details>
+
+### У портфоліо
+
+- `tests/e2e/smoke.spec.ts` і `tests/e2e/login-vote.spec.ts`.
+- `playwright.config.ts` з `baseURL` і `trace: 'on-first-retry'`.
+- `docs/recap-notes.md` із діагностикою й таблицею впевненості.
+
+## Самоперевірка
+
+<details>
+<summary>Чому `getByRole` кращий за CSS-селектор?</summary>
+
+Він шукає так, як бачить елемент користувач і допоміжні технології, тому не залежить від верстки, а ще
+побічно перевіряє доступність (роль і назва мають існувати).
+
+</details>
+
+<details>
+<summary>Чим `expect(locator).toHaveText()` відрізняється від `expect(await locator.textContent()).toBe()`?</summary>
+
+Перший повторює перевірку до таймауту (web-first). Другий читає значення один раз і порівнює без очікування.
+
+</details>
+
+<details>
+<summary>Що таке strictness локатора?</summary>
+
+Якщо дія (`click`, `fill`) застосована до локатора, що знаходить кілька елементів, Playwright кидає помилку, а не
+обирає навмання. Лікування: звузити локатор, а не ставити `.first()` не думаючи.
+
+</details>
+
+<details>
+<summary>Які перевірки Playwright робить перед `click()`?</summary>
+
+Елемент приєднаний до DOM, видимий, стабільний, отримує події (не перекритий) і увімкнений.
+
+</details>
+
+<details>
+<summary>Чому `waitForResponse` ставимо до кліку?</summary>
+
+Відповідь може прийти до того, як ми почнемо її слухати. Тому проміс створюємо до дії, а `await` робимо після.
+
+</details>
+
+<details>
+<summary>Коли доречний `data-testid`?</summary>
+
+Коли в елемента немає стабільної ролі, лейбла чи тексту (контейнери, динамічні списки, іконки), або текст змінюється
+через локалізацію.
+
+</details>
+
+## Співбесіда
+
+<Tabs>
+<TabItem label="Українською">
+
+1. Як у Playwright влаштований auto-wait? Які умови перевіряються перед кліком?
+2. У чому різниця між web-first assertion і звичайним `expect` на значенні?
+3. У якому порядку ти обираєш локатори й чому?
+4. Тест падає лише на CI. Які три гіпотези перевіриш першими?
+5. Що таке strict mode локатора і як із ним працювати?
+6. Як перевірити, що після кліку пішов саме потрібний запит, і не створити гонку?
+7. **З пасткою:** «Додав `waitForTimeout(500)`, і тест стабілізувався. Чому це погано?» (Підказка: ти тепер залежиш від швидкості машини, а не від умови; тест або повільний, або знову флейкне.)
+
+</TabItem>
+<TabItem label="English">
+
+1. How does Playwright auto-waiting work? What does it check before a click?
+2. What is the difference between a web-first assertion and a plain `expect` on a value?
+3. In what order do you pick locators, and why?
+4. A test fails only on CI. What are the first three hypotheses you check?
+5. What is locator strictness and how do you deal with it?
+6. How do you assert that a specific request fired after a click without creating a race?
+7. **Trap:** "I added `waitForTimeout(500)` and the test became stable, so it's fine." What is wrong with that?
+
+</TabItem>
+</Tabs>
+
+## Шпаргалка
+
+| Задача | Як | Приклад |
+|---|---|---|
+| Кнопка / поле | role / label | `page.getByRole('button', { name: 'Увійти' })` |
+| Елемент за testid | `getByTestId` | `page.getByTestId('events-list')` |
+| Звузити пошук | `filter` | `loc.filter({ hasText: 'Ніч' })` |
+| Чекати умову | web-first | `await expect(loc).toHaveCount(3)` |
+| Чекати запит | promise до дії | `const p = page.waitForResponse(u); await click; await p` |
+| Чекати довільне | poll / toPass | `await expect.poll(fn).toBe(1)` |
+| Повторити N разів | CLI | `npx playwright test --repeat-each=5` |
+
+**Золоті правила:** (1) ніяких sleep, лише умови; (2) в `expect` лежить локатор, а не значення; (3) локатор
+описує те, що бачить користувач.
+
+<LessonProgress module="t06-playwright-architecture" lesson="01-recap-locators" />

@@ -2,6 +2,7 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import { modules } from './src/data/curriculum.ts';
+import { trackModules } from './src/data/track.ts';
 import { rehypeBaseLinks } from './src/lib/rehype-base-links.mjs';
 
 // GitHub Actions (крок actions/configure-pages) передає адресу сайту та підшлях,
@@ -42,6 +43,17 @@ export default defineConfig({
 						{ slug: 'practice-grounds' },
 					],
 				},
+				{
+					label: 'Шлях до Senior SDET',
+					translations: { en: 'Path to Senior SDET' },
+					items: [{ slug: 'track' }, { slug: 'track/schedule' }, { slug: 'track/portfolio' }],
+				},
+				...trackModules.map((m) => ({
+					label: `Т${String(m.step).padStart(2, '0')} · ${m.title.uk}`,
+					translations: { en: `T${String(m.step).padStart(2, '0')} · ${m.title.en}` },
+					collapsed: true,
+					items: [{ autogenerate: { directory: `track/${m.id}` } }],
+				})),
 				...modules.map((m) => ({
 					label: `${m.id.slice(0, 2)} · ${m.title.uk}`,
 					translations: { en: `${m.id.slice(0, 2)} · ${m.title.en}` },
